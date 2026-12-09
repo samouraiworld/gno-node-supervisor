@@ -165,37 +165,99 @@ func (n *Node) rpcBase() string {
 	return "http://" + net.JoinHostPort(host, port)
 }
 
-// HaltParam returns a reader of the chain's node:p:halt_height over the
-// running node's RPC, or nil if the RPC does not listen on TCP.
-func (n *Node) HaltParam() LiveHeight {
+// HaltParams is the chain's halt schedule, as its params store holds it:
+// node:p:halt_height (0: none) and node:p:halt_min_version (the version
+// floor; empty: a pause, the node restarts on the same release).
+type HaltParams struct {
+	Height int64
+	Floor  string
+}
+
+// HaltParamsReader reads the halt schedule from the running node.
+type HaltParamsReader func(ctx context.Context) (HaltParams, error)
+
+// HaltParams returns a reader of the chain's halt params over the running
+// node's RPC, or nil if the RPC does not listen on TCP. Any error, a
+// response the reader does not understand included, is returned as such:
+// the caller must not guess the halt state.
+func (n *Node) HaltParams() HaltParamsReader {
 	base := n.rpcBase()
 	if base == "" {
 		return nil
 	}
-	url := base + `/abci_query?path=%22params/node:p:halt_height%22`
 	client := &http.Client{Timeout: 5 * time.Second}
-	return func(ctx context.Context) (int64, error) {
-		var r struct {
+	return func(ctx context.Context) (HaltParams, error) {
+		var p HaltParams
+		raw, err := abciParam(ctx, client, base, "node:p:halt_height")
+		if err != nil {
+			return p, err
+		}
+		if raw != "" {
+			if p.Height, err = strconv.ParseInt(raw, 10, 64); err != nil || p.Height < 0 {
+				return p, fmt.Errorf("halt_height param %q is not a height", raw)
+			}
+		}
+		if p.Floor, err = abciParam(ctx, client, base, "node:p:halt_min_version"); err != nil {
+			return p, err
+		}
+		return p, nil
+	}
+}
+
+// abciParam reads one param over abci_query. The response data is the
+// value JSON-encoded: an int64 as a JSON string, a string as one. An unset
+// param answers with no data, returned as "".
+func abciParam(ctx context.Context, client *http.Client, base, key string) (string, error) {
+	var r struct {
+		Result struct {
+			Response struct {
+				ResponseBase struct {
+					Error any    `json:"Error"`
+					Data  []byte `json:"Data"`
+					Log   string `json:"Log"`
+				} `json:"ResponseBase"`
+			} `json:"response"`
+		} `json:"result"`
+		Error any `json:"error"`
+	}
+	url := base + `/abci_query?path=%22params/` + key + `%22`
+	if err := getJSON(ctx, client, url, &r); err != nil {
+		return "", err
+	}
+	rb := r.Result.Response.ResponseBase
+	if r.Error != nil || rb.Error != nil {
+		return "", fmt.Errorf("abci_query params/%s failed: %s", key, rb.Log)
+	}
+	if len(rb.Data) == 0 {
+		return "", nil
+	}
+	var v string
+	if err := json.Unmarshal(rb.Data, &v); err != nil {
+		return "", fmt.Errorf("param %s = %q: %w", key, rb.Data, err)
+	}
+	return v, nil
+}
+
+// NodeVersion returns a reader of the running node's build version
+// (tm2's version.Version, set at release build time), from /status.
+func (n *Node) NodeVersion() func(ctx context.Context) (string, error) {
+	base := n.rpcBase()
+	if base == "" {
+		return nil
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	return func(ctx context.Context) (string, error) {
+		var st struct {
 			Result struct {
-				Response struct {
-					ResponseBase struct {
-						Data []byte `json:"Data"`
-					} `json:"ResponseBase"`
-				} `json:"response"`
+				NodeInfo struct {
+					Version string `json:"version"`
+				} `json:"node_info"`
 			} `json:"result"`
 		}
-		if err := getJSON(ctx, client, url, &r); err != nil {
-			return 0, err
+		if err := getJSON(ctx, client, base+"/status", &st); err != nil {
+			return "", err
 		}
-		data := r.Result.Response.ResponseBase.Data
-		if len(data) == 0 {
-			return 0, nil // never set
-		}
-		var v string // the param is an int64, encoded as a JSON string
-		if err := json.Unmarshal(data, &v); err != nil {
-			return 0, fmt.Errorf("halt_height param %q: %w", data, err)
-		}
-		return strconv.ParseInt(v, 10, 64)
+		return st.Result.NodeInfo.Version, nil
 	}
 }
 

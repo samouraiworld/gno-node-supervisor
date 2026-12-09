@@ -1,0 +1,148 @@
+package supervisor
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// StateFile is the supervisor's record of what it decided, in the data
+// directory: the live switches it made (the ledger records a halt only after
+// it), the halt it prepares for, a switch in progress, and a stop only the
+// operator can lift. It is written atomically before every action, so a
+// restarted supervisor resumes from it and never from its own memory.
+const StateFile = "gnosupervisor.state"
+
+const stateSchema = 1
+
+// State is the content of StateFile.
+type State struct {
+	Schema int `json:"schema"`
+	// Switches are the live halts this supervisor crossed, in height order:
+	// from block Height+1 on, Version runs, pulled from Image at Digest.
+	Switches []Switch `json:"switches,omitempty"`
+	// Pending is the next halt the chain scheduled, as last read from its
+	// params, and the release prepared for it.
+	Pending *Pending `json:"pending,omitempty"`
+	// Switching is set from the moment the old node is stopped until the new
+	// one runs: a supervisor that finds it resumes the switch.
+	Switching *Switch `json:"switching,omitempty"`
+	// Stopped is a stop only the operator lifts (gnosupervisor resume, or
+	// gnosupervisor switch in prepare-only mode). It survives restarts.
+	Stopped *Stop `json:"stopped,omitempty"`
+}
+
+// Switch is a live halt crossed, or being crossed.
+type Switch struct {
+	Height  int64     `json:"height"`
+	From    string    `json:"from,omitempty"`
+	Version string    `json:"version"`
+	Image   string    `json:"image"`
+	Digest  string    `json:"digest"`
+	At      time.Time `json:"at"`
+}
+
+// Pending is a halt the chain's params schedule.
+type Pending struct {
+	Height int64  `json:"height"`
+	Floor  string `json:"floor"`
+	// The release source A resolved for Floor, once resolved and verified.
+	Version string `json:"version,omitempty"`
+	Image   string `json:"image,omitempty"`
+	Digest  string `json:"digest,omitempty"`
+	// Ready is set once the artifact is in the cache, verified.
+	Ready bool `json:"ready,omitempty"`
+	// Approved is set by gnosupervisor switch in prepare-only mode.
+	Approved bool      `json:"approved,omitempty"`
+	SeenAt   time.Time `json:"seen_at"`
+}
+
+// Stop reasons.
+const (
+	StopHaltReadyManual = "halt-ready-manual" // prepare-only: the operator switches
+	StopHaltNotReady    = "halt-not-ready"    // at the halt without a verified release
+	StopHaltUnknown     = "halt-state-unknown"
+	StopSwitchFailed    = "switch-failed"
+)
+
+// Stop is a sticky stop.
+type Stop struct {
+	Reason string    `json:"reason"`
+	Height int64     `json:"height"`
+	Detail string    `json:"detail"`
+	At     time.Time `json:"at"`
+}
+
+// ErrStopped is returned when the state file holds a stop only the operator
+// can lift. The command exits with a distinct code for it.
+var ErrStopped = errors.New("stopped until the operator acts")
+
+// LoadState reads the state file of dataDir, or a fresh State if there is
+// none. A state file that is not the supervisor's own (another owner, or
+// writable by others) is refused: it decides which binary runs.
+func LoadState(dataDir string) (*State, error) {
+	path := filepath.Join(dataDir, StateFile)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return &State{Schema: stateSchema}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPrivateFile(path); err != nil {
+		return nil, fmt.Errorf("state file: %w", err)
+	}
+	var st State
+	if err := json.Unmarshal(data, &st); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", path, err)
+	}
+	if st.Schema != stateSchema {
+		return nil, fmt.Errorf("%s has schema %d; this supervisor reads %d", path, st.Schema, stateSchema)
+	}
+	for i := 1; i < len(st.Switches); i++ {
+		if st.Switches[i].Height <= st.Switches[i-1].Height {
+			return nil, fmt.Errorf("%s: switches are not in height order", path)
+		}
+	}
+	return &st, nil
+}
+
+// Save writes the state durably: a new file, synced, renamed over the old
+// one, and the directory synced.
+func (st *State) Save(dataDir string) error {
+	st.Schema = stateSchema
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dataDir, StateFile)
+	if err := writeFileSyncMode(path+".tmp", append(data, '\n'), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(path+".tmp", path); err != nil {
+		return err
+	}
+	return syncDir(dataDir)
+}
+
+// SwitchFor returns the last live switch at or below height: the release
+// that runs block height+1 and above, until the next switch.
+func (st *State) SwitchFor(height int64) (Switch, bool) {
+	for i := len(st.Switches) - 1; i >= 0; i-- {
+		if st.Switches[i].Height <= height {
+			return st.Switches[i], true
+		}
+	}
+	return Switch{}, false
+}
+
+// LastSwitch is the highest live switch recorded, if any.
+func (st *State) LastSwitch() (Switch, bool) {
+	if len(st.Switches) == 0 {
+		return Switch{}, false
+	}
+	return st.Switches[len(st.Switches)-1], true
+}

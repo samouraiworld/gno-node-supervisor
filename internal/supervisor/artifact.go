@@ -62,7 +62,15 @@ type Store struct {
 	Platform string // os/arch
 	Client   *oci.Client
 	Log      *slog.Logger
+	// Verify checks a signature bundle against an image digest and the
+	// version it must be the release of. Signed legs (source A) need it:
+	// their bundle is kept next to the artifact and verified again before
+	// every start, so a digest written into the state file by someone else
+	// cannot run.
+	Verify func(bundle []byte, digest, version string) error
 }
+
+const bundleSuffix = ".bundle.json"
 
 // Prepare returns the artifact for leg, pulling it if the cache does not
 // hold a verified copy. A pull is extracted into a temporary directory and
@@ -86,6 +94,12 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 		return Artifact{}, err
 	}
 	defer lock.Close()
+
+	if leg.Signed {
+		if err := s.checkSignature(final+bundleSuffix, leg); err != nil {
+			return Artifact{}, fmt.Errorf("%s (%s): %w", leg.Version, digest, err)
+		}
+	}
 
 	art := Artifact{
 		Version: leg.Version,
@@ -140,6 +154,36 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 	}
 	s.Log.Info("release image ready", "version", leg.Version, "dir", final)
 	return art, nil
+}
+
+// checkSignature verifies the signature bundle of a signed leg: the one
+// the leg carries (just fetched), which is then kept at path, or the one
+// kept at path from an earlier preparation.
+func (s *Store) checkSignature(path string, leg Leg) error {
+	if s.Verify == nil {
+		return errors.New("no signature verifier configured for a release resolved from the chain")
+	}
+	digest := *leg.Entry.Image.Digest
+	if leg.Bundle != nil {
+		if err := s.Verify(leg.Bundle, digest, leg.Version); err != nil {
+			return fmt.Errorf("signature: %w", err)
+		}
+		if err := writeFileSyncMode(path+".tmp", leg.Bundle, 0o600); err != nil {
+			return err
+		}
+		if err := os.Rename(path+".tmp", path); err != nil {
+			return err
+		}
+		return syncDir(s.Dir)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("signature bundle: %w", err)
+	}
+	if err := s.Verify(b, digest, leg.Version); err != nil {
+		return fmt.Errorf("signature: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) pull(ctx context.Context, leg Leg, rootfs string) error {
@@ -256,7 +300,11 @@ func treeHash(root string) (string, error) {
 }
 
 func writeFileSync(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	return writeFileSyncMode(path, data, 0o644)
+}
+
+func writeFileSyncMode(path string, data []byte, mode os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 	if err != nil {
 		return err
 	}

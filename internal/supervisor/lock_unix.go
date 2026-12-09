@@ -88,3 +88,31 @@ func checkPrivateDir(dir string) error {
 	}
 	return nil
 }
+
+// checkPrivateFile refuses a regular file someone else could have written:
+// it must be owned by this user and writable by no one else.
+func checkPrivateFile(path string) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	switch {
+	case !fi.Mode().IsRegular():
+		return fmt.Errorf("%s is not a regular file", path)
+	case fi.Mode().Perm()&0o022 != 0:
+		return fmt.Errorf("%s is writable by group or others (%v)", path, fi.Mode().Perm())
+	case !ok || int(st.Uid) != os.Geteuid():
+		return fmt.Errorf("%s is not owned by this user", path)
+	}
+	return nil
+}
+
+// signalGroup signals the child's process group (see childAttrs), so that
+// processes gnoland may start stop with it.
+func signalGroup(p *os.Process, sig syscall.Signal) error {
+	if err := syscall.Kill(-p.Pid, sig); err != nil {
+		return p.Signal(sig)
+	}
+	return nil
+}

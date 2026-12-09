@@ -109,7 +109,7 @@ func TestRealChainReplay(t *testing.T) {
 		// The real RPC watchers: the chain's halt param stays at the halt
 		// the ledger records, which must not be taken for an unknown one.
 		Live:         node.LiveHeight(),
-		HaltParam:    node.HaltParam(),
+		HaltParams:   node.HaltParams(),
 		PollInterval: time.Second,
 		StuckAfter:   2 * time.Minute,
 		Stdout:       logs,

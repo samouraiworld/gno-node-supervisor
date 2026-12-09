@@ -66,11 +66,33 @@ type Config struct {
 	// reported the range's end for StuckAfter, the child is stopped and the
 	// switch goes on as for an exit. Nil disables the check.
 	Live LiveHeight
-	// HaltParam reads the chain's node:p:halt_height from the running
-	// node. When the node stops moving at that height and the ledger does
-	// not record a halt there, the supervisor records the stop at once (see
-	// HaltMarkerFile), so that no restart runs this release past it.
-	HaltParam    LiveHeight
+	// HaltParams reads the chain's halt schedule from the running node.
+	// On the last range it drives the live switch: a scheduled halt is
+	// prepared, and a node idle at it is switched to the release its floor
+	// names. When the node stops moving at the chain's halt height and
+	// neither the ledger nor a scheduled switch explains it, the supervisor
+	// records the stop at once (see HaltMarkerFile). Nil, or a read that
+	// fails, means the halt state is unknown: no switch is made.
+	HaltParams HaltParamsReader
+	// NodeVersion reads the running node's build version, to confirm a
+	// switch.
+	NodeVersion func(ctx context.Context) (string, error)
+	// Releases resolves a halt's version floor to a verified release
+	// (source A). Nil disables live switches: the node stays at the halt.
+	Releases Releases
+	// PrepareOnly prepares the release of a scheduled halt but does not
+	// switch to it: at the halt the node is stopped and the operator runs
+	// gnosupervisor switch.
+	PrepareOnly bool
+	// CheckConfig checks the node's config again right before a switch.
+	CheckConfig func() error
+	// HaltConfirmAfter is how long a node must sit at a scheduled halt
+	// height before the halt is confirmed.
+	HaltConfirmAfter time.Duration
+	// SwitchWaitAlert is how often a switched node that waits for the
+	// network to resume is reported.
+	SwitchWaitAlert time.Duration
+
 	PollInterval time.Duration
 	StuckAfter   time.Duration
 	// StallAfter is how long a node may commit no block before the
@@ -94,10 +116,21 @@ type Config struct {
 // the plan which release runs the next block, so a restarted supervisor
 // resumes from the data directory, never from its own memory.
 func Run(ctx context.Context, c Config) error {
+	st, err := LoadState(c.DataDir)
+	if err != nil {
+		return err
+	}
+	l := &live{c: &c, st: st}
+	if st.Stopped != nil {
+		c.alert(st.Stopped.Reason, "height", st.Stopped.Height, "detail", st.Stopped.Detail)
+		return l.stoppedError()
+	}
+
 	var prefetch sync.WaitGroup
 	defer prefetch.Wait()
+	defer l.prepWG.Wait()
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel() // stops a prefetch still running when Run returns
+	defer cancel() // stops a prefetch or preparation still running when Run returns
 
 	failures := 0
 	for {
@@ -108,10 +141,44 @@ func Run(ctx context.Context, c Config) error {
 		if err := c.checkHaltMarker(height); err != nil {
 			return err
 		}
-		leg, err := c.Plan.Resolve(height + 1)
+		if sw := l.switching(); sw != nil && height < sw.Height {
+			// Recorded before the old node was stopped, which then had not
+			// committed the halt: the old release still runs these blocks.
+			c.Log.Warn("a switch was recorded but the node has not committed its halt; dropping it",
+				"halt_height", sw.Height, "committed_height", height)
+			if err := l.update(func(st *State) bool { st.Switching = nil; return true }); err != nil {
+				return err
+			}
+		}
+		leg, err := l.resolveLeg(height)
 		if err != nil {
 			return err
 		}
+		if p := l.pending(); p != nil {
+			switch {
+			case leg.Range.From > p.Height || c.Plan.HaltAt(p.Height):
+				// Crossed already, or now recorded by the ledger.
+				if err := l.update(func(st *State) bool { st.Pending = nil; return true }); err != nil {
+					return err
+				}
+			case height >= p.Height:
+				err := l.crossHalt(ctx, leg, height)
+				switch {
+				case err == nil:
+					failures = 0
+					continue // the switch is recorded: resolve the leg again
+				case errors.Is(err, errContinue):
+					if err := l.update(func(st *State) bool { st.Pending = nil; return true }); err != nil {
+						return err
+					}
+				case ctx.Err() != nil:
+					return nil
+				default:
+					return err
+				}
+			}
+		}
+
 		art, err := c.Artifacts.Prepare(ctx, leg)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -128,10 +195,13 @@ func Run(ctx context.Context, c Config) error {
 		prefetch.Go(func() {
 			c.prefetchNext(ctx, leg)
 		})
+		if p := l.pending(); p != nil && !p.Ready && p.Floor != "" {
+			l.prepare(ctx, leg.Version, *p)
+		}
 
 		c.Log.Info("starting gnoland", "version", leg.Version, "next_block", height+1,
 			"range_from", leg.Range.From, "range_to", leg.Range.To, "digest", art.Digest)
-		code, stuck, err := c.runChild(ctx, leg, art)
+		code, ev, err := c.runChild(ctx, l, leg, art)
 		if ctx.Err() != nil {
 			c.Log.Info("gnoland stopped", "exit_code", code)
 			// A halt can end the child just as the supervisor is told to
@@ -141,7 +211,7 @@ func Run(ctx context.Context, c Config) error {
 				if err != nil {
 					return err
 				}
-				if c.unknownHalt(leg, height, after) {
+				if c.unknownHalt(leg, height, after) && !l.scheduledAt(leg, after) {
 					return writeHaltMarker(c.DataDir, after)
 				}
 			}
@@ -149,6 +219,9 @@ func Run(ctx context.Context, c Config) error {
 		}
 		if err != nil {
 			return fmt.Errorf("start gnoland %s: %w", leg.Version, err)
+		}
+		if ev.failed != "" {
+			return l.stop(StopSwitchFailed, height, ev.failed)
 		}
 
 		after, err := c.Node.CommittedHeight()
@@ -162,7 +235,7 @@ func Run(ctx context.Context, c Config) error {
 			// with code 2 here (the halt is an unrecovered panic in the next
 			// block's BeginBlock); any other code at exactly this height is
 			// worth a warning but leads to the same next step.
-			if code == 2 || stuck {
+			if code == 2 || ev.stuck {
 				c.Log.Info("halt height reached; switching release", "version", leg.Version, "halt_height", after)
 			} else {
 				c.Log.Warn("gnoland exited at the halt height with an unexpected code; switching release",
@@ -176,12 +249,18 @@ func Run(ctx context.Context, c Config) error {
 			return fmt.Errorf("%s committed block %d, past the end of its range (%d): the ledger and the node disagree; stopping",
 				leg.Version, after, leg.Range.To)
 		}
+		if l.scheduledAt(leg, after) {
+			// The halt the chain scheduled: the next iteration crosses it.
+			c.Log.Info("scheduled halt reached", "version", leg.Version, "halt_height", after, "exit_code", code, "confirmed_live", ev.halted)
+			failures = 0
+			continue
+		}
 
 		if code == 2 && c.unknownHalt(leg, height, after) {
 			// Code 2 is an unrecovered panic, and a governance halt is one: a
-			// halt the ledger does not record yet. It may be an upgrade whose
-			// entry is not in this copy of the ledger (entries are written
-			// after the halt), with or without a version floor; restarting
+			// halt neither the ledger nor the chain's params (as last read)
+			// explain. It may be an upgrade whose entry is not in this copy of
+			// the ledger, read while the halt state was unknown; restarting
 			// this release could then run the next release's blocks. The
 			// refusal is written to the data directory, so that a restarted
 			// supervisor (by hand, or by systemd) refuses too.
@@ -195,6 +274,12 @@ func Run(ctx context.Context, c Config) error {
 		}
 		failures++
 		if failures > c.MaxRestarts {
+			if sw := l.switching(); sw != nil && sw.Version == leg.Version {
+				// No way back across the halt: the old release refuses to
+				// start after it (spec 3.5).
+				return l.stop(StopSwitchFailed, sw.Height, fmt.Sprintf("%s exited %d times in a row after the switch (last exit code %d)",
+					leg.Version, failures, code))
+			}
 			return fmt.Errorf("gnoland %s exited %d times in a row at height %d (last exit code %d); giving up",
 				leg.Version, failures, after, code)
 		}
@@ -269,15 +354,17 @@ func writeHaltMarker(dataDir string, h int64) error {
 }
 
 // recordIfUnknownHalt writes the halt marker when the running node sits at
-// the chain's halt height and the ledger records no halt there. A node at
-// the chain's halt height has committed it and will not commit the next
-// block, so there is no need to wait for it to look idle.
-func (c Config) recordIfUnknownHalt(ctx context.Context, leg Leg, h int64) {
-	if c.HaltParam == nil || h == c.ContinueAfterHalt || c.Plan.HaltAt(h) {
+// the chain's halt height and neither the ledger nor a scheduled switch
+// explains it: a pause (no version floor), or a halt the supervisor did not
+// see scheduled. A node at the chain's halt height has committed it and
+// will not commit the next block, so there is no need to wait for it to
+// look idle.
+func (c Config) recordIfUnknownHalt(ctx context.Context, l *live, leg Leg, h int64) {
+	if c.HaltParams == nil || h == c.ContinueAfterHalt || c.Plan.HaltAt(h) {
 		return
 	}
-	hh, err := c.HaltParam(ctx)
-	if err != nil || hh != h {
+	p, err := c.HaltParams(ctx)
+	if err != nil || p.Height != h || l.scheduledAt(leg, h) && p.Floor != "" {
 		return
 	}
 	if data, err := os.ReadFile(filepath.Join(c.DataDir, HaltMarkerFile)); err == nil && strings.TrimSpace(string(data)) == strconv.FormatInt(h, 10) {
@@ -286,6 +373,10 @@ func (c Config) recordIfUnknownHalt(ctx context.Context, leg Leg, h int64) {
 	if err := writeHaltMarker(c.DataDir, h); err != nil {
 		c.Log.Error("could not record the halt", "err", err)
 		return
+	}
+	if p.Floor == "" {
+		c.alert("halt-pause", "version", leg.Version, "halt_height", h,
+			"note", "no version floor: run again with --continue-after-halt once the network resumes")
 	}
 	c.Log.Error("the chain halted at a height the ledger does not record; this release will not be restarted past it",
 		"version", leg.Version, "halt_height", h)
@@ -314,11 +405,18 @@ func (c Config) prefetchNext(ctx context.Context, leg Leg) {
 	}
 }
 
+// childEvent is what the watcher saw while the child ran.
+type childEvent struct {
+	stuck  bool   // idle at its ledger range's halt height; stopped
+	halted bool   // confirmed at a scheduled live halt; stopped
+	failed string // a switched release that is not what was switched to
+}
+
 // runChild runs gnoland start on the data directory until it exits, or
 // until ctx is cancelled, which it forwards as SIGTERM. It returns the exit
-// code (-1 if a signal ended the process), and whether the supervisor
-// stopped a node it found idle at its range's halt height.
-func (c Config) runChild(ctx context.Context, leg Leg, art Artifact) (int, bool, error) {
+// code (-1 if a signal ended the process), and why the supervisor stopped
+// it, if it did.
+func (c Config) runChild(ctx context.Context, l *live, leg Leg, art Artifact) (int, childEvent, error) {
 	args := append([]string{
 		"start",
 		"--data-dir", c.DataDir,
@@ -348,32 +446,44 @@ func (c Config) runChild(ctx context.Context, leg Leg, art Artifact) (int, bool,
 		done <- cmd.Wait()
 	}()
 	if err := <-started; err != nil {
-		return -1, false, err
+		return -1, childEvent{}, err
 	}
 
-	stuck := make(chan struct{})
+	events := make(chan childEvent, 1)
 	watchCtx, stopWatch := context.WithCancel(ctx)
 	var watcher sync.WaitGroup
-	if c.Live != nil {
+	switch {
+	case c.Live == nil:
+		// Nothing to watch with; a switch is confirmed by the process
+		// running at all.
+		if err := l.started(leg); err != nil {
+			c.Log.Error("could not record the switch", "err", err)
+		}
+	case leg.Last():
 		watcher.Go(func() {
-			c.watchHalt(watchCtx, leg, stuck)
+			c.watchLive(watchCtx, l, leg, events)
+		})
+	default:
+		watcher.Go(func() {
+			c.watchHalt(watchCtx, l, leg, events)
 		})
 	}
 
-	var err error
-	stopped := false
+	var (
+		err error
+		ev  childEvent
+	)
 	select {
 	case err = <-done:
-	case <-stuck:
-		stopped = true
+	case ev = <-events:
 		err = c.stop(cmd, done)
 	case <-ctx.Done():
-		// Told to stop: if the node sits at a halt the ledger does not
-		// record, record it before stopping the node.
+		// Told to stop: if the node sits at a halt nothing explains, record
+		// it before stopping the node.
 		if c.Live != nil {
 			check, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			if h, herr := c.Live(check); herr == nil {
-				c.recordIfUnknownHalt(check, leg, h)
+				c.recordIfUnknownHalt(check, l, leg, h)
 			}
 			cancel()
 		}
@@ -384,39 +494,40 @@ func (c Config) runChild(ctx context.Context, leg Leg, art Artifact) (int, bool,
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil:
-		return 0, stopped, nil
+		return 0, ev, nil
 	case errors.As(err, &exitErr):
-		return exitErr.ExitCode(), stopped, nil
+		return exitErr.ExitCode(), ev, nil
 	default:
-		return -1, stopped, err
+		return -1, ev, err
 	}
 }
 
-// stop sends SIGTERM, then SIGKILL after StopTimeout, and returns Wait's error.
+// stop sends SIGTERM to the child's process group, then SIGKILL after
+// StopTimeout, and returns Wait's error.
 func (c Config) stop(cmd *exec.Cmd, done <-chan error) error {
-	_ = cmd.Process.Signal(syscall.SIGTERM)
+	_ = signalGroup(cmd.Process, syscall.SIGTERM)
 	select {
 	case err := <-done:
 		return err
 	case <-time.After(c.StopTimeout):
 		c.Log.Warn("gnoland did not stop in time; killing it", "timeout", c.StopTimeout)
-		_ = cmd.Process.Kill()
+		_ = signalGroup(cmd.Process, syscall.SIGKILL)
 		return <-done
 	}
 }
 
-// watchHalt watches the running node over RPC.
+// watchHalt watches a node replaying a ledger range over RPC.
 //
-// It closes stuck once the node has reported its range's last block,
+// It reports stuck once the node has reported its range's last block,
 // without moving, for StuckAfter. Only the ledger's halt heights are
 // watched, so stopping there is what the ledger asks for anyway.
 //
-// On every range, once the node has not moved for StuckAfter, it reads the
-// chain's halt height: if the node sits at a halt the ledger does not
-// record, it records the stop in the data directory (HaltMarkerFile), so
-// that no restart runs this release past it. After StallAfter without a new
-// block it logs an error; only the operator can tell what the halt was.
-func (c Config) watchHalt(ctx context.Context, leg Leg, stuck chan<- struct{}) {
+// Once the node has not moved for StuckAfter, it reads the chain's halt
+// height: if the node sits at a halt the ledger does not record, it records
+// the stop in the data directory (HaltMarkerFile), so that no restart runs
+// this release past it. After StallAfter without a new block it logs an
+// error; only the operator can tell what the halt was.
+func (c Config) watchHalt(ctx context.Context, l *live, leg Leg, events chan<- childEvent) {
 	lastHeight, lastMove := int64(-1), time.Now()
 	warned := false
 	t := time.NewTicker(c.PollInterval)
@@ -433,23 +544,124 @@ func (c Config) watchHalt(ctx context.Context, leg Leg, stuck chan<- struct{}) {
 		}
 		if h != lastHeight {
 			lastHeight, lastMove, warned = h, time.Now(), false
-			c.recordIfUnknownHalt(ctx, leg, h)
+			c.recordIfUnknownHalt(ctx, l, leg, h)
 			continue
 		}
 		idle := time.Since(lastMove)
 		if idle < c.StuckAfter {
 			continue
 		}
-		if !leg.Last() && h >= leg.Range.To {
+		if h >= leg.Range.To {
 			c.Log.Info("node is idle at its range's halt height without exiting; stopping it",
 				"version", leg.Version, "height", h, "halt_height", leg.Range.To)
-			close(stuck)
+			events <- childEvent{stuck: true}
 			return
 		}
 		if c.StallAfter > 0 && !warned && idle >= c.StallAfter {
 			c.Log.Error("the node has committed no block for a while; if the chain halted at a height the ledger does not record, update the ledger and restart",
 				"version", leg.Version, "height", h, "for", idle.Round(time.Second))
 			warned = true
+		}
+	}
+}
+
+// watchLive watches a node on the last range, the one that runs at the
+// chain's tip: it follows the chain's halt params, prepares the release a
+// scheduled halt names, confirms a halt the node sits at, and confirms a
+// switch the supervisor just made.
+//
+// A live halt is confirmed when the params, read now, still schedule the
+// halt the state file records, the node reports that height (or the next
+// one: block sync reports H+1), runs a release below the floor, and has not
+// moved for HaltConfirmAfter. A params read that fails confirms nothing:
+// the node is left at the halt (fail closed).
+func (c Config) watchLive(ctx context.Context, l *live, leg Leg, events chan<- childEvent) {
+	lastHeight, lastMove := int64(-1), time.Now()
+	stallWarned, paramsWarned := false, false
+	confirming := l.switching()
+	var doneAt int64 // switch-done once the node commits this height
+	lastWait := time.Now()
+	t := time.NewTicker(c.PollInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		h, err := c.Live(ctx)
+		if err != nil {
+			continue
+		}
+		if h != lastHeight {
+			lastHeight, lastMove, stallWarned = h, time.Now(), false
+			c.recordIfUnknownHalt(ctx, l, leg, h)
+		}
+
+		if confirming != nil && confirming.Version == leg.Version {
+			if c.NodeVersion != nil {
+				v, err := c.NodeVersion(ctx)
+				if err != nil {
+					continue
+				}
+				if versionLabel(v) != leg.Version {
+					events <- childEvent{failed: fmt.Sprintf("switched to %s but the node reports version %q", leg.Version, v)}
+					return
+				}
+			}
+			if err := l.started(leg); err != nil {
+				c.Log.Error("could not record the switch", "err", err)
+				continue
+			}
+			doneAt, lastWait = confirming.Height+2, time.Now()
+			confirming = nil
+		}
+		if doneAt > 0 {
+			switch {
+			case h >= doneAt:
+				c.alert("switch-done", "version", leg.Version, "height", h)
+				doneAt = 0
+			case time.Since(lastWait) >= c.SwitchWaitAlert:
+				// The network resumes once 2/3 of the power has switched:
+				// that can take hours, and is no reason to act.
+				c.alert("switch-waiting", "version", leg.Version, "height", h, "waiting_for", doneAt)
+				lastWait = time.Now()
+			}
+		}
+
+		idle := time.Since(lastMove)
+		if c.HaltParams == nil {
+			if !paramsWarned {
+				c.alert("halt-params-unreadable", "err", "the node's RPC does not listen on TCP")
+				paramsWarned = true
+			}
+		} else if p, err := c.HaltParams(ctx); err != nil {
+			if !paramsWarned {
+				c.alert("halt-params-unreadable", "err", err, "note", "no halt is prepared or confirmed until they can be read")
+				paramsWarned = true
+			}
+		} else {
+			if paramsWarned {
+				c.Log.Info("halt params readable again")
+				paramsWarned = false
+			}
+			l.observe(ctx, leg, h, p)
+			if pend := l.pending(); pend != nil && pend.Height == p.Height && pend.Floor == p.Floor &&
+				pend.Height >= leg.Range.From && (h == pend.Height || h == pend.Height+1) && idle >= c.HaltConfirmAfter {
+				if pend.Floor == "" {
+					c.recordIfUnknownHalt(ctx, l, leg, pend.Height)
+				} else {
+					c.Log.Info("node is idle at the scheduled halt; stopping it", "version", leg.Version,
+						"height", h, "halt_height", pend.Height, "floor", pend.Floor)
+					events <- childEvent{halted: true}
+					return
+				}
+			}
+		}
+
+		if c.StallAfter > 0 && !stallWarned && idle >= c.StallAfter && doneAt == 0 {
+			c.Log.Error("the node has committed no block for a while", "version", leg.Version, "height", h, "for", idle.Round(time.Second))
+			stallWarned = true
 		}
 	}
 }

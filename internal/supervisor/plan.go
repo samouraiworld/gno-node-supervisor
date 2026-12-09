@@ -23,6 +23,13 @@ type Leg struct {
 	// Entry is the ledger entry for Version; its image digest names the
 	// artifact.
 	Entry upgrades.Entry
+	// Signed is set for a release resolved from a halt's version floor
+	// (source A) rather than pinned by the ledger: its signature bundle is
+	// kept next to the artifact and verified again before each start.
+	Signed bool
+	// Bundle, when set, is the signature bundle just fetched for Signed:
+	// the store keeps it.
+	Bundle []byte
 }
 
 // Last reports whether the leg is the open-ended last range.

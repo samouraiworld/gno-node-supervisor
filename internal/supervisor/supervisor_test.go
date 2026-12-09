@@ -411,11 +411,11 @@ func TestRunRecordsAnUnknownHaltAtTheTip(t *testing.T) {
 	chain.Halts = append(chain.Halts, fakeHalt{Height: 75}) // no floor
 	h := newHarness(t, chain)
 	h.cfg.Live = func(context.Context) (int64, error) { return readHeight(h.dataDir), nil }
-	h.cfg.HaltParam = func(context.Context) (int64, error) {
+	h.cfg.HaltParams = func(context.Context) (HaltParams, error) {
 		if readHeight(h.dataDir) >= 75 {
-			return 75, nil
+			return HaltParams{Height: 75}, nil
 		}
-		return 60, nil
+		return HaltParams{Height: 60, Floor: "v1.2.0"}, nil
 	}
 	h.cfg.PollInterval = 5 * time.Millisecond
 	h.cfg.StuckAfter = 50 * time.Millisecond
@@ -440,11 +440,11 @@ func TestRunRecordsAnUnknownHaltAtOnce(t *testing.T) {
 			chain.Halts = append(chain.Halts, fakeHalt{Height: 75}) // no floor
 			h := newHarness(t, chain)
 			h.cfg.Live = func(context.Context) (int64, error) { return readHeight(h.dataDir), nil }
-			h.cfg.HaltParam = func(context.Context) (int64, error) {
+			h.cfg.HaltParams = func(context.Context) (HaltParams, error) {
 				if readHeight(h.dataDir) >= 75 {
-					return 75, nil
+					return HaltParams{Height: 75}, nil
 				}
-				return 60, nil // the last halt's param stays set
+				return HaltParams{Height: 60, Floor: "v1.2.0"}, nil // the last halt's params stay set
 			}
 			h.cfg.PollInterval = poll
 			h.cfg.StuckAfter = time.Hour
