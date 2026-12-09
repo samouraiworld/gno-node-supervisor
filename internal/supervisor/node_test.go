@@ -114,7 +114,7 @@ func TestLiveHeight(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/status":
-			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","result":{"sync_info":{"latest_block_height":"1651500"}}}`))
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","result":{"node_info":{"version":"v1.0.0-rc.0"},"build_version":"v1.8.0","sync_info":{"latest_block_height":"1651500"}}}`))
 		case "/abci_query":
 			// What a node answers: the param JSON-encoded (an int64 as a
 			// string), base64-encoded.
@@ -151,6 +151,9 @@ func TestLiveHeight(t *testing.T) {
 		h, err := live(context.Background())
 		require.NoError(t, err, laddr)
 		assert.Equal(t, int64(1651500), h, laddr)
+		v, err := n.NodeVersion()(context.Background())
+		require.NoError(t, err, laddr)
+		assert.Equal(t, "v1.8.0", v, laddr, "the release tag, not the p2p protocol version")
 		hp, err := n.HaltParams()(context.Background())
 		require.NoError(t, err, laddr)
 		assert.Equal(t, HaltParams{Height: 1651500, Floor: "v1.8.0"}, hp, laddr)

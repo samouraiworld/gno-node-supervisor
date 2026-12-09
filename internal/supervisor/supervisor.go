@@ -300,7 +300,7 @@ func Run(ctx context.Context, c Config) error {
 const HaltMarkerFile = "gnosupervisor.halt"
 
 func unknownHaltError(who string, h int64) error {
-	return fmt.Errorf("%s stopped with code 2 after committing block %d, which the ledger does not record as a halt: "+
+	return fmt.Errorf("%s halted after committing block %d, which the ledger does not record as a halt: "+
 		"if an upgrade happened there, update the ledger; if it was a pause, run again with --continue-after-halt %d",
 		who, h, h)
 }

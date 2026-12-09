@@ -238,8 +238,10 @@ func abciParam(ctx context.Context, client *http.Client, base, key string) (stri
 	return v, nil
 }
 
-// NodeVersion returns a reader of the running node's build version
-// (tm2's version.Version, set at release build time), from /status.
+// NodeVersion returns a reader of the running node's build version, from
+// /status: result.build_version is tm2's version.Version, the release tag
+// set at build time. (result.node_info.version is the p2p protocol version,
+// the same in every release.)
 func (n *Node) NodeVersion() func(ctx context.Context) (string, error) {
 	base := n.rpcBase()
 	if base == "" {
@@ -249,15 +251,13 @@ func (n *Node) NodeVersion() func(ctx context.Context) (string, error) {
 	return func(ctx context.Context) (string, error) {
 		var st struct {
 			Result struct {
-				NodeInfo struct {
-					Version string `json:"version"`
-				} `json:"node_info"`
+				BuildVersion string `json:"build_version"`
 			} `json:"result"`
 		}
 		if err := getJSON(ctx, client, base+"/status", &st); err != nil {
 			return "", err
 		}
-		return st.Result.NodeInfo.Version, nil
+		return st.Result.BuildVersion, nil
 	}
 }
 

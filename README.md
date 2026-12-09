@@ -157,6 +157,16 @@ REALCHAIN_ENV=${TMPDIR:-/tmp}/gnosupervisor-devchain-$(id -u)/run/nodeb.env \
 scripts/devchain.sh down --purge
 ```
 
+`scripts/devnet-live.sh` runs the live halt switch on a real local chain: its only validator runs under the supervisor, a GovDAO proposal halts the chain with a version floor, and the release images come from a local registry, signed with a test identity (`scripts/testsign`: a throwaway certificate authority and a release policy bound to the chain `dev`). It needs Docker for the registry and the image builds, and the same `GNOROOT`:
+
+```shell
+export GNOROOT=/path/to/gno     # Linux only
+scripts/devnet-live.sh setup     # binaries, registry, signed release images, test CA and policy
+scripts/devnet-live.sh run A     # A voted halt, B pause, C halt params unreadable,
+                                 # D supervisor killed mid-switch, E wrong signature
+scripts/devnet-live.sh rm-registry
+```
+
 ## License
 
 GNO Network General Public License, version 6 or later: see [`LICENSE.md`](LICENSE.md). This program links packages of [gno](https://github.com/gnolang/gno), whose license carries additional attribution terms.
