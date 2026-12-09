@@ -155,7 +155,7 @@ qparam() { gk query "params/$1" -remote "tcp://127.0.0.1:$A_RPC" 2>/dev/null | s
 cmd_up() {
 	[ -x "$BIN/gnoland-$OLD" ] && [ -x "$BIN/gnoland-$NEW" ] || cmd_build
 	for p in "$A_RPC" "$A_P2P"; do port_free "$p" || die "port $p busy"; done
-	[ ! -e "$RUN" ] || die "$RUN exists; run '$0 cleanup' first"
+	[ ! -e "$RUN" ] || die "$RUN exists; run '$0 down --purge' first"
 	mkdir -p "$RUN" "$LOGS"
 
 	# gnokey home with test1 (GovDAO member once InitWithUsers ran).

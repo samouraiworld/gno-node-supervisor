@@ -16,7 +16,7 @@ What it does:
 
 What it does not do yet:
 
-- **no live halt switch**: a node at the tip that reaches a future GovDAO halt stays up, halted, on its release. The switch to the approved release is milestone 2;
+- **no live halt switch**: a node at the tip that reaches a future GovDAO halt stays up, halted, on its release. The switch to the approved release is milestone 2. Do not run a validator under this version: it would stop at the next halt and miss blocks until someone switches it by hand;
 - no autoheal (restart of a stuck node, snapshot restore), no cosign signature check, no metrics or alerts.
 
 A gnoland-1 replay from genesis, range by range, has not been run yet; the documented joining path is still in gno's [`misc/deployments/mainnet.gno.land/UPGRADES.md`](https://github.com/gnolang/gno/blob/master/misc/deployments/mainnet.gno.land/UPGRADES.md). Replay on a non-signing node.
@@ -46,7 +46,7 @@ gnosupervisor run \
 - `--cache-dir`: where release images are extracted, one directory per image digest and platform. It must be owned by the supervisor's user and writable by no one else: the supervisor runs what it holds.
 - Arguments after `--` are passed to `gnoland start`. `--data-dir`, `--genesis` and `--gnoroot-dir` are set by the supervisor.
 - `--continue-after-halt <H>`: go on, on the same release, after a stop at height H that the ledger does not record (a pause). See below.
-- `--platform` (default: the host's), `--registry` (a mirror replacing `https://ghcr.io`), `--stop-timeout`, `--max-restarts`, `--log-format text|json`.
+- `--platform` (default: the host's), `--registry` (a registry base URL replacing `https://<host>` of the ledger's image references: a mirror), `--stop-timeout`, `--max-restarts`, `--log-format text|json`.
 
 The supervisor takes a lock on the data directory, forwards `SIGINT`/`SIGTERM` to gnoland, and kills it after `--stop-timeout`. Logs go to stderr; gnoland's output is passed through.
 

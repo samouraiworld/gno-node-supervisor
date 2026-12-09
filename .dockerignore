@@ -1,2 +1,5 @@
 .git
+.claude/
+.env*
+*.local.*
 build/
