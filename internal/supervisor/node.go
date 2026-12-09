@@ -226,7 +226,7 @@ func abciParam(ctx context.Context, client *http.Client, base, key string) (stri
 	}
 	rb := r.Result.Response.ResponseBase
 	if r.Error != nil || rb.Error != nil {
-		return "", fmt.Errorf("abci_query params/%s failed: %s", key, rb.Log)
+		return "", fmt.Errorf("abci_query params/%s failed: %v %v %s", key, r.Error, rb.Error, rb.Log)
 	}
 	if len(rb.Data) == 0 {
 		return "", nil
