@@ -1,0 +1,47 @@
+# A non-signing gno.land node run by gnosupervisor, as the container's main
+# process. Example for gnoland-1: replay from genesis across every upgrade the
+# ledger records.
+#
+#   GNOSUPERVISOR_IMAGE   the gnosupervisor image, pinned by digest in production
+#                         (image@sha256:...); a local build
+#                         (docker build -f deploy/Dockerfile .) is for development
+#   LEDGER                the chain's upgrades.json, from a gno checkout you trust
+#                         (misc/deployments/mainnet.gno.land/upgrades.json)
+#   GENESIS               the genesis.json the ledger records (sha256 checked)
+#
+# Arguments after `--` go to `gnoland start`. `--lazy` makes gnoland create
+# config/config.toml and the node's secrets on first start; it keeps existing
+# files. Do not use `--lazy` on a validator: if its key is missing, gnoland
+# creates a new one and the node starts as a non-validator without an error.
+# Peers and other node settings go in config/config.toml of the data volume
+# (`gnoland config set`), or after `--`. A bind mount instead of a named
+# volume must be owned by uid 65532 and writable by no one else.
+
+services:
+  gnosupervisor:
+    image: ${GNOSUPERVISOR_IMAGE:?set GNOSUPERVISOR_IMAGE}
+    command:
+      - run
+      - --ledger=/etc/gnosupervisor/upgrades.json
+      - --genesis=/etc/gnosupervisor/genesis.json
+      - --data-dir=/data
+      - --cache-dir=/cache
+      - --log-format=json
+      - --
+      - --lazy
+    # No restart policy: restarts belong to the supervisor (--max-restarts).
+    restart: "no"
+    # Above the supervisor's --stop-timeout (60 s), so gnoland can flush its
+    # state before Docker kills the container.
+    stop_grace_period: 75s
+    volumes:
+      - ${LEDGER:?set LEDGER}:/etc/gnosupervisor/upgrades.json:ro
+      - ${GENESIS:?set GENESIS}:/etc/gnosupervisor/genesis.json:ro
+      - gnoland-data:/data
+      - gnosupervisor-cache:/cache
+    ports:
+      - "26656:26656"
+
+volumes:
+  gnoland-data:
+  gnosupervisor-cache:
