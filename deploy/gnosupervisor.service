@@ -1,0 +1,40 @@
+# Example systemd unit: gnosupervisor runs one gnoland node as its child.
+# Adjust the paths, the user and the gnoland flags after `--`.
+#
+# Restart=on-failure restarts the supervisor, which reads the release to run
+# from the data directory (its state file and the node's height): it cannot
+# bring an old gnoland back after a halt. Exit code 3 is a stop the operator
+# lifts (gnosupervisor resume, or gnosupervisor switch in prepare-only mode):
+# systemd must not restart on it.
+
+[Unit]
+Description=gno.land node under gnosupervisor
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=1h
+StartLimitBurst=5
+
+[Service]
+User=gnoland
+Group=gnoland
+ExecStart=/usr/local/bin/gnosupervisor run \
+    --ledger /etc/gnosupervisor/upgrades.json \
+    --genesis /etc/gnosupervisor/genesis.json \
+    --data-dir /var/lib/gnoland \
+    --cache-dir /var/cache/gnosupervisor \
+    --log-format json \
+    -- --log-level info
+Restart=on-failure
+RestartSec=10s
+RestartPreventExitStatus=3
+# The supervisor stops gnoland itself (SIGTERM, then SIGKILL after
+# --stop-timeout, 60 s): give it longer, and signal only the supervisor.
+KillMode=mixed
+TimeoutStopSec=90s
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/gnoland /var/cache/gnosupervisor
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

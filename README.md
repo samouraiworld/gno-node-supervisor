@@ -4,20 +4,23 @@
 
 Built on [gno.land](https://gno.land).
 
-## Status: milestone 1
+## Status: milestone 2
 
-This first version is the supervisor of [gnolang/gno#6530](https://github.com/gnolang/gno/pull/6530), moved to its own repository, with a container image and CI. Design and scope: [`docs/adr-upgrade-supervisor.md`](docs/adr-upgrade-supervisor.md).
+Design and scope: [`docs/adr-upgrade-supervisor.md`](docs/adr-upgrade-supervisor.md) (milestone 1, ported from [gnolang/gno#6530](https://github.com/gnolang/gno/pull/6530)) and the live halt below.
 
 What it does:
 
 - **historical replay**: a node syncing from genesis switches release at every past halt the ledger records;
+- **live halt switch**: at the chain's tip, a halt GovDAO votes is prepared ahead (the release its version floor names is resolved, its signature verified, its image pulled) and the node is switched to it when it reaches the halt;
+- `--prepare-only`: the same preparation, but the node is stopped at the halt and the operator switches;
 - runs as a systemd service or as the main process of a container (no Docker socket);
-- pulls each release from its image digest and verifies every byte against that digest.
+- pulls each release by image digest and verifies every byte against that digest; a release chosen by a vote must carry a signature of gnolang's release workflow for its own tag.
 
 What it does not do yet:
 
-- **no live halt switch**: a node at the tip that reaches a future GovDAO halt stays up, halted, on its release. The switch to the approved release is milestone 2. Do not run a validator under this version: it would stop at the next halt and miss blocks until someone switches it by hand;
-- no autoheal (restart of a stuck node, snapshot restore), no cosign signature check, no metrics or alerts.
+- no autoheal (restart of a stuck node, snapshot restore), no operator approval gate (`require_approval`), no metrics: alerts are log lines (`alert=<name>`);
+- live halts are detected from the node's height and the chain's halt params over the node's RPC (the handoff of gnolang/gno#6528 is not used);
+- no published, signed image of the supervisor itself.
 
 A gnoland-1 replay from genesis, range by range, has not been run yet; the documented joining path is still in gno's [`misc/deployments/mainnet.gno.land/UPGRADES.md`](https://github.com/gnolang/gno/blob/master/misc/deployments/mainnet.gno.land/UPGRADES.md). Replay on a non-signing node.
 
@@ -46,13 +49,16 @@ gnosupervisor run \
 - `--cache-dir`: where release images are extracted, one directory per image digest and platform. It must be owned by the supervisor's user and writable by no one else: the supervisor runs what it holds.
 - Arguments after `--` are passed to `gnoland start`. `--data-dir`, `--genesis` and `--gnoroot-dir` are set by the supervisor.
 - `--continue-after-halt <H>`: go on, on the same release, after a stop at height H that the ledger does not record (a pause). See below.
-- `--platform` (default: the host's), `--registry` (a registry base URL replacing `https://<host>` of the ledger's image references: a mirror), `--stop-timeout`, `--max-restarts`, `--log-format text|json`.
+- `--release-policy <file>`: the signing identity a release must have to be run after a live halt (see below). Default: gnolang's release workflow, on the public-good Sigstore.
+- `--prepare-only`: at a live halt, prepare and verify the release, stop the node, and wait for `gnosupervisor switch`.
+- `--poll-interval` (5 s), `--halt-confirm-after` (60 s): how often the node is polled, and how long it must sit at a scheduled halt before the halt is confirmed.
+- `--platform` (default: the host's), `--registry` (a registry base URL replacing `https://<host>` of every image reference: a mirror), `--stop-timeout`, `--max-restarts`, `--log-format text|json`.
 
 The supervisor takes a lock on the data directory, forwards `SIGINT`/`SIGTERM` to gnoland, and kills it after `--stop-timeout`. Logs go to stderr; gnoland's output is passed through.
 
 ## How it picks a release
 
-For the node's last committed height `h` (read from the stopped node's state database), the release for block `h + 1` is the one `upgrades.Ledger.BlockRanges` assigns. If rolling patches were released into that range, the last one is used. On gnoland-1 that gives:
+For the node's last committed height `h` (read from the stopped node's state database), the release for block `h + 1` is the one `upgrades.Ledger.BlockRanges` assigns, unless the state file records a live switch the ledger does not record yet (see below). If rolling patches were released into that range, the last one is used. On gnoland-1 that gives:
 
 | Blocks | Release |
 | --- | --- |
@@ -67,14 +73,58 @@ When gnoland exits, the supervisor reads the committed height again:
 
 - at the end of the range, it moves to the next release (a node catching up exits with code 2 there);
 - past the end, it stops;
-- after code 2 anywhere else, it stops: that is a halt the ledger does not record, which may be an upgrade missing from your copy of the ledger. The stop is recorded in `gnosupervisor.halt` in the data directory, so running again refuses too. Update the ledger, or, if it was a pause, run again with `--continue-after-halt <H>`;
+- at a live halt the chain scheduled, it switches (see Live halts);
+- after code 2 anywhere else, it stops: that is a halt neither the ledger nor the chain's params (as last read) explain, which may be an upgrade missing from your copy of the ledger. The stop is recorded in `gnosupervisor.halt` in the data directory, so running again refuses too. Update the ledger, or, if it was a pause, run again with `--continue-after-halt <H>`;
 - any other exit restarts the same release with a backoff, up to `--max-restarts` times in a row without progress.
 
-A node that has left block sync before a halt stays up there instead of exiting. The supervisor polls the node's RPC (`rpc.laddr`, which must listen on TCP for this) and stops a node idle at its range's end for 2 minutes. A node at a halt the ledger does not record (read from the chain's `node:p:halt_height` at every new height) is left up, and the stop is recorded in `gnosupervisor.halt` as above. On any range, a node that commits no block for 10 minutes is logged as an error.
+A node that has left block sync before a halt stays up there instead of exiting. The supervisor polls the node's RPC (`rpc.laddr`, which must listen on TCP for this) and stops a node idle at its range's end for 2 minutes. A node at a halt the ledger does not record and that was not scheduled with a version floor (read from the chain's halt params at every new height) is left up, and the stop is recorded in `gnosupervisor.halt` as above. On any range, a node that commits no block for 10 minutes is logged as an error.
+
+## Live halts
+
+A live halt is a GovDAO proposal that sets `node:p:halt_height` (H) and `node:p:halt_min_version` (the version floor). The ledger records it only after the chain has crossed it, so the supervisor reads both params over the node's RPC (`abci_query`) at every poll, on the ledger's last range.
+
+1. **Scheduled.** When H is above the node's height, the halt is recorded in the state file (`alert=halt-scheduled`) and its release is prepared: the floor's tag in `ghcr.io/gnolang/gno/gnoland` is resolved to a digest, a signature of that digest is looked up (Sigstore bundles cosign attaches to the image) and verified against the release policy, and the image is pulled into the cache (`alert=halt-ready`). A failure is retried with backoff (`alert=halt-not-ready`). A floor that is not above the running version, or a pre-release on gnoland-1, is refused. A re-vote replaces the pending halt; H set back to 0 drops it (`alert=halt-cancelled`).
+2. **Confirmed.** The node is at the halt when the params, read again, still name the pending halt, the node reports H (or H + 1 while in block sync), runs a release below the floor, and has committed no block for `--halt-confirm-after`; or when gnoland exits after committing H (a node catching up exits with code 2 there).
+3. **Switched.** The supervisor stops the node, checks that it committed H and that its config is still one it can run (`halt_height = 0`, `skip_upgrade_height = 0`, pebbledb), records the switch (`alert=switching`), verifies the cached image and its signature again, and starts the new release. It confirms the switch when the node runs and reports the new version (`alert=switch-started`), then when the node commits H + 2 (`alert=switch-done`): until 2/3 of the voting power has switched, the chain does not move, which can take hours (`alert=switch-waiting` every 15 minutes) and is no reason to act.
+
+There is no way back across H: the old release refuses to start after it. If the new release keeps exiting before the switch is done, the supervisor stops after `--max-restarts` and stays stopped (`alert=switch-failed`) until the operator runs `gnosupervisor resume`.
+
+The supervisor fails closed. Halt params it cannot read (the RPC does not answer, or does not listen on TCP) schedule and confirm nothing: a node at the tip stays at the halt, untouched; a node that exits there stops the supervisor, which records the halt it cannot explain (`gnosupervisor.halt`, as below). At the halt without a verified release, the node stays stopped while preparation is retried. A halt with an empty floor is a pause: no switch (`alert=halt-pause`); once the network resumes, run again with `--continue-after-halt H`.
+
+### Release policy
+
+By default a release must be signed by `https://github.com/gnolang/gno/.github/workflows/release-docker.yml@refs/tags/<version>` (issuer `https://token.actions.githubusercontent.com`), from source repository `https://github.com/gnolang/gno` and ref `refs/tags/<version>`, with a transparency log entry and a certificate timestamp of the public-good Sigstore instance. Its trusted root comes from Sigstore's TUF repository and is cached in `<cache-dir>/tuf`, so a signature is verified again offline before every start. The signature is kept next to the image in the cache.
+
+`--release-policy` replaces any of these with a JSON file bound to one chain; the supervisor logs the policy at every start:
+
+```json
+{
+  "chain_id": "test11",
+  "repository": "ghcr.io/gnolang/gno/gnoland",
+  "identity": "https://github.com/gnolang/gno/.github/workflows/release-docker.yml@refs/tags/{version}",
+  "issuer": "https://token.actions.githubusercontent.com",
+  "source_repository": "https://github.com/gnolang/gno",
+  "allow_prerelease": true,
+  "trusted_root": "/etc/gnosupervisor/trusted_root.json"
+}
+```
+
+A devnet signs with a test identity: a `trusted_root` of its own and `"transparency_log": 0, "certificate_timestamps": 0`. These lower thresholds are refused without a custom trusted root and always on gnoland-1, where pre-releases are refused too. There is no way to skip the signature check.
+
+### State file and operator commands
+
+`gnosupervisor.state` in the data directory (JSON, mode 0600, owned by the supervisor's user) records the live switches made, the pending halt and its prepared release, a switch in progress, and a stop only the operator lifts. It is written atomically before every action. The release that runs block `h + 1` is the ledger's for the heights the ledger covers, and the state file's above the last halt the ledger records; a ledger and a state file that disagree on a halt both record stop the supervisor. A supervisor killed in the middle of a switch resumes it from the state file.
+
+A stop the operator lifts makes `gnosupervisor run` exit with code 3, at once and at every restart. These commands take the data directory lock, so they refuse to run beside a supervisor:
+
+- `gnosupervisor status --data-dir <dir>` prints the state file;
+- `gnosupervisor switch --data-dir <dir>` approves the switch a `--prepare-only` supervisor stopped at; the next `run` switches;
+- `gnosupervisor resume --data-dir <dir>` lifts another stop (a failed switch);
+- `gnosupervisor init --ledger <upgrades.json> --version vX.Y.Z@sha256:<digest>` records the release of a node that crossed a halt the ledger does not record yet, without this supervisor; its signature must pass the release policy.
 
 ## Artifacts
 
-Each release is pulled from its ledger image digest (`ghcr.io/gnolang/gno/gnoland@sha256:…`) over the registry HTTP API, with no container runtime. The index, the platform manifest and every layer are checked against their digests. Only `/usr/bin/gnoland` (a static binary) and `/gnoroot` (the stdlibs of the same commit) are extracted. A cached artifact is re-hashed before each use.
+Each release is pulled from its ledger image digest (or, after a live halt, the digest the state file records) (`ghcr.io/gnolang/gno/gnoland@sha256:…`) over the registry HTTP API, with no container runtime. The index, the platform manifest and every layer are checked against their digests. Only `/usr/bin/gnoland` (a static binary) and `/gnoroot` (the stdlibs of the same commit) are extracted. A cached artifact is re-hashed before each use.
 
 ## Containers
 
@@ -88,7 +138,7 @@ GNOSUPERVISOR_IMAGE=gnosupervisor LEDGER=$PWD/upgrades.json GENESIS=$PWD/genesis
 
 In production, pin the image by digest (`GNOSUPERVISOR_IMAGE=<image>@sha256:…`): the supervisor decides which binary runs the node. No image is published yet.
 
-[`deploy/compose.yml`](deploy/compose.yml) runs a non-signing node; its `--lazy` creates the node's config and keys on first start and must not be used on a validator. Give the container no restart policy (see gno's `misc/deployments/mainnet.gno.land/VALIDATOR.md`): restarts belong to the supervisor. Set `stop_grace_period` above `--stop-timeout` (60 s by default; Docker's default grace period is 10 s). Replay on a non-signing node; the lock does not stop a second machine signing with the same key.
+[`deploy/compose.yml`](deploy/compose.yml) runs a non-signing node; its `--lazy` creates the node's config and keys on first start and must not be used on a validator. Its restart policy, `on-failure:5`, is an exception to gno's `misc/deployments/mainnet.gno.land/VALIDATOR.md` ("no restart policy"), which exists because Docker would bring an old gnoland back after a halt: here Docker restarts the supervisor, which reads the release to run from the data volume. [`deploy/gnosupervisor.service`](deploy/gnosupervisor.service) is a systemd unit; it does not restart on exit code 3. Set `stop_grace_period` above `--stop-timeout` (60 s by default; Docker's default grace period is 10 s). Replay on a non-signing node; the lock does not stop a second machine signing with the same key.
 
 ## Tests
 
