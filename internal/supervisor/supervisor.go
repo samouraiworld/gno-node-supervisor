@@ -171,7 +171,7 @@ func Run(ctx context.Context, c Config) error {
 				if err := l.update(func(st *State) bool { st.Pending = nil; return true }); err != nil {
 					return err
 				}
-			case height > p.Height && (p.Confirmed || p.Approved):
+			case height > p.Height && (p.Confirmed || p.Approved) && !sameRelease(leg, *p):
 				return fmt.Errorf("the node committed block %d, past the halt at %d it was stopped at, before this supervisor switched it: "+
 					"something ran it outside the supervisor; stopping", height, p.Height)
 			case height > p.Height:
@@ -300,13 +300,14 @@ func Run(ctx context.Context, c Config) error {
 			// confirmed. A live halt was confirmed by the watcher before it
 			// stopped the node. Code 2 is any panic, gnoland's halt among
 			// them: the next iteration starts the release before the halt to
-			// see gnoland refuse it there; a second code 2 is no refusal.
-			if code == 2 {
-				if probed == after {
-					panicked = 0
-				} else {
-					panicked = after
-				}
+			// see gnoland refuse it there. Only gnoland's startup refusal
+			// (exit 1) counts: a second code 2, a kill or a timeout is no
+			// refusal.
+			switch {
+			case probed == after && code != 1:
+				panicked = 0
+			case probed != after && code == 2:
+				panicked = after
 			}
 			c.Log.Info("scheduled halt reached", "version", leg.Version, "halt_height", after, "exit_code", code, "confirmed_live", ev.halted)
 			failures = 0

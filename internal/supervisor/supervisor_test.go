@@ -37,15 +37,18 @@ const (
 )
 
 type fakeChain struct {
-	Halts      []fakeHalt  `json:"halts"`
-	Ranges     []fakeRange `json:"ranges"`
-	Tip        int64       `json:"tip"`      // the network's height: idle there
-	CrashAt    int64       `json:"crash_at"` // exit 1 once before this block
-	PanicAt    int64       `json:"panic_at"` // exit 2 after this block, every time
-	Past       int64       `json:"past"`     // keep committing past halts up to this
-	IgnoreTerm bool        `json:"ignore_term"`
-	StayAtHalt bool        `json:"stay_at_halt"` // a node in consensus mode
-	StayAt     int64       `json:"stay_at"`      // the same, at this halt only
+	Halts   []fakeHalt  `json:"halts"`
+	Ranges  []fakeRange `json:"ranges"`
+	Tip     int64       `json:"tip"`      // the network's height: idle there
+	CrashAt int64       `json:"crash_at"` // exit 1 once before this block
+	PanicAt int64       `json:"panic_at"` // exit 2 after this block, every time
+	// Once it panicked at PanicAt, every later start exits with this code
+	// (a kill, a timeout): not gnoland's refusal.
+	AfterPanic int   `json:"after_panic"`
+	Past       int64 `json:"past"` // keep committing past halts up to this
+	IgnoreTerm bool  `json:"ignore_term"`
+	StayAtHalt bool  `json:"stay_at_halt"` // a node in consensus mode
+	StayAt     int64 `json:"stay_at"`      // the same, at this halt only
 	// From block SlowFrom on, each block takes BlockMs: the live watcher
 	// polls, so it sees heights only when they last.
 	SlowFrom int64 `json:"slow_from"`
@@ -112,6 +115,11 @@ func fakeGnoland(args []string) int {
 		}
 	}
 
+	panicMarker := filepath.Join(*dataDir, "panicked")
+	if _, err := os.Stat(panicMarker); err == nil && chain.AfterPanic != 0 {
+		return chain.AfterPanic
+	}
+
 	term := make(chan os.Signal, 1)
 	signal.Notify(term, syscall.SIGTERM)
 	crashMarker := filepath.Join(*dataDir, "crashed")
@@ -127,6 +135,7 @@ func fakeGnoland(args []string) int {
 		}
 		if b == chain.PanicAt+1 && chain.PanicAt > 0 {
 			fmt.Fprintf(os.Stderr, "panic: something unrelated at %d\n", b)
+			os.WriteFile(panicMarker, nil, 0o644)
 			return 2
 		}
 		if b == chain.CrashAt {

@@ -140,6 +140,26 @@ func TestLivePanicAtTheHaltIsNoConfirmation(t *testing.T) {
 	assert.NotContains(t, h.logs.String(), "alert=switching")
 }
 
+// After a code 2 at the halt, only gnoland's refusal (exit 1) of the
+// release before it confirms the halt: a probe that dies otherwise (a kill,
+// a timeout) is no confirmation.
+func TestLiveProbeKilledIsNoConfirmation(t *testing.T) {
+	chain := liveChain()
+	chain.Halts = chain.Halts[:2] // the vote was cancelled; the watcher missed it
+	chain.Ranges = []fakeRange{{1, 30, []string{"v1.0.0"}}, {31, 60, []string{"v1.1.0", "v1.1.1"}}, {61, 0, []string{"v1.2.0"}}}
+	chain.PanicAt = liveHalt
+	chain.AfterPanic = 3
+	h, _ := newLiveHarness(t, chain)
+	writeHeight(h.dataDir, 70)
+	st := &State{Pending: &Pending{Height: liveHalt, Floor: liveFloor}}
+	require.NoError(t, st.Save(h.dataDir))
+	h.cfg.HaltParams = func(context.Context) (HaltParams, error) { return HaltParams{}, errors.New("unreadable") }
+	require.ErrorIs(t, h.run(t, chain.Tip), ErrStopped)
+	assert.Equal(t, []string{"start v1.2.0 70", "start v1.2.0 75"}, h.runs(t))
+	assert.Equal(t, StopHaltUnknown, h.state(t).Stopped.Reason)
+	assert.NotContains(t, h.logs.String(), "alert=switching")
+}
+
 // The watcher writes the confirmation before it stops the node: a
 // supervisor stopped from then on finds it, and the next run switches
 // without asking gnoland again.
@@ -491,4 +511,41 @@ func TestLiveInitAfterUnknownHalt(t *testing.T) {
 	assert.Equal(t, []string{"start v1.3.0 75"}, h.runs(t))
 	_, err := os.Stat(filepath.Join(h.dataDir, HaltMarkerFile))
 	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// A halt recorded for the release that ran then, and a release that meets
+// the floor runs now (a rolling patch added meanwhile): it restarts, with
+// no release to prepare and no switch to record.
+func TestLiveHaltSameReleasePatched(t *testing.T) {
+	chain := liveChain()
+	chain.Halts[len(chain.Halts)-1].Floor = "v1.2.0"
+	chain.Ranges = []fakeRange{{1, 30, []string{"v1.0.0"}}, {31, 60, []string{"v1.1.0", "v1.1.1"}}, {61, 0, []string{"v1.2.0"}}}
+	h, rel := newLiveHarness(t, chain)
+	writeHeight(h.dataDir, liveHalt)
+	st := &State{Pending: &Pending{Height: liveHalt, Floor: "v1.2.0", Version: "v1.1.9", Ready: true, Confirmed: true}}
+	require.NoError(t, st.Save(h.dataDir))
+	h.cfg.HaltParams = func(context.Context) (HaltParams, error) { return HaltParams{Height: liveHalt, Floor: "v1.2.0"}, nil }
+	require.NoError(t, h.run(t, chain.Tip))
+	assert.Equal(t, []string{"start v1.2.0 75"}, h.runs(t))
+	assert.Zero(t, rel.calls.Load())
+	st = h.state(t)
+	assert.Empty(t, st.Switches)
+	assert.Nil(t, st.Switching)
+	assert.Nil(t, st.Pending)
+}
+
+// A same-release halt confirmed, then passed while the supervisor was
+// stopped: no release changed, so the node goes on.
+func TestLiveConfirmedSameReleaseHaltPassed(t *testing.T) {
+	chain := liveChain()
+	chain.Halts[len(chain.Halts)-1].Floor = "v1.2.0"
+	chain.Ranges = []fakeRange{{1, 30, []string{"v1.0.0"}}, {31, 60, []string{"v1.1.0", "v1.1.1"}}, {61, 0, []string{"v1.2.0"}}}
+	h, _ := newLiveHarness(t, chain)
+	writeHeight(h.dataDir, liveHalt+5)
+	st := &State{Pending: &Pending{Height: liveHalt, Floor: "v1.2.0", Version: "v1.2.0", Ready: true, Confirmed: true}}
+	require.NoError(t, st.Save(h.dataDir))
+	h.cfg.HaltParams = func(context.Context) (HaltParams, error) { return HaltParams{Height: liveHalt, Floor: "v1.2.0"}, nil }
+	require.NoError(t, h.run(t, chain.Tip))
+	assert.Equal(t, []string{"start v1.2.0 80"}, h.runs(t))
+	assert.Nil(t, h.state(t).Pending)
 }

@@ -197,8 +197,11 @@ func (l *live) confirm(p Pending) error {
 }
 
 // sameRelease reports whether the pending halt p restarts the release leg
-// runs: its floor was met already.
-func sameRelease(leg Leg, p Pending) bool { return p.Ready && p.Version == leg.Version }
+// runs: a halt recorded while a release that meets its floor ran (ready,
+// with no image to pull), and the release that runs now meets it too.
+func sameRelease(leg Leg, p Pending) bool {
+	return p.Ready && p.Digest == "" && p.Floor != "" && meetsFloor(leg.Version, p.Floor)
+}
 
 // unconfirmed reports whether the pending halt p needs a confirmation it
 // does not have before it is crossed: a pause stops anyway, and the same
@@ -426,7 +429,9 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 	// Make sure the release is in the cache and verified; at the halt, a
 	// node without it stays stopped while preparation is retried.
 	waiting := false
-	for attempt := 0; !p.Ready; {
+	// A halt recorded for the release that ran then has no image: prepare
+	// one if the release that runs now does not meet the floor.
+	for attempt := 0; !p.Ready || p.Digest == ""; {
 		if l.preparing(*p) {
 			if !waiting {
 				c.alert("halt-not-ready", "halt_height", p.Height, "floor", p.Floor, "note", "the node stays stopped at the halt until its release is ready")
@@ -483,6 +488,9 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 		if err := c.CheckConfig(); err != nil {
 			return err
 		}
+	}
+	if p.Digest == "" {
+		return fmt.Errorf("release %s for the halt at %d has no digest; stopping", p.Version, p.Height)
 	}
 	sw := Switch{Height: p.Height, From: leg.Version, Version: p.Version, Image: p.Image, Digest: p.Digest, At: time.Now().UTC()}
 	if err := l.update(func(st *State) bool { st.Switching, st.Pending = &sw, nil; return true }); err != nil {
