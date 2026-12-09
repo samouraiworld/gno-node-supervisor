@@ -50,7 +50,7 @@ func (v *Verifier) trustedMaterial() (root.TrustedMaterial, error) {
 	if err != nil {
 		cached, cerr := root.FetchTrustedRootWithOptions(tuf.DefaultOptions().WithCachePath(v.TUFCache).WithForceCache())
 		if cerr != nil {
-			return nil, fmt.Errorf("sigstore trusted root: %w (cache: %v)", err, cerr)
+			return nil, fmt.Errorf("sigstore trusted root: %w (cache: %w)", err, cerr)
 		}
 		tr = cached
 	}

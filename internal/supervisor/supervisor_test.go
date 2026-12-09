@@ -45,6 +45,10 @@ type fakeChain struct {
 	IgnoreTerm bool        `json:"ignore_term"`
 	StayAtHalt bool        `json:"stay_at_halt"` // a node in consensus mode
 	StayAt     int64       `json:"stay_at"`      // the same, at this halt only
+	// From block SlowFrom on, each block takes BlockMs: the live watcher
+	// polls, so it sees heights only when they last.
+	SlowFrom int64 `json:"slow_from"`
+	BlockMs  int   `json:"block_ms"`
 }
 
 type fakeHalt struct {
@@ -86,6 +90,10 @@ func fakeGnoland(args []string) int {
 	version := string(vb)
 	h := readHeight(*dataDir)
 	logRun(*dataDir, fmt.Sprintf("start %s %d", version, h))
+	// What /status reports, while the process runs.
+	rpc := filepath.Join(*dataDir, "rpc")
+	os.WriteFile(rpc, []byte(version), 0o644)
+	defer os.Remove(rpc)
 
 	// Startup gates, as checkNodeStartupParams.
 	for _, halt := range chain.Halts {
@@ -121,6 +129,9 @@ func fakeGnoland(args []string) int {
 				os.WriteFile(crashMarker, nil, 0o644)
 				return 1
 			}
+		}
+		if chain.SlowFrom > 0 && b >= chain.SlowFrom {
+			time.Sleep(time.Duration(chain.BlockMs) * time.Millisecond)
 		}
 		if !runs(chain, b, version) {
 			fmt.Fprintf(os.Stderr, "wrong Block.Header.AppHash at %d\n", b)

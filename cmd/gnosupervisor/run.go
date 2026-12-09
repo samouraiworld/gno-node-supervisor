@@ -14,6 +14,7 @@ import (
 
 	"github.com/gnolang/gno/tm2/pkg/commands"
 	"github.com/samouraiworld/gno-node-supervisor/internal/oci"
+	"github.com/samouraiworld/gno-node-supervisor/internal/release"
 	"github.com/samouraiworld/gno-node-supervisor/internal/supervisor"
 )
 
@@ -28,6 +29,11 @@ type runCfg struct {
 	maxRestarts int
 	logFormat   string
 	continueAt  int64
+
+	policy       string
+	prepareOnly  bool
+	pollInterval time.Duration
+	haltConfirm  time.Duration
 }
 
 func (c *runCfg) RegisterFlags(fs *flag.FlagSet) {
@@ -41,6 +47,10 @@ func (c *runCfg) RegisterFlags(fs *flag.FlagSet) {
 	fs.IntVar(&c.maxRestarts, "max-restarts", 5, "unexpected exits in a row, with no block committed in between, before giving up")
 	fs.StringVar(&c.logFormat, "log-format", "text", "supervisor log format: text or json")
 	fs.Int64Var(&c.continueAt, "continue-after-halt", 0, "go on, on the same release, after a stop at this height that the ledger does not record as a halt (a pause)")
+	fs.StringVar(&c.policy, "release-policy", "", "JSON file of the release policy for a live halt (signing identity, trusted root); default: gnolang's release workflow on the public-good Sigstore")
+	fs.BoolVar(&c.prepareOnly, "prepare-only", false, "at a live halt, prepare and verify the release but do not switch: stop the node and wait for gnosupervisor switch")
+	fs.DurationVar(&c.pollInterval, "poll-interval", 5*time.Second, "how often the running node's height and the chain's halt params are read")
+	fs.DurationVar(&c.haltConfirm, "halt-confirm-after", time.Minute, "how long the node must sit at a scheduled halt height before the halt is confirmed")
 }
 
 var platformRE = regexp.MustCompile(`^[a-z0-9]+/[a-z0-9]+$`)
@@ -54,11 +64,17 @@ func newRunCmd(io commands.IO) *commands.Command {
 		commands.Metadata{
 			Name:       "run",
 			ShortUsage: "run --ledger <upgrades.json> [flags] [-- <gnoland start flags>]",
-			ShortHelp:  "run a node, switching release at each halt height the ledger records",
+			ShortHelp:  "run a node, switching release at each halt: past ones from the ledger, live ones from the chain",
 			LongHelp: `Runs gnoland start as a child process, on the release the ledger assigns to the
 node's next block. When the child stops at its range's halt height, the next
 release starts on the same data directory. Releases are pulled from their
 image digests in the ledger and verified; no container runtime is used.
+
+At the chain's tip, a halt GovDAO schedules (node:p:halt_height and
+node:p:halt_min_version) is prepared ahead: the version floor's image tag is
+resolved to a digest, accepted only with a signature of the release policy's
+identity for that tag, and pulled. When the node sits at the halt, it is
+switched to that release. The state file in the data directory records it.
 
 Arguments after -- are passed to gnoland start, except --data-dir, --genesis
 and --gnoroot-dir, which the supervisor sets.`,
@@ -129,10 +145,14 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 
 	client := oci.NewClient()
 	client.BaseURL = c.registry
-	log.Info("supervising", "chain_id", plan.ChainID(), "data_dir", dataDir, "cache_dir", cacheDir)
+	log.Info("supervising", "chain_id", plan.ChainID(), "data_dir", dataDir, "cache_dir", cacheDir, "prepare_only", c.prepareOnly)
 	live := node.LiveHeight()
 	if live == nil {
-		log.Warn("the node's RPC does not listen on TCP: a halt reached outside block sync will not be noticed")
+		log.Warn("the node's RPC does not listen on TCP: no live halt can be seen or switched; a halt reached outside block sync will not be noticed")
+	}
+	verifier, err := newVerifier(c.policy, plan.ChainID(), cacheDir, log)
+	if err != nil {
+		return err
 	}
 
 	return supervisor.Run(ctx, supervisor.Config{
@@ -143,6 +163,7 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 			Platform: c.platform,
 			Client:   client,
 			Log:      log,
+			Verify:   verifier.Verify,
 		},
 		DataDir:     dataDir,
 		Genesis:     genesis,
@@ -153,9 +174,16 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		BackoffMin:  2 * time.Second,
 		BackoffMax:  time.Minute,
 
-		Live:              live,
-		HaltParam:         node.HaltParam(),
-		PollInterval:      5 * time.Second,
+		Live:             live,
+		HaltParams:       node.HaltParams(),
+		NodeVersion:      node.NodeVersion(),
+		Releases:         &release.Source{Verifier: verifier, Client: client},
+		PrepareOnly:      c.prepareOnly,
+		CheckConfig:      func() error { _, err := supervisor.OpenNode(dataDir); return err },
+		HaltConfirmAfter: c.haltConfirm,
+		SwitchWaitAlert:  15 * time.Minute,
+
+		PollInterval:      c.pollInterval,
 		StuckAfter:        2 * time.Minute,
 		StallAfter:        10 * time.Minute,
 		ContinueAfterHalt: c.continueAt,
@@ -164,4 +192,29 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		Stderr: io.Err(),
 		Log:    log,
 	})
+}
+
+// newVerifier loads the release policy for chainID and logs it: which
+// identity may sign the releases this node will run is worth a line at
+// every start.
+func newVerifier(path, chainID, cacheDir string, log *slog.Logger) (*release.Verifier, error) {
+	p := release.DefaultPolicy(chainID)
+	if path != "" {
+		var err error
+		if p, err = release.LoadPolicy(path, chainID); err != nil {
+			return nil, err
+		}
+	}
+	trusted := p.TrustedRoot
+	if trusted == "" {
+		trusted = "sigstore public-good (TUF)"
+	}
+	args := []any{"chain_id", p.ChainID, "repository", p.Repository, "identity", p.Identity, "issuer", p.Issuer,
+		"source_repository", p.SourceRepository, "allow_prerelease", p.AllowPrerelease, "trusted_root", trusted}
+	if path != "" {
+		log.Warn("release policy from "+path+" replaces the default", args...)
+	} else {
+		log.Info("release policy", args...)
+	}
+	return &release.Verifier{Policy: p, TUFCache: filepath.Join(cacheDir, "tuf")}, nil
 }

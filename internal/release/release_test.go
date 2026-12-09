@@ -114,9 +114,11 @@ func TestResolveRefusesBadSignatures(t *testing.T) {
 	ctx := context.Background()
 	for name, setup := range map[string]func(t *testing.T, c *testChain) string{
 		"unsigned": func(t *testing.T, c *testChain) string {
+			t.Helper()
 			return c.push(t, "v9.1.0")
 		},
 		"another workflow": func(t *testing.T, c *testChain) string {
+			t.Helper()
 			d := c.push(t, "v9.1.0")
 			id := c.id
 			id.Subject = "https://github.com/gnolang/gno/.github/workflows/other.yml@refs/tags/{version}"
@@ -124,6 +126,7 @@ func TestResolveRefusesBadSignatures(t *testing.T) {
 			return d
 		},
 		"another repository": func(t *testing.T, c *testChain) string {
+			t.Helper()
 			d := c.push(t, "v9.1.0")
 			id := c.id
 			id.SourceRepository = "https://github.com/someone/gno"
@@ -131,6 +134,7 @@ func TestResolveRefusesBadSignatures(t *testing.T) {
 			return d
 		},
 		"a branch ref": func(t *testing.T, c *testChain) string {
+			t.Helper()
 			d := c.push(t, "v9.1.0")
 			id := c.id
 			id.SourceRef = "refs/heads/master"
@@ -138,11 +142,13 @@ func TestResolveRefusesBadSignatures(t *testing.T) {
 			return d
 		},
 		"another tag": func(t *testing.T, c *testChain) string {
+			t.Helper()
 			d := c.push(t, "v9.1.0")
 			c.sign(t, c.id, d, "v9.0.9")
 			return d
 		},
 		"another authority": func(t *testing.T, c *testChain) string {
+			t.Helper()
 			d := c.push(t, "v9.1.0")
 			other, err := releasetest.NewSigner()
 			require.NoError(t, err)

@@ -248,7 +248,7 @@ func (r *Registry) AttachBundle(t *testing.T, subject string, bundle []byte) {
 		"artifactType":  bundleType,
 		"config":        map[string]any{"mediaType": "application/vnd.oci.empty.v1+json", "digest": r.put(empty, ""), "size": len(empty)},
 		"layers":        []map[string]any{{"mediaType": bundleType, "digest": r.put(bundle, ""), "size": len(bundle)}},
-		"subject":       map[string]any{"mediaType": "application/vnd.oci.image.index.v1+json", "digest": subject, "size": len(r.blobs[subject])},
+		"subject":       map[string]any{"mediaType": "application/vnd.oci.image.index.v1+json", "digest": subject, "size": r.size(subject)},
 	})
 	md := r.put(m, "application/vnd.oci.image.manifest.v1+json")
 
@@ -269,4 +269,10 @@ func (r *Registry) AttachBundle(t *testing.T, subject string, bundle []byte) {
 		"digest": md, "size": len(m),
 	})
 	r.Tag(tag, r.put(r.mustJSON(t, index), "application/vnd.oci.image.index.v1+json"))
+}
+
+func (r *Registry) size(digest string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.blobs[digest])
 }

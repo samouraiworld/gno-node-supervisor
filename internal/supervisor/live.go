@@ -175,7 +175,7 @@ func (l *live) prepareOnce(ctx context.Context, running string, p Pending) error
 	if err != nil {
 		return err
 	}
-	leg := releaseLeg(Switch{Height: p.Height, Version: rel.Version, Image: rel.Image, Digest: rel.Digest})
+	leg := ReleaseLeg(Switch{Height: p.Height, Version: rel.Version, Image: rel.Image, Digest: rel.Digest})
 	leg.Bundle = rel.Bundle
 	if _, err := l.c.Artifacts.Prepare(ctx, leg); err != nil {
 		return err
@@ -208,9 +208,9 @@ func (c *Config) prepareBackoff(attempt int) time.Duration {
 	return min(d, c.BackoffMax)
 }
 
-// releaseLeg is the leg a live switch record runs: from the block after its
+// ReleaseLeg is the leg a live switch record runs: from the block after its
 // halt on, with no end the supervisor knows of.
-func releaseLeg(s Switch) Leg {
+func ReleaseLeg(s Switch) Leg {
 	digest := s.Digest
 	return Leg{
 		Range:   upgrades.Range{From: s.Height + 1, Version: s.Version},
@@ -259,7 +259,7 @@ func (l *live) resolveLeg(height int64) (Leg, error) {
 		return Leg{}, fmt.Errorf("the state file records a switch at %d, but the ledger records no halt there and a later one at %d: they disagree; stopping",
 			sw.Height, ledger.Range.To)
 	}
-	return releaseLeg(sw), nil
+	return ReleaseLeg(sw), nil
 }
 
 func contains(s []string, v string) bool {
@@ -414,4 +414,23 @@ func versionLabel(v string) string {
 func (l *live) scheduledAt(leg Leg, h int64) bool {
 	p := l.pending()
 	return p != nil && p.Height == h && leg.Range.From <= h
+}
+
+// justSwitched returns the switch that leg runs if it is not done yet: the
+// node has not committed two blocks past the halt. A release that fails
+// then cannot fall back (spec 3.5).
+func (l *live) justSwitched(leg Leg, height int64) (Switch, bool) {
+	if !leg.Signed {
+		return Switch{}, false
+	}
+	if sw := l.switching(); sw != nil && sw.Version == leg.Version {
+		return *sw, true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	sw, ok := l.st.LastSwitch()
+	if ok && sw.Version == leg.Version && sw.Height == leg.Range.From-1 && height < sw.Height+2 {
+		return sw, true
+	}
+	return Switch{}, false
 }

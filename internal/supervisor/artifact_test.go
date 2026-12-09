@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -146,4 +147,51 @@ func TestPrepareRefusesImageWithoutGnoland(t *testing.T) {
 	leg = imageLeg(t, reg, "v1.0.1", ocitest.File{Name: "usr/bin/gnoland", Body: "x"})
 	_, err = s.Prepare(context.Background(), leg)
 	assert.ErrorContains(t, err, "no /gnoroot/gnovm/stdlibs")
+}
+
+// A signed leg (source A) runs only with a signature bundle the verifier
+// accepts: the one fetched with it, kept next to the artifact and verified
+// again before every start, so a digest written into the state file by
+// someone else cannot run.
+func TestPrepareSignedLeg(t *testing.T) {
+	t.Parallel()
+	reg := ocitest.New(t)
+	leg := imageLeg(t, reg, "v1.3.0")
+	leg.Signed = true
+	s := newStore(t, reg)
+	ctx := context.Background()
+	good := []byte(`{"good":true}`)
+	s.Verify = func(b []byte, digest, version string) error {
+		if string(b) != string(good) || digest != *leg.Entry.Image.Digest || version != "v1.3.0" {
+			return errors.New("bad signature")
+		}
+		return nil
+	}
+
+	_, err := s.Prepare(ctx, leg)
+	require.ErrorContains(t, err, "signature bundle", "no bundle fetched nor kept")
+
+	bad := leg
+	bad.Bundle = []byte(`{"good":false}`)
+	_, err = s.Prepare(ctx, bad)
+	require.ErrorContains(t, err, "bad signature")
+
+	fetched := leg
+	fetched.Bundle = good
+	_, err = s.Prepare(ctx, fetched)
+	require.NoError(t, err)
+	_, err = s.Prepare(ctx, leg)
+	require.NoError(t, err, "the kept bundle verifies again")
+
+	// The kept bundle replaced by another: refused before the start.
+	matches, err := filepath.Glob(filepath.Join(s.Dir, "*"+bundleSuffix))
+	require.NoError(t, err)
+	require.Len(t, matches, 1)
+	require.NoError(t, os.WriteFile(matches[0], []byte(`{"good":false}`), 0o600))
+	_, err = s.Prepare(ctx, leg)
+	require.ErrorContains(t, err, "bad signature")
+
+	s.Verify = nil
+	_, err = s.Prepare(ctx, fetched)
+	require.ErrorContains(t, err, "no signature verifier")
 }

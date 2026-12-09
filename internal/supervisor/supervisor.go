@@ -274,7 +274,7 @@ func Run(ctx context.Context, c Config) error {
 		}
 		failures++
 		if failures > c.MaxRestarts {
-			if sw := l.switching(); sw != nil && sw.Version == leg.Version {
+			if sw, ok := l.justSwitched(leg, after); ok {
 				// No way back across the halt: the old release refuses to
 				// start after it (spec 3.5).
 				return l.stop(StopSwitchFailed, sw.Height, fmt.Sprintf("%s exited %d times in a row after the switch (last exit code %d)",
@@ -360,7 +360,9 @@ func writeHaltMarker(dataDir string, h int64) error {
 // will not commit the next block, so there is no need to wait for it to
 // look idle.
 func (c Config) recordIfUnknownHalt(ctx context.Context, l *live, leg Leg, h int64) {
-	if c.HaltParams == nil || h == c.ContinueAfterHalt || c.Plan.HaltAt(h) {
+	if c.HaltParams == nil || h == c.ContinueAfterHalt || c.Plan.HaltAt(h) || h < leg.Range.From {
+		// h < leg.Range.From: the leg has not committed a block yet; the
+		// halt it starts after is behind it.
 		return
 	}
 	p, err := c.HaltParams(ctx)
