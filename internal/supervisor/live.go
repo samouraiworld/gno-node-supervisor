@@ -36,9 +36,20 @@ type live struct {
 	mu sync.Mutex
 	st *State
 
+	// ctx is Run's: a preparation outlives the child it started beside.
+	ctx     context.Context
 	prepMu  sync.Mutex
 	prepKey string // "H/floor" being prepared
 	prepWG  sync.WaitGroup
+}
+
+func prepKey(p Pending) string { return fmt.Sprintf("%d/%s", p.Height, p.Floor) }
+
+// preparing reports whether a background preparation for p runs.
+func (l *live) preparing(p Pending) bool {
+	l.prepMu.Lock()
+	defer l.prepMu.Unlock()
+	return l.prepKey == prepKey(p)
 }
 
 func (l *live) save() error { return l.st.Save(l.c.DataDir) }
@@ -84,7 +95,7 @@ func meetsFloor(version, floor string) bool {
 // observe records what the chain's halt params say while leg runs at
 // height h: a new halt, a changed one, or a cancelled one. It starts the
 // preparation of the release a new halt names.
-func (l *live) observe(ctx context.Context, leg Leg, h int64, p HaltParams) {
+func (l *live) observe(leg Leg, h int64, p HaltParams) {
 	cur := l.pending()
 	// A halt the node sits at, first seen now (the supervisor started at
 	// the halt): schedule it as well, so it can be confirmed and crossed.
@@ -107,7 +118,7 @@ func (l *live) observe(ctx context.Context, leg Leg, h int64, p HaltParams) {
 	}
 	if cur != nil && cur.Height == p.Height && cur.Floor == p.Floor {
 		if !cur.Ready && p.Floor != "" {
-			l.prepare(ctx, leg.Version, *cur)
+			l.prepare(leg.Version, *cur)
 		}
 		return
 	}
@@ -121,18 +132,19 @@ func (l *live) observe(ctx context.Context, leg Leg, h int64, p HaltParams) {
 		return
 	}
 	l.c.alert("halt-scheduled", "halt_height", p.Height, "floor", p.Floor, "running", leg.Version)
-	l.prepare(ctx, leg.Version, np)
+	l.prepare(leg.Version, np)
 }
 
 // prepare resolves and pulls the release for p in the background, retrying
 // until it is ready, the halt changes, or ctx ends. One preparation runs at
 // a time.
-func (l *live) prepare(ctx context.Context, running string, p Pending) {
+func (l *live) prepare(running string, p Pending) {
 	if l.c.Releases == nil {
 		l.c.alert("halt-not-ready", "halt_height", p.Height, "floor", p.Floor, "err", "no release source configured")
 		return
 	}
-	key := fmt.Sprintf("%d/%s", p.Height, p.Floor)
+	ctx := l.ctx
+	key := prepKey(p)
 	l.prepMu.Lock()
 	if l.prepKey == key {
 		l.prepMu.Unlock()
@@ -297,14 +309,25 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 
 	// Make sure the release is in the cache and verified; at the halt, a
 	// node without it stays stopped while preparation is retried.
-	for attempt := 1; !p.Ready; attempt++ {
-		l.prepWG.Wait() // a background preparation may be about to finish
-		if p = l.pending(); p == nil {
-			return errContinue // the halt was dropped meanwhile; resolve again
+	waiting := false
+	for attempt := 0; !p.Ready; {
+		if l.preparing(*p) {
+			if !waiting {
+				c.alert("halt-not-ready", "halt_height", p.Height, "floor", p.Floor, "note", "the node stays stopped at the halt until its release is ready")
+				waiting = true
+			}
+			// A background preparation runs: wait for it rather than race it.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(c.PollInterval):
+			}
+			if p = l.pending(); p == nil {
+				return errContinue // the halt was dropped meanwhile; resolve again
+			}
+			continue
 		}
-		if p.Ready {
-			break
-		}
+		attempt++
 		err := l.prepareOnce(ctx, leg.Version, *p)
 		if err == nil {
 			p = l.pending()

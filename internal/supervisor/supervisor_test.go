@@ -170,8 +170,12 @@ func readHeight(dataDir string) int64 {
 	return h
 }
 
+// writeHeight replaces the height file atomically: the supervisor reads it
+// concurrently, as it reads a running node's RPC.
 func writeHeight(dataDir string, h int64) {
-	os.WriteFile(filepath.Join(dataDir, "height"), []byte(strconv.FormatInt(h, 10)), 0o644)
+	p := filepath.Join(dataDir, "height")
+	os.WriteFile(p+".tmp", []byte(strconv.FormatInt(h, 10)), 0o644)
+	os.Rename(p+".tmp", p)
 }
 
 func logRun(dataDir, line string) {

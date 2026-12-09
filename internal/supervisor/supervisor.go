@@ -131,6 +131,7 @@ func Run(ctx context.Context, c Config) error {
 	defer l.prepWG.Wait()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel() // stops a prefetch or preparation still running when Run returns
+	l.ctx = ctx
 
 	failures := 0
 	for {
@@ -196,7 +197,7 @@ func Run(ctx context.Context, c Config) error {
 			c.prefetchNext(ctx, leg)
 		})
 		if p := l.pending(); p != nil && !p.Ready && p.Floor != "" {
-			l.prepare(ctx, leg.Version, *p)
+			l.prepare(leg.Version, *p)
 		}
 
 		c.Log.Info("starting gnoland", "version", leg.Version, "next_block", height+1,
@@ -647,7 +648,7 @@ func (c Config) watchLive(ctx context.Context, l *live, leg Leg, events chan<- c
 				c.Log.Info("halt params readable again")
 				paramsWarned = false
 			}
-			l.observe(ctx, leg, h, p)
+			l.observe(leg, h, p)
 			if pend := l.pending(); pend != nil && pend.Height == p.Height && pend.Floor == p.Floor &&
 				pend.Height >= leg.Range.From && (h == pend.Height || h == pend.Height+1) && idle >= c.HaltConfirmAfter {
 				if pend.Floor == "" {
