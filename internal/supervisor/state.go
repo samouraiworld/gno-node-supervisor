@@ -43,6 +43,9 @@ type Switch struct {
 	Image   string    `json:"image"`
 	Digest  string    `json:"digest"`
 	At      time.Time `json:"at"`
+	// Init marks a record of gnosupervisor init: the release the node ran
+	// at Height, which need not be a halt.
+	Init bool `json:"init,omitempty"`
 }
 
 // Pending is a halt the chain's params schedule.
@@ -55,16 +58,22 @@ type Pending struct {
 	Digest  string `json:"digest,omitempty"`
 	// Ready is set once the artifact is in the cache, verified.
 	Ready bool `json:"ready,omitempty"`
-	// Approved is set by gnosupervisor switch in prepare-only mode.
+	// Confirmed is set once the node is known to have halted at Height:
+	// it exited with code 2 there, or it sat idle there while the params,
+	// read again, still scheduled the halt. Only a confirmed (or approved)
+	// halt is crossed.
+	Confirmed bool `json:"confirmed,omitempty"`
+	// Approved is set by gnosupervisor switch: in prepare-only mode, or
+	// after a halt-state-unknown stop.
 	Approved bool      `json:"approved,omitempty"`
 	SeenAt   time.Time `json:"seen_at"`
 }
 
 // Stop reasons.
 const (
-	StopHaltReadyManual = "halt-ready-manual" // prepare-only: the operator switches
-	StopHaltNotReady    = "halt-not-ready"    // at the halt without a verified release
-	StopHaltUnknown     = "halt-state-unknown"
+	StopHaltReadyManual = "halt-ready-manual"  // prepare-only: the operator switches
+	StopHaltNotReady    = "halt-not-ready"     // at the halt without a verified release
+	StopHaltUnknown     = "halt-state-unknown" // stopped at the halt, which could not be confirmed
 	StopSwitchFailed    = "switch-failed"
 )
 
@@ -85,15 +94,16 @@ var ErrStopped = errors.New("stopped until the operator acts")
 // writable by others) is refused: it decides which binary runs.
 func LoadState(dataDir string) (*State, error) {
 	path := filepath.Join(dataDir, StateFile)
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
+	// Checked before it is read; the data directory itself is private
+	// (Lock), so no one else can swap the file in between.
+	if err := checkPrivateFile(path); errors.Is(err, os.ErrNotExist) {
 		return &State{Schema: stateSchema}, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("state file: %w", err)
 	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
-	}
-	if err := checkPrivateFile(path); err != nil {
-		return nil, fmt.Errorf("state file: %w", err)
 	}
 	var st State
 	if err := json.Unmarshal(data, &st); err != nil {

@@ -28,6 +28,11 @@ func Lock(dataDir string) (*os.File, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
 	}
+	// The data directory holds the state file, which decides what runs:
+	// no one else may write in it (spec 5.3).
+	if err := checkPrivateDir(dataDir); err != nil {
+		return nil, fmt.Errorf("data directory: %w", err)
+	}
 	path := filepath.Join(dataDir, LockFile)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -154,6 +155,7 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 	if err != nil {
 		return err
 	}
+	src := &release.Source{Verifier: verifier, Client: client}
 
 	return supervisor.Run(ctx, supervisor.Config{
 		Plan: plan,
@@ -164,6 +166,9 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 			Client:   client,
 			Log:      log,
 			Verify:   verifier.Verify,
+			FetchBundle: func(ctx context.Context, digest, version string) ([]byte, error) {
+				return src.VerifyDigest(ctx, digest, version)
+			},
 		},
 		DataDir:     dataDir,
 		Genesis:     genesis,
@@ -177,7 +182,7 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		Live:             live,
 		HaltParams:       node.HaltParams(),
 		NodeVersion:      node.NodeVersion(),
-		Releases:         &release.Source{Verifier: verifier, Client: client},
+		Releases:         src,
 		PrepareOnly:      c.prepareOnly,
 		CheckConfig:      func() error { _, err := supervisor.OpenNode(dataDir); return err },
 		HaltConfirmAfter: c.haltConfirm,
@@ -198,6 +203,13 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 // identity may sign the releases this node will run is worth a line at
 // every start.
 func newVerifier(path, chainID, cacheDir string, log *slog.Logger) (*release.Verifier, error) {
+	// The TUF cache under it holds the trusted root: checked before use.
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := supervisor.CheckPrivateDir(cacheDir); err != nil {
+		return nil, fmt.Errorf("cache directory: %w", err)
+	}
 	p := release.DefaultPolicy(chainID)
 	if path != "" {
 		var err error

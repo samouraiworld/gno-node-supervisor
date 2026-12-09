@@ -16,7 +16,6 @@ import (
 	"github.com/samouraiworld/gno-node-supervisor/internal/oci"
 	"github.com/samouraiworld/gno-node-supervisor/internal/release"
 	"github.com/samouraiworld/gno-node-supervisor/internal/supervisor"
-	"golang.org/x/mod/semver"
 )
 
 // The commands an operator runs on the host. They change the state file
@@ -76,21 +75,31 @@ func newSwitchCmd(io commands.IO) *commands.Command {
 		commands.Metadata{
 			Name:       "switch",
 			ShortUsage: "switch [--data-dir <dir>]",
-			ShortHelp:  "approve the switch a prepare-only supervisor stopped at",
+			ShortHelp:  "approve the switch a supervisor stopped at (prepare-only, or an unconfirmed halt)",
 			LongHelp: `In prepare-only mode the supervisor stops the node at a live halt, with the
-release prepared and verified, and exits. This records the operator's go: the
-next gnosupervisor run switches to that release.`,
+release prepared and verified, and exits. It also stops, with the stop
+halt-state-unknown, when the node stopped at the halt height but the halt could
+not be confirmed. This records the operator's go: the next gnosupervisor run
+switches to the release resolved for the halt (still verified first).`,
 		},
 		cfg,
 		func(_ context.Context, _ []string) error {
 			return editState(cfg.dataDir, func(st *supervisor.State) error {
-				if st.Stopped == nil || st.Stopped.Reason != supervisor.StopHaltReadyManual || st.Pending == nil || !st.Pending.Ready {
-					return errors.New("no prepared switch is waiting for approval (see gnosupervisor status)")
+				ready := st.Stopped != nil && st.Stopped.Reason == supervisor.StopHaltReadyManual && st.Pending != nil && st.Pending.Ready
+				unconfirmed := st.Stopped != nil && st.Stopped.Reason == supervisor.StopHaltUnknown && st.Pending != nil &&
+					st.Pending.Floor != "" && st.Stopped.Height == st.Pending.Height
+				if !ready && !unconfirmed {
+					return errors.New("no switch is waiting for approval (see gnosupervisor status)")
 				}
 				st.Pending.Approved = true
 				st.Stopped = nil
-				io.Printf("approved: %s (%s) after the halt at %d; start gnosupervisor run to switch\n",
-					st.Pending.Version, st.Pending.Digest, st.Pending.Height)
+				if ready {
+					io.Printf("approved: %s (%s) after the halt at %d; start gnosupervisor run to switch\n",
+						st.Pending.Version, st.Pending.Digest, st.Pending.Height)
+				} else {
+					io.Printf("approved: the halt at %d (version floor %s); start gnosupervisor run to switch\n",
+						st.Pending.Height, st.Pending.Floor)
+				}
 				return nil
 			})
 		},
@@ -164,7 +173,7 @@ checks still refuse a release below the chain's version floor.`,
 
 func execInit(ctx context.Context, c *initCfg, io commands.IO) error {
 	m := versionDigestRE.FindStringSubmatch(c.version)
-	if m == nil || !semver.IsValid(m[1]) {
+	if m == nil {
 		return fmt.Errorf("--version %q is not vX.Y.Z@sha256:<digest>", c.version)
 	}
 	version, digest := m[1], m[2]
@@ -221,14 +230,17 @@ func execInit(ctx context.Context, c *initCfg, io commands.IO) error {
 		if !leg.Last() || leg.Range.From > h {
 			return fmt.Errorf("the ledger covers block %d (%s): nothing to record", h+1, leg.Version)
 		}
-		if semver.Compare(version, leg.Version) <= 0 {
-			return fmt.Errorf("%s is not above the ledger's last release %s", version, leg.Version)
+		// The gates of a release resolved from the chain: a release tag,
+		// above the ledger's last release, no pre-release unless the policy
+		// accepts one.
+		if err := src.CheckFloor(version, leg.Version); err != nil {
+			return err
 		}
 		bundle, err := src.VerifyDigest(ctx, digest, version)
 		if err != nil {
 			return err
 		}
-		sw := supervisor.Switch{Height: h, From: leg.Version, Version: version, Image: verifier.Policy.Repository, Digest: digest, At: time.Now().UTC()}
+		sw := supervisor.Switch{Height: h, From: leg.Version, Version: version, Image: verifier.Policy.Repository, Digest: digest, At: time.Now().UTC(), Init: true}
 		store := &supervisor.Store{Dir: cacheDir, Platform: c.platform, Client: client, Log: log, Verify: verifier.Verify}
 		l := supervisor.ReleaseLeg(sw)
 		l.Bundle = bundle

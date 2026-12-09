@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sigstore/sigstore-go/pkg/bundle"
 	"github.com/sigstore/sigstore-go/pkg/fulcio/certificate"
@@ -21,20 +22,30 @@ type Verifier struct {
 	// signature can be verified again without the network.
 	TUFCache string
 
-	mu      sync.Mutex
-	trusted root.TrustedMaterial
+	mu       sync.Mutex
+	trusted  root.TrustedMaterial
+	loadedAt time.Time
 }
 
-// trustedMaterial loads the trusted root once: the policy's file, or the
-// public-good root through TUF, falling back to the TUF cache when the
-// network is down.
+// trustedRootTTL is how long the public-good root fetched through TUF is
+// used before it is fetched again, so that a key Sigstore revokes stops
+// being trusted by a supervisor that runs for months.
+const trustedRootTTL = 24 * time.Hour
+
+// trustedMaterial loads the trusted root: the policy's file once, or the
+// public-good root through TUF, again after trustedRootTTL, falling back to
+// the TUF cache when the network is down. A refresh that fails keeps the
+// root already loaded.
 func (v *Verifier) trustedMaterial() (root.TrustedMaterial, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.trusted != nil {
+	if v.trusted != nil && (v.Policy.TrustedRoot != "" || time.Since(v.loadedAt) < trustedRootTTL) {
 		return v.trusted, nil
 	}
 	if v.Policy.TrustedRoot != "" {
+		if err := checkNotWritableByOthers(v.Policy.TrustedRoot); err != nil {
+			return nil, fmt.Errorf("trusted root: %w", err)
+		}
 		tr, err := root.NewTrustedRootFromPath(v.Policy.TrustedRoot)
 		if err != nil {
 			return nil, fmt.Errorf("trusted root %s: %w", v.Policy.TrustedRoot, err)
@@ -50,11 +61,14 @@ func (v *Verifier) trustedMaterial() (root.TrustedMaterial, error) {
 	if err != nil {
 		cached, cerr := root.FetchTrustedRootWithOptions(tuf.DefaultOptions().WithCachePath(v.TUFCache).WithForceCache())
 		if cerr != nil {
+			if v.trusted != nil {
+				return v.trusted, nil
+			}
 			return nil, fmt.Errorf("sigstore trusted root: %w (cache: %w)", err, cerr)
 		}
 		tr = cached
 	}
-	v.trusted = tr
+	v.trusted, v.loadedAt = tr, time.Now()
 	return tr, nil
 }
 

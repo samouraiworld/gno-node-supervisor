@@ -302,20 +302,26 @@ func TestLiveHaltCancelled(t *testing.T) {
 func TestResolveLegLedgerAndState(t *testing.T) {
 	digest := "sha256:" + strings.Repeat("f", 64)
 	withHalt := newPlan(fixtureLedger(t, testSHA, append(testEntries, fixtureEntry{version: "v1.3.0", halt: 75})...))
+	withTwo := newPlan(fixtureLedger(t, testSHA, append(testEntries, fixtureEntry{version: "v1.3.0", halt: 75}, fixtureEntry{version: "v1.4.0", halt: 90})...))
 	for name, tc := range map[string]struct {
 		plan    *Plan
 		sw      Switch
 		height  int64
 		version string
 		err     string
+		to      int64
 	}{
-		"state above the ledger":   {newPlan(fixtureLedger(t, testSHA, testEntries...)), Switch{Height: 75, Version: "v1.3.0", Digest: digest}, 80, "v1.3.0", ""},
-		"ledger below the switch":  {newPlan(fixtureLedger(t, testSHA, testEntries...)), Switch{Height: 75, Version: "v1.3.0", Digest: digest}, 70, "v1.2.0", ""},
-		"both, same version":       {withHalt, Switch{Height: 75, Version: "v1.3.0", Digest: "sha256:" + strings.Repeat("5", 64)}, 80, "v1.3.0", ""},
-		"both, other version":      {withHalt, Switch{Height: 75, Version: "v1.3.1", Digest: digest}, 80, "", "they disagree"},
-		"both, other digest":       {withHalt, Switch{Height: 75, Version: "v1.3.0", Digest: digest}, 80, "", "they disagree"},
-		"ledger halt elsewhere":    {withHalt, Switch{Height: 70, Version: "v1.3.0", Digest: digest}, 72, "", "they disagree"},
-		"ledger records later one": {withHalt, Switch{Height: 65, Version: "v1.2.5", Digest: digest}, 80, "v1.3.0", ""},
+		"state above the ledger":    {newPlan(fixtureLedger(t, testSHA, testEntries...)), Switch{Height: 75, Version: "v1.3.0", Digest: digest}, 80, "v1.3.0", "", 0},
+		"node below the switch":     {newPlan(fixtureLedger(t, testSHA, testEntries...)), Switch{Height: 75, Version: "v1.3.0", Digest: digest}, 70, "", "went back", 0},
+		"both, next halt in ledger": {withTwo, Switch{Height: 75, Version: "v1.3.0", Digest: "sha256:" + strings.Repeat("5", 64)}, 80, "v1.3.0", "", 90},
+		"init, ledger caught up":    {withTwo, Switch{Height: 78, Version: "v1.3.0", Digest: "sha256:" + strings.Repeat("5", 64), Init: true}, 80, "v1.3.0", "", 90},
+		"init, ledger disagrees":    {withTwo, Switch{Height: 78, Version: "v1.3.5", Digest: digest, Init: true}, 80, "", "they disagree", 0},
+		"init above the ledger":     {withHalt, Switch{Height: 78, Version: "v1.3.5", Digest: digest, Init: true}, 80, "v1.3.5", "", 0},
+		"both, same version":        {withHalt, Switch{Height: 75, Version: "v1.3.0", Digest: "sha256:" + strings.Repeat("5", 64)}, 80, "v1.3.0", "", 0},
+		"both, other version":       {withHalt, Switch{Height: 75, Version: "v1.3.1", Digest: digest}, 80, "", "they disagree", 0},
+		"both, other digest":        {withHalt, Switch{Height: 75, Version: "v1.3.0", Digest: digest}, 80, "", "they disagree", 0},
+		"ledger halt elsewhere":     {withHalt, Switch{Height: 70, Version: "v1.3.0", Digest: digest}, 72, "", "they disagree", 0},
+		"ledger records later one":  {withHalt, Switch{Height: 65, Version: "v1.2.5", Digest: digest}, 80, "v1.3.0", "", 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			l := &live{c: &Config{Plan: tc.plan}, st: &State{Switches: []Switch{tc.sw}}}
@@ -326,6 +332,84 @@ func TestResolveLegLedgerAndState(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tc.version, leg.Version)
+			assert.Equal(t, tc.to, leg.Range.To)
 		})
 	}
+}
+
+// A node stopped at the halt height without the halt being confirmed (a
+// crash there, or a supervisor stopped before it confirmed) is not
+// switched: the release before the halt is started again; gnoland refuses
+// it while the halt holds, and the supervisor stops for the operator, whose
+// gnosupervisor switch lets the next run cross it.
+func TestLiveUnconfirmedHalt(t *testing.T) {
+	h, _ := newLiveHarness(t, liveChain())
+	writeHeight(h.dataDir, liveHalt)
+	st := &State{Pending: &Pending{Height: liveHalt, Floor: liveFloor}}
+	require.NoError(t, st.Save(h.dataDir))
+	require.ErrorIs(t, h.run(t, testChain.Tip), ErrStopped)
+	assert.Equal(t, []string{"start v1.2.0 75"}, h.runs(t))
+	assert.Contains(t, h.logs.String(), "alert=halt-unconfirmed")
+	got := h.state(t)
+	require.NotNil(t, got.Stopped)
+	assert.Equal(t, StopHaltUnknown, got.Stopped.Reason)
+	assert.NotContains(t, h.logs.String(), "alert=switching")
+
+	// What gnosupervisor switch records.
+	got.Stopped, got.Pending.Approved = nil, true
+	require.NoError(t, got.Save(h.dataDir))
+	require.NoError(t, h.run(t, testChain.Tip))
+	assert.Equal(t, []string{"start v1.2.0 75", "start v1.3.0 75"}, h.runs(t))
+	assert.Len(t, h.state(t).Switches, 1)
+}
+
+// A halt confirmed before the supervisor stopped (the watcher records it
+// before it stops the node) is crossed by the next run.
+func TestLiveConfirmedHaltAfterKill(t *testing.T) {
+	h, _ := newLiveHarness(t, liveChain())
+	writeHeight(h.dataDir, liveHalt)
+	st := &State{Pending: &Pending{Height: liveHalt, Floor: liveFloor, Confirmed: true}}
+	require.NoError(t, st.Save(h.dataDir))
+	require.NoError(t, h.run(t, testChain.Tip))
+	assert.Equal(t, []string{"start v1.3.0 75"}, h.runs(t))
+}
+
+// A halt recorded as pending that the chain no longer schedules: the node
+// stopped at its height (or went past it) on the release before it. That
+// release runs on, and the pending halt is dropped.
+func TestLiveStalePendingHalt(t *testing.T) {
+	for name, at := range map[string]int64{"node at it": liveHalt, "node past it": liveHalt + 3} {
+		t.Run(name, func(t *testing.T) {
+			chain := liveChain()
+			chain.Halts = chain.Halts[:2]
+			chain.Ranges = []fakeRange{{1, 30, []string{"v1.0.0"}}, {31, 60, []string{"v1.1.0", "v1.1.1"}}, {61, 0, []string{"v1.2.0"}}}
+			h, _ := newLiveHarness(t, chain)
+			h.cfg.HaltParams = func(context.Context) (HaltParams, error) { return HaltParams{}, nil }
+			writeHeight(h.dataDir, at)
+			st := &State{Pending: &Pending{Height: liveHalt, Floor: liveFloor}}
+			require.NoError(t, st.Save(h.dataDir))
+			require.NoError(t, h.run(t, chain.Tip))
+			assert.Contains(t, h.logs.String(), "alert=halt-cancelled")
+			assert.Nil(t, h.state(t).Pending)
+			assert.Equal(t, chain.Tip, readHeight(h.dataDir))
+		})
+	}
+}
+
+// Halt params unreadable until the node reaches the halt: the halt is
+// first seen there, and crossed; it is not an unknown halt.
+func TestLiveHaltFirstSeenAtTheHalt(t *testing.T) {
+	chain := liveChain()
+	chain.StayAt = liveHalt
+	h, _ := newLiveHarness(t, chain)
+	h.cfg.HaltParams = func(context.Context) (HaltParams, error) {
+		if readHeight(h.dataDir) < liveHalt {
+			return HaltParams{}, errors.New("unreadable")
+		}
+		return HaltParams{Height: liveHalt, Floor: liveFloor}, nil
+	}
+	require.NoError(t, h.run(t, chain.Tip))
+	assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60", "start v1.3.0 75"}, h.runs(t))
+	_, err := os.Stat(filepath.Join(h.dataDir, HaltMarkerFile))
+	assert.ErrorIs(t, err, os.ErrNotExist)
 }

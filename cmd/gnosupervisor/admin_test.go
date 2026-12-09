@@ -16,7 +16,7 @@ func TestSwitchAndResume(t *testing.T) {
 	run := func(cmd func(commands.IO) *commands.Command, args ...string) error {
 		return cmd(commands.NewTestIO()).ParseAndRun(context.Background(), append([]string{"--data-dir", dir}, args...))
 	}
-	require.ErrorContains(t, run(newSwitchCmd), "no prepared switch")
+	require.ErrorContains(t, run(newSwitchCmd), "no switch is waiting")
 	require.ErrorContains(t, run(newResumeCmd), "not stopped")
 
 	st := &supervisor.State{
@@ -31,9 +31,20 @@ func TestSwitchAndResume(t *testing.T) {
 	assert.Nil(t, got.Stopped)
 	assert.True(t, got.Pending.Approved)
 
+	// A halt that could not be confirmed: the operator approves it, even
+	// before its release is prepared.
+	got.Pending = &supervisor.Pending{Height: 75, Floor: "v1.3.0"}
+	got.Stopped = &supervisor.Stop{Reason: supervisor.StopHaltUnknown, Height: 75}
+	require.NoError(t, got.Save(dir))
+	require.NoError(t, run(newSwitchCmd))
+	got, err = supervisor.LoadState(dir)
+	require.NoError(t, err)
+	assert.Nil(t, got.Stopped)
+	assert.True(t, got.Pending.Approved)
+
 	got.Stopped = &supervisor.Stop{Reason: supervisor.StopSwitchFailed, Height: 75}
 	require.NoError(t, got.Save(dir))
-	require.ErrorContains(t, run(newSwitchCmd), "no prepared switch")
+	require.ErrorContains(t, run(newSwitchCmd), "no switch is waiting")
 	require.NoError(t, run(newResumeCmd))
 	got, err = supervisor.LoadState(dir)
 	require.NoError(t, err)

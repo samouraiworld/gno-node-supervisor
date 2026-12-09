@@ -68,6 +68,10 @@ type Store struct {
 	// every start, so a digest written into the state file by someone else
 	// cannot run.
 	Verify func(bundle []byte, digest, version string) error
+	// FetchBundle fetches a signature bundle for digest again, when the
+	// cache lost the one kept for a signed leg (a recreated cache volume).
+	// It returns only a bundle the policy accepts for version.
+	FetchBundle func(ctx context.Context, digest, version string) ([]byte, error)
 }
 
 const bundleSuffix = ".bundle.json"
@@ -96,7 +100,7 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 	defer lock.Close()
 
 	if leg.Signed {
-		if err := s.checkSignature(final+bundleSuffix, leg); err != nil {
+		if err := s.checkSignature(ctx, final+bundleSuffix, leg); err != nil {
 			return Artifact{}, fmt.Errorf("%s (%s): %w", leg.Version, digest, err)
 		}
 	}
@@ -158,12 +162,23 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 
 // checkSignature verifies the signature bundle of a signed leg: the one
 // the leg carries (just fetched), which is then kept at path, or the one
-// kept at path from an earlier preparation.
-func (s *Store) checkSignature(path string, leg Leg) error {
+// kept at path from an earlier preparation, or fetched again if the cache
+// lost it.
+func (s *Store) checkSignature(ctx context.Context, path string, leg Leg) error {
 	if s.Verify == nil {
 		return errors.New("no signature verifier configured for a release resolved from the chain")
 	}
 	digest := *leg.Entry.Image.Digest
+	if leg.Bundle == nil && s.FetchBundle != nil {
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			s.Log.Warn("the cache holds no signature for this release; fetching it again", "version", leg.Version, "digest", digest)
+			b, err := s.FetchBundle(ctx, digest, leg.Version)
+			if err != nil {
+				return fmt.Errorf("signature bundle: %w", err)
+			}
+			leg.Bundle = b
+		}
+	}
 	if leg.Bundle != nil {
 		if err := s.Verify(leg.Bundle, digest, leg.Version); err != nil {
 			return fmt.Errorf("signature: %w", err)
@@ -327,3 +342,8 @@ func syncDir(dir string) error {
 	defer d.Close()
 	return d.Sync()
 }
+
+// CheckPrivateDir refuses a directory someone else owns or could write in:
+// the cache holds what the supervisor runs, and the trusted root it
+// verifies signatures with.
+func CheckPrivateDir(dir string) error { return checkPrivateDir(dir) }

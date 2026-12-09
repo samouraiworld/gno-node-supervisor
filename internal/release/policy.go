@@ -60,6 +60,9 @@ func DefaultPolicy(chainID string) Policy {
 // LoadPolicy reads a policy file for chainID. Fields it leaves out keep
 // their DefaultPolicy value.
 func LoadPolicy(path, chainID string) (Policy, error) {
+	if err := checkNotWritableByOthers(path); err != nil {
+		return Policy{}, fmt.Errorf("release policy: %w", err)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Policy{}, err
@@ -121,4 +124,17 @@ func intOr(v *int, d int) int {
 // IdentityFor is the certificate subject a release of version must have.
 func (p Policy) IdentityFor(version string) string {
 	return strings.ReplaceAll(p.Identity, "{version}", version)
+}
+
+// checkNotWritableByOthers refuses a policy or trusted root file group
+// members or other users could change: it decides which releases run.
+func checkNotWritableByOthers(path string) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if fi.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%s is writable by group or others (%v)", path, fi.Mode().Perm())
+	}
+	return nil
 }

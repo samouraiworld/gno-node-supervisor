@@ -191,6 +191,24 @@ func TestPrepareSignedLeg(t *testing.T) {
 	_, err = s.Prepare(ctx, leg)
 	require.ErrorContains(t, err, "bad signature")
 
+	// The kept bundle lost (a recreated cache): fetched again, and verified.
+	require.NoError(t, os.Remove(matches[0]))
+	var fetches int
+	s.FetchBundle = func(_ context.Context, digest, version string) ([]byte, error) {
+		fetches++
+		return good, nil
+	}
+	_, err = s.Prepare(ctx, leg)
+	require.NoError(t, err)
+	assert.Equal(t, 1, fetches)
+	_, err = s.Prepare(ctx, leg)
+	require.NoError(t, err)
+	assert.Equal(t, 1, fetches, "kept again")
+	require.NoError(t, os.Remove(matches[0]))
+	s.FetchBundle = func(context.Context, string, string) ([]byte, error) { return []byte(`{"good":false}`), nil }
+	_, err = s.Prepare(ctx, leg)
+	require.ErrorContains(t, err, "bad signature", "a fetched bundle is verified like any other")
+
 	s.Verify = nil
 	_, err = s.Prepare(ctx, fetched)
 	require.ErrorContains(t, err, "no signature verifier")

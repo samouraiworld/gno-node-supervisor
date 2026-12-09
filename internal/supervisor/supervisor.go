@@ -134,6 +134,7 @@ func Run(ctx context.Context, c Config) error {
 	l.ctx = ctx
 
 	failures := 0
+	var probed int64 // the unconfirmed halt the release before it was restarted at
 	for {
 		height, err := c.Node.CommittedHeight()
 		if err != nil {
@@ -162,7 +163,26 @@ func Run(ctx context.Context, c Config) error {
 				if err := l.update(func(st *State) bool { st.Pending = nil; return true }); err != nil {
 					return err
 				}
-			case height >= p.Height:
+			case height > p.Height:
+				// The node committed blocks past it on the release before it:
+				// the chain did not halt there (cancelled or moved while the
+				// params could not be read).
+				l.dropPending(*p, fmt.Sprintf("the node committed block %d on %s", height, leg.Version))
+			case height == p.Height && p.Floor != "" && !p.Confirmed && !p.Approved && probed != p.Height:
+				// Stopped at the halt height, but not seen halting there: an
+				// exit for another reason, or a supervisor stopped before it
+				// confirmed the halt. Start the release before it again:
+				// gnoland refuses to start it if the halt holds
+				// (checkNodeStartupParams), and goes on if it was cancelled.
+				c.alert("halt-unconfirmed", "halt_height", p.Height, "floor", p.Floor,
+					"note", "restarting "+leg.Version+" to find out whether the halt holds")
+				probed = p.Height
+			case height == p.Height && p.Floor != "" && !p.Confirmed && !p.Approved:
+				return l.stop(StopHaltUnknown, p.Height, fmt.Sprintf(
+					"the node stopped at the halt height, but the halt could not be confirmed and %s did not go on; "+
+						"check the chain's halt params (halt_height %d, halt_min_version %s), then run gnosupervisor switch if the halt holds",
+					leg.Version, p.Height, p.Floor))
+			case height == p.Height:
 				err := l.crossHalt(ctx, leg, height)
 				switch {
 				case err == nil:
@@ -212,7 +232,10 @@ func Run(ctx context.Context, c Config) error {
 				if err != nil {
 					return err
 				}
-				if c.unknownHalt(leg, height, after) && !l.scheduledAt(leg, after) {
+				if l.scheduledAt(leg, after) {
+					return l.confirmAt(after)
+				}
+				if c.unknownHalt(leg, height, after) {
 					return writeHaltMarker(c.DataDir, after)
 				}
 			}
@@ -251,7 +274,14 @@ func Run(ctx context.Context, c Config) error {
 				leg.Version, after, leg.Range.To)
 		}
 		if l.scheduledAt(leg, after) {
-			// The halt the chain scheduled: the next iteration crosses it.
+			// The halt the chain scheduled: the next iteration crosses it once
+			// confirmed. Code 2 is gnoland's halt panic in the next block; a
+			// live halt was confirmed by the watcher before it stopped the node.
+			if code == 2 {
+				if err := l.confirmAt(after); err != nil {
+					return err
+				}
+			}
 			c.Log.Info("scheduled halt reached", "version", leg.Version, "halt_height", after, "exit_code", code, "confirmed_live", ev.halted)
 			failures = 0
 			continue
@@ -281,8 +311,14 @@ func Run(ctx context.Context, c Config) error {
 				return l.stop(StopSwitchFailed, sw.Height, fmt.Sprintf("%s exited %d times in a row after the switch (last exit code %d)",
 					leg.Version, failures, code))
 			}
-			return fmt.Errorf("gnoland %s exited %d times in a row at height %d (last exit code %d); giving up",
-				leg.Version, failures, after, code)
+			hint := ""
+			if leg.Last() && !leg.Signed && after == height {
+				// gnoland refuses to start a release below the chain's floor
+				// after a halt (checkNodeStartupParams).
+				hint = "; if the node crossed a halt the ledger does not record yet, without this supervisor, record its release with gnosupervisor init"
+			}
+			return fmt.Errorf("gnoland %s exited %d times in a row at height %d (last exit code %d); giving up%s",
+				leg.Version, failures, after, code, hint)
 		}
 		wait := c.backoff(failures)
 		c.Log.Warn("gnoland exited unexpectedly; restarting the same release",
@@ -367,7 +403,9 @@ func (c Config) recordIfUnknownHalt(ctx context.Context, l *live, leg Leg, h int
 		return
 	}
 	p, err := c.HaltParams(ctx)
-	if err != nil || p.Height != h || l.scheduledAt(leg, h) && p.Floor != "" {
+	// A halt with a floor is not unknown to a live leg: the watcher
+	// schedules it from the same params, even when it first sees it at h.
+	if err != nil || p.Height != h || p.Floor != "" && (leg.Last() || l.scheduledAt(leg, h)) {
 		return
 	}
 	if data, err := os.ReadFile(filepath.Join(c.DataDir, HaltMarkerFile)); err == nil && strings.TrimSpace(string(data)) == strconv.FormatInt(h, 10) {
@@ -654,6 +692,12 @@ func (c Config) watchLive(ctx context.Context, l *live, leg Leg, events chan<- c
 				if pend.Floor == "" {
 					c.recordIfUnknownHalt(ctx, l, leg, pend.Height)
 				} else {
+					// Recorded before the node is stopped: a supervisor stopped
+					// from here on finds the halt confirmed.
+					if err := l.confirm(*pend); err != nil {
+						c.Log.Error("could not record the confirmed halt", "err", err)
+						continue
+					}
 					c.Log.Info("node is idle at the scheduled halt; stopping it", "version", leg.Version,
 						"height", h, "halt_height", pend.Height, "floor", pend.Floor)
 					events <- childEvent{halted: true}

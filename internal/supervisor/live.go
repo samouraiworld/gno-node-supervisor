@@ -100,19 +100,24 @@ func (l *live) observe(leg Leg, h int64, p HaltParams) {
 	// A halt the node sits at, first seen now (the supervisor started at
 	// the halt): schedule it as well, so it can be confirmed and crossed.
 	atHalt := p.Height > 0 && p.Floor != "" && p.Height >= leg.Range.From && p.Height >= h-1 && p.Height <= h
+	// A pending halt the params, read now, no longer schedule was cancelled
+	// (params set back to 0), moved or given another floor: the halt at a
+	// height keeps its params, so this holds whether the node is before
+	// the recorded height, at it or past it.
+	stale := cur != nil && (cur.Height != p.Height || cur.Floor != p.Floor)
 	switch {
 	case (p.Height == 0 || p.Height <= h) && !atHalt:
-		// No halt ahead. A pending halt still ahead of the node was
-		// cancelled (params set back to 0) or moved behind it; one the node
-		// has reached is handled by the halt path, not here.
-		if cur != nil && cur.Height > h && (p.Height == 0 || p.Height != cur.Height) {
-			_ = l.update(func(st *State) bool { st.Pending = nil; return true })
-			l.c.alert("halt-cancelled", "halt_height", cur.Height, "floor", cur.Floor)
+		// No halt ahead.
+		if stale {
+			l.dropPending(*cur, "the params no longer schedule it")
 		}
 		return
 	case p.Floor != "" && meetsFloor(leg.Version, p.Floor):
 		// gnoland itself refuses this: a release at the floor cannot run
 		// before the halt. Nothing to switch to.
+		if stale {
+			l.dropPending(*cur, "the params schedule another halt")
+		}
 		l.c.Log.Warn("the running release already meets the halt's version floor", "version", leg.Version, "floor", p.Floor, "halt_height", p.Height)
 		return
 	}
@@ -133,6 +138,47 @@ func (l *live) observe(leg Leg, h int64, p HaltParams) {
 	}
 	l.c.alert("halt-scheduled", "halt_height", p.Height, "floor", p.Floor, "running", leg.Version)
 	l.prepare(leg.Version, np)
+}
+
+// dropPending forgets the pending halt p, if it is still the one recorded.
+func (l *live) dropPending(p Pending, why string) {
+	dropped := false
+	if err := l.update(func(st *State) bool {
+		cur := st.Pending
+		if cur == nil || cur.Height != p.Height || cur.Floor != p.Floor {
+			return false
+		}
+		st.Pending, dropped = nil, true
+		return true
+	}); err != nil {
+		l.c.Log.Error("could not drop the cancelled halt", "err", err)
+		return
+	}
+	if dropped {
+		l.c.alert("halt-cancelled", "halt_height", p.Height, "floor", p.Floor, "note", why)
+	}
+}
+
+// confirm records that the node halted at the pending halt p: only a
+// confirmed halt is crossed without the operator.
+func (l *live) confirm(p Pending) error {
+	return l.update(func(st *State) bool {
+		cur := st.Pending
+		if cur == nil || cur.Height != p.Height || cur.Floor != p.Floor || cur.Confirmed {
+			return false
+		}
+		cur.Confirmed = true
+		return true
+	})
+}
+
+// confirmAt confirms the pending halt if it is at h.
+func (l *live) confirmAt(h int64) error {
+	p := l.pending()
+	if p == nil || p.Height != h {
+		return nil
+	}
+	return l.confirm(*p)
 }
 
 // prepare resolves and pulls the release for p in the background, retrying
@@ -162,6 +208,9 @@ func (l *live) prepare(running string, p Pending) {
 			l.prepMu.Unlock()
 		}()
 		for attempt := 1; ; attempt++ {
+			if cur := l.pending(); cur == nil || prepKey(*cur) != key {
+				return // the halt was cancelled or changed meanwhile
+			}
 			err := l.prepareOnce(ctx, running, p)
 			if err == nil || ctx.Err() != nil {
 				return
@@ -246,27 +295,54 @@ func (l *live) resolveLeg(height int64) (Leg, error) {
 	}
 	l.mu.Lock()
 	sw, ok := l.st.SwitchFor(height)
+	last, _ := l.st.LastSwitch()
 	if s := l.st.Switching; s != nil && height >= s.Height && (!ok || s.Height > sw.Height) {
 		sw, ok = *s, true
 	}
 	l.mu.Unlock()
+	if last.Height > height {
+		// A switch is recorded only once the node has committed its halt:
+		// the data directory went back (restored, or damaged). Running the
+		// ledger's release here could cross that halt again to another
+		// digest; restores are milestone 4's.
+		return Leg{}, fmt.Errorf("the node's committed height %d is below the switch at %d the state file records: "+
+			"the data directory went back; stopping", height, last.Height)
+	}
 	if !ok {
 		return ledger, nil
 	}
 	ledgerHalt := ledger.Range.From - 1
+	agree := func() error {
+		if ledger.Range.Version != sw.Version && !contains(ledger.Range.Rolling, sw.Version) {
+			return fmt.Errorf("the ledger runs %s from block %d, the state file %s from block %d: they disagree; stopping",
+				ledger.Range.Version, ledger.Range.From, sw.Version, sw.Height+1)
+		}
+		if ledger.Version == sw.Version && *ledger.Entry.Image.Digest != sw.Digest {
+			return fmt.Errorf("the ledger pins %s at %s, the state file at %s: they disagree; stopping",
+				sw.Version, *ledger.Entry.Image.Digest, sw.Digest)
+		}
+		return nil
+	}
 	switch {
 	case ledgerHalt > sw.Height:
 		// The ledger now records a later halt: it covers this height.
 		return ledger, nil
 	case ledgerHalt == sw.Height:
-		if ledger.Range.Version != sw.Version && !contains(ledger.Range.Rolling, sw.Version) {
-			return Leg{}, fmt.Errorf("the ledger runs %s after the halt at %d, the state file %s: they disagree; stopping",
-				ledger.Range.Version, sw.Height, sw.Version)
+		if err := agree(); err != nil {
+			return Leg{}, err
 		}
-		if ledger.Version == sw.Version && *ledger.Entry.Image.Digest != sw.Digest {
-			return Leg{}, fmt.Errorf("the ledger pins %s at %s, the state file at %s: they disagree; stopping",
-				sw.Version, *ledger.Entry.Image.Digest, sw.Digest)
+		// Keep the ledger's range: it may record the next halt.
+		leg := ReleaseLeg(sw)
+		leg.Range = ledger.Range
+		return leg, nil
+	case sw.Init && !ledger.Last():
+		// gnosupervisor init recorded the release at a height, not at a
+		// halt: a ledger that now records a later halt has caught up with
+		// the one the node crossed before init.
+		if err := agree(); err != nil {
+			return Leg{}, err
 		}
+		return ledger, nil
 	case !ledger.Last():
 		return Leg{}, fmt.Errorf("the state file records a switch at %d, but the ledger records no halt there and a later one at %d: they disagree; stopping",
 			sw.Height, ledger.Range.To)
@@ -290,10 +366,6 @@ func contains(s []string, v string) bool {
 func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 	p := l.pending()
 	c := l.c
-	if height > p.Height {
-		return fmt.Errorf("%s committed block %d, past the scheduled halt at %d: the chain did not halt there; stopping",
-			leg.Version, height, p.Height)
-	}
 	if p.Floor == "" {
 		if c.ContinueAfterHalt == p.Height {
 			c.Log.Info("pause confirmed by the operator; going on on the same release", "halt_height", p.Height)
@@ -307,6 +379,9 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 			p.Height, p.Height)
 	}
 
+	if c.Releases == nil {
+		return fmt.Errorf("the chain halted at %d for %s, and no release source is configured", p.Height, p.Floor)
+	}
 	// Make sure the release is in the cache and verified; at the halt, a
 	// node without it stays stopped while preparation is retried.
 	waiting := false
@@ -452,7 +527,8 @@ func (l *live) justSwitched(leg Leg, height int64) (Switch, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	sw, ok := l.st.LastSwitch()
-	if ok && sw.Version == leg.Version && sw.Height == leg.Range.From-1 && height < sw.Height+2 {
+	// An init record is not a halt: no release refuses to run below it.
+	if ok && !sw.Init && sw.Version == leg.Version && sw.Height == leg.Range.From-1 && height < sw.Height+2 {
 		return sw, true
 	}
 	return Switch{}, false

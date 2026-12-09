@@ -235,6 +235,11 @@ func TestPolicy(t *testing.T) {
 	_, err = release.LoadPolicy(write(`{"chain_id":"dev","skip_signature":true}`), "dev")
 	require.ErrorContains(t, err, "unknown field")
 
+	shared := write(`{"chain_id":"dev"}`)
+	require.NoError(t, os.Chmod(shared, 0o664))
+	_, err = release.LoadPolicy(shared, "dev")
+	require.ErrorContains(t, err, "writable by group or others", "it decides which releases run")
+
 	p := release.DefaultPolicy(release.MainnetChainID)
 	require.NoError(t, p.Validate())
 	p.TransparencyLog = &zero
