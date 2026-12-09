@@ -30,7 +30,11 @@ func Lock(dataDir string) (*os.File, error) {
 	}
 	// The data directory holds the state file, which decides what runs:
 	// no one else may write in it (spec 5.3).
-	if err := checkPrivateDir(dataDir); err != nil {
+	resolved, err := filepath.EvalSymlinks(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPrivateDir(resolved); err != nil {
 		return nil, fmt.Errorf("data directory: %w", err)
 	}
 	path := filepath.Join(dataDir, LockFile)
@@ -87,7 +91,7 @@ func checkPrivateDir(dir string) error {
 	case !fi.IsDir():
 		return fmt.Errorf("%s is not a directory", dir)
 	case fi.Mode().Perm()&0o022 != 0:
-		return fmt.Errorf("%s is writable by group or others (%v); the supervisor runs what it holds", dir, fi.Mode().Perm())
+		return fmt.Errorf("%s is writable by group or others (%v); the supervisor runs what it holds (chmod go-w %s)", dir, fi.Mode().Perm(), dir)
 	case !ok || int(st.Uid) != os.Geteuid():
 		return fmt.Errorf("%s is not owned by this user; the supervisor runs what it holds", dir)
 	}

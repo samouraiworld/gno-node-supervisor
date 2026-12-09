@@ -46,3 +46,20 @@ func TestStateFile(t *testing.T) {
 	_, err = LoadState(dir)
 	require.ErrorContains(t, err, "schema 2")
 }
+
+// The data directory may be a symbolic link to a private directory; a
+// directory others can write in is refused.
+func TestLockChecksTheDataDir(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "real")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	link := filepath.Join(base, "link")
+	require.NoError(t, os.Symlink(dir, link))
+	f, err := Lock(link)
+	require.NoError(t, err)
+	f.Close()
+
+	require.NoError(t, os.Chmod(dir, 0o770))
+	_, err = Lock(link)
+	require.ErrorContains(t, err, "writable by group or others")
+}

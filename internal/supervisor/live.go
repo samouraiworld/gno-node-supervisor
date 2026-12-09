@@ -41,6 +41,10 @@ type live struct {
 	prepMu  sync.Mutex
 	prepKey string // "H/floor" being prepared
 	prepWG  sync.WaitGroup
+
+	// restartedAt is the halt the running release was restarted past (its
+	// floor met already), under mu: it is not scheduled again.
+	restartedAt int64
 }
 
 func prepKey(p Pending) string { return fmt.Sprintf("%d/%s", p.Height, p.Floor) }
@@ -108,17 +112,37 @@ func (l *live) observe(leg Leg, h int64, p HaltParams) {
 	switch {
 	case (p.Height == 0 || p.Height <= h) && !atHalt:
 		// No halt ahead.
-		if stale {
+		switch {
+		case stale:
 			l.dropPending(*cur, "the params no longer schedule it")
+		case cur != nil && h > cur.Height+1:
+			// Crossed on the release that meets its floor.
+			_ = l.update(func(st *State) bool {
+				if st.Pending == nil || st.Pending.Height != cur.Height {
+					return false
+				}
+				st.Pending = nil
+				return true
+			})
 		}
 		return
 	case p.Floor != "" && meetsFloor(leg.Version, p.Floor):
-		// gnoland itself refuses this: a release at the floor cannot run
-		// before the halt. Nothing to switch to.
-		if stale {
-			l.dropPending(*cur, "the params schedule another halt")
+		// The running release meets the floor already (it ran before the
+		// vote, or the floor names it): the node halts at H all the same,
+		// and restarts on the same release after it.
+		l.mu.Lock()
+		restarted := l.restartedAt == p.Height
+		l.mu.Unlock()
+		if cur != nil && !stale || restarted {
+			return
 		}
-		l.c.Log.Warn("the running release already meets the halt's version floor", "version", leg.Version, "floor", p.Floor, "halt_height", p.Height)
+		np := Pending{Height: p.Height, Floor: p.Floor, Version: leg.Version, Ready: true, SeenAt: time.Now().UTC()}
+		if err := l.update(func(st *State) bool { st.Pending = &np; return true }); err != nil {
+			l.c.Log.Error("could not record the scheduled halt", "err", err)
+			return
+		}
+		l.c.alert("halt-scheduled", "halt_height", p.Height, "floor", p.Floor, "running", leg.Version,
+			"note", "the running release meets the floor: it restarts after the halt")
 		return
 	}
 	if cur != nil && cur.Height == p.Height && cur.Floor == p.Floor {
@@ -172,13 +196,23 @@ func (l *live) confirm(p Pending) error {
 	})
 }
 
-// confirmAt confirms the pending halt if it is at h.
-func (l *live) confirmAt(h int64) error {
-	p := l.pending()
-	if p == nil || p.Height != h {
-		return nil
-	}
-	return l.confirm(*p)
+// sameRelease reports whether the pending halt p restarts the release leg
+// runs: its floor was met already.
+func sameRelease(leg Leg, p Pending) bool { return p.Ready && p.Version == leg.Version }
+
+// unconfirmed reports whether the pending halt p needs a confirmation it
+// does not have before it is crossed: a pause stops anyway, and the same
+// release can always restart.
+func (l *live) unconfirmed(leg Leg, p Pending) bool {
+	return p.Floor != "" && !p.Confirmed && !p.Approved && !sameRelease(leg, p)
+}
+
+// switchAt reports whether the state file records a switch at exactly h.
+func (l *live) switchAt(h int64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	sw, ok := l.st.SwitchFor(h)
+	return ok && sw.Height == h
 }
 
 // prepare resolves and pulls the release for p in the background, retrying
@@ -379,6 +413,13 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 			p.Height, p.Height)
 	}
 
+	if sameRelease(leg, *p) {
+		c.Log.Info("halt reached; the running release meets its floor: restarting it", "version", leg.Version, "halt_height", p.Height)
+		l.mu.Lock()
+		l.restartedAt = p.Height
+		l.mu.Unlock()
+		return errContinue
+	}
 	if c.Releases == nil {
 		return fmt.Errorf("the chain halted at %d for %s, and no release source is configured", p.Height, p.Floor)
 	}

@@ -62,6 +62,8 @@ func (v *Verifier) trustedMaterial() (root.TrustedMaterial, error) {
 		cached, cerr := root.FetchTrustedRootWithOptions(tuf.DefaultOptions().WithCachePath(v.TUFCache).WithForceCache())
 		if cerr != nil {
 			if v.trusted != nil {
+				// Keep it; try again in an hour, not at every verification.
+				v.loadedAt = time.Now().Add(time.Hour - trustedRootTTL)
 				return v.trusted, nil
 			}
 			return nil, fmt.Errorf("sigstore trusted root: %w (cache: %w)", err, cerr)

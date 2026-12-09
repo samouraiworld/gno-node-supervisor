@@ -116,8 +116,45 @@ func TestLiveSwitchAtTheTip(t *testing.T) {
 func TestLiveSwitchWhileCatchingUp(t *testing.T) {
 	h, _ := newLiveHarness(t, liveChain())
 	require.NoError(t, h.run(t, testChain.Tip))
-	assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60", "start v1.3.0 75"}, h.runs(t), h.logs.String())
+	// Code 2 at the halt, then gnoland refuses v1.2.0 there: confirmed.
+	assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60", "start v1.2.0 75", "start v1.3.0 75"}, h.runs(t), h.logs.String())
 	assert.Len(t, h.state(t).Switches, 1)
+}
+
+// A node that panics (code 2) at the halt height, and again when the
+// release before it restarts there, has not shown that the halt holds: the
+// supervisor stops for the operator rather than switch.
+func TestLivePanicAtTheHaltIsNoConfirmation(t *testing.T) {
+	chain := liveChain()
+	chain.Halts = chain.Halts[:2] // the vote was cancelled; the watcher missed it
+	chain.Ranges = []fakeRange{{1, 30, []string{"v1.0.0"}}, {31, 60, []string{"v1.1.0", "v1.1.1"}}, {61, 0, []string{"v1.2.0"}}}
+	chain.PanicAt = liveHalt
+	h, _ := newLiveHarness(t, chain)
+	writeHeight(h.dataDir, 70)
+	st := &State{Pending: &Pending{Height: liveHalt, Floor: liveFloor}}
+	require.NoError(t, st.Save(h.dataDir))
+	h.cfg.HaltParams = func(context.Context) (HaltParams, error) { return HaltParams{}, errors.New("unreadable") }
+	require.ErrorIs(t, h.run(t, chain.Tip), ErrStopped)
+	assert.Equal(t, []string{"start v1.2.0 70", "start v1.2.0 75"}, h.runs(t))
+	assert.Equal(t, StopHaltUnknown, h.state(t).Stopped.Reason)
+	assert.NotContains(t, h.logs.String(), "alert=switching")
+}
+
+// The watcher writes the confirmation before it stops the node: a
+// supervisor stopped from then on finds it, and the next run switches
+// without asking gnoland again.
+func TestLiveConfirmationWrittenBeforeTheStop(t *testing.T) {
+	chain := liveChain()
+	chain.StayAt = liveHalt
+	h, _ := newLiveHarness(t, chain)
+	require.NoError(t, h.runUntil(t, func() bool {
+		return strings.Contains(h.logs.String(), "node is idle at the scheduled halt")
+	}))
+	st := h.state(t)
+	require.True(t, st.Pending != nil && st.Pending.Confirmed || st.Switching != nil || len(st.Switches) == 1, "%+v", st)
+	require.NoError(t, h.run(t, chain.Tip))
+	assert.Equal(t, "start v1.3.0 75", h.runs(t)[len(h.runs(t))-1])
+	assert.NotContains(t, h.logs.String(), "alert=halt-unconfirmed")
 }
 
 // No release (a refused signature, a downgrade, a registry down): the node
@@ -133,7 +170,11 @@ func TestLiveNoReleaseStaysAtTheHalt(t *testing.T) {
 			require.NoError(t, h.runUntil(t, func() bool {
 				return strings.Contains(h.logs.String(), "the node stays stopped at the halt") && rel.calls.Load() > 3
 			}))
-			assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60"}, h.runs(t))
+			want := []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60"}
+			if stay == 0 {
+				want = append(want, "start v1.2.0 75") // refused at the halt: confirms the code 2
+			}
+			assert.Equal(t, want, h.runs(t))
 			assert.Equal(t, int64(liveHalt), readHeight(h.dataDir))
 			st := h.state(t)
 			assert.Empty(t, st.Switches)
@@ -145,7 +186,7 @@ func TestLiveNoReleaseStaysAtTheHalt(t *testing.T) {
 			rel.err = nil
 			rel.mu.Unlock()
 			require.NoError(t, h.run(t, chain.Tip))
-			assert.Equal(t, "start v1.3.0 75", h.runs(t)[3])
+			assert.Equal(t, "start v1.3.0 75", h.runs(t)[len(want)])
 		})
 	}
 }
@@ -250,7 +291,7 @@ func TestLiveResumeAfterKill(t *testing.T) {
 		st := &State{Switching: &Switch{Height: liveHalt, From: "v1.2.0", Version: liveFloor, Image: "ghcr.io/gnolang/gno/gnoland", Digest: "sha256:" + strings.Repeat("f", 64)}}
 		require.NoError(t, st.Save(h.dataDir))
 		require.NoError(t, h.run(t, testChain.Tip))
-		assert.Equal(t, []string{"start v1.2.0 70", "start v1.3.0 75"}, h.runs(t))
+		assert.Equal(t, []string{"start v1.2.0 70", "start v1.2.0 75", "start v1.3.0 75"}, h.runs(t))
 		assert.Contains(t, h.logs.String(), "dropping it")
 	})
 }
@@ -410,6 +451,44 @@ func TestLiveHaltFirstSeenAtTheHalt(t *testing.T) {
 	}
 	require.NoError(t, h.run(t, chain.Tip))
 	assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60", "start v1.3.0 75"}, h.runs(t))
+	_, err := os.Stat(filepath.Join(h.dataDir, HaltMarkerFile))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// A halt whose floor the running release meets already: the node halts all
+// the same, and restarts on that release, with nothing to resolve.
+func TestLiveHaltSameRelease(t *testing.T) {
+	chain := liveChain()
+	chain.Halts[len(chain.Halts)-1].Floor = "v1.2.0"
+	chain.Ranges = []fakeRange{{1, 30, []string{"v1.0.0"}}, {31, 60, []string{"v1.1.0", "v1.1.1"}}, {61, 0, []string{"v1.2.0"}}}
+	chain.StayAt = liveHalt
+	h, rel := newLiveHarness(t, chain)
+	h.cfg.HaltParams = func(context.Context) (HaltParams, error) {
+		if readHeight(h.dataDir) >= liveVoted {
+			return HaltParams{Height: liveHalt, Floor: "v1.2.0"}, nil
+		}
+		return HaltParams{Height: 60, Floor: "v1.2.0"}, nil
+	}
+	require.NoError(t, h.run(t, chain.Tip))
+	assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60", "start v1.2.0 75"}, h.runs(t))
+	assert.Zero(t, rel.calls.Load())
+	st := h.state(t)
+	assert.Empty(t, st.Switches)
+	assert.Nil(t, st.Pending)
+}
+
+// A halt recorded as unknown (the params could not be read), then the
+// release past it recorded by gnosupervisor init: the marker no longer
+// stops the supervisor.
+func TestLiveInitAfterUnknownHalt(t *testing.T) {
+	h, _ := newLiveHarness(t, liveChain())
+	writeHeight(h.dataDir, liveHalt)
+	require.NoError(t, writeHaltMarker(h.dataDir, liveHalt))
+	st := &State{Switches: []Switch{{Height: liveHalt, From: "v1.2.0", Version: liveFloor, Image: "ghcr.io/gnolang/gno/gnoland",
+		Digest: "sha256:" + strings.Repeat("f", 64), Init: true}}}
+	require.NoError(t, st.Save(h.dataDir))
+	require.NoError(t, h.run(t, testChain.Tip))
+	assert.Equal(t, []string{"start v1.3.0 75"}, h.runs(t))
 	_, err := os.Stat(filepath.Join(h.dataDir, HaltMarkerFile))
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }

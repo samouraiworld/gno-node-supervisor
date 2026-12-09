@@ -41,6 +41,7 @@ type fakeChain struct {
 	Ranges     []fakeRange `json:"ranges"`
 	Tip        int64       `json:"tip"`      // the network's height: idle there
 	CrashAt    int64       `json:"crash_at"` // exit 1 once before this block
+	PanicAt    int64       `json:"panic_at"` // exit 2 after this block, every time
 	Past       int64       `json:"past"`     // keep committing past halts up to this
 	IgnoreTerm bool        `json:"ignore_term"`
 	StayAtHalt bool        `json:"stay_at_halt"` // a node in consensus mode
@@ -123,6 +124,10 @@ func fakeGnoland(args []string) int {
 					return 0
 				}
 			}
+		}
+		if b == chain.PanicAt+1 && chain.PanicAt > 0 {
+			fmt.Fprintf(os.Stderr, "panic: something unrelated at %d\n", b)
+			return 2
 		}
 		if b == chain.CrashAt {
 			if _, err := os.Stat(crashMarker); err != nil {
