@@ -12,13 +12,14 @@
 #   down    stop the processes this script started; --purge also removes them
 #
 # build, up and env need GNOROOT: a gno checkout (github.com/gnolang/gno) at
-# the commit this repository's go.mod pins, or any commit with
-# misc/govdao-scripts/set-halt.sh.
+# the commit this repository's go.mod pins. Other commits may build or behave
+# differently. Linux only (ss, /proc).
 #
 # Everything is written under $DEVCHAIN_DIR (default: gnosupervisor-devchain-<uid>
 # in $TMPDIR). Native processes only, on ports 36656/36657 by
 # default; no tracked file is modified.
 set -euo pipefail
+[ "$(uname -s)" = Linux ] || { echo "error: devchain.sh runs on Linux only" >&2; exit 1; }
 
 GNOROOT="${GNOROOT:-}"
 export GNOROOT # -trimpath binaries cannot guess it outside the tree
@@ -51,6 +52,8 @@ die() { log "ERROR: $*"; exit 1; }
 need_gnoroot() {
 	[ -n "$GNOROOT" ] && [ -f "$GNOROOT/misc/govdao-scripts/set-halt.sh" ] ||
 		die "set GNOROOT to a gno checkout (github.com/gnolang/gno)"
+	GNOROOT=$(cd "$GNOROOT" && pwd) # nodeb.env is read from another directory
+	export GNOROOT
 }
 
 # ---------------------------------------------------------------- build

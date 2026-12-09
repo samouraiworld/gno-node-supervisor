@@ -2,8 +2,10 @@
 
 > Ported from gnolang/gno#6530 (`gno.land/adr/pr6530_upgrade_supervisor.md` at `b698ca8c0`), where
 > this supervisor was first proposed as `contribs/gnosupervisor`. Paths below are paths of the gno
-> repository; in this repository the code lives in `cmd/gnosupervisor` and `internal/`. The open
-> questions about where the code lives upstream no longer apply.
+> repository; in this repository the code lives in `cmd/gnosupervisor` and `internal/`. The text is
+> kept as written upstream: the "Location" section and the open questions about where the code
+> lives no longer apply, and the container image of "Packaging" now exists (`deploy/`, see the
+> README).
 
 ## Context
 

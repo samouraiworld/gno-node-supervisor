@@ -24,7 +24,7 @@ A gnoland-1 replay from genesis, range by range, has not been run yet; the docum
 ## Install
 
 ```shell
-go install github.com/samouraiworld/gno-node-supervisor/cmd/gnosupervisor@latest
+go install github.com/samouraiworld/gno-node-supervisor/cmd/gnosupervisor@<commit or tag>
 # or, from a checkout:
 make install
 ```
@@ -81,12 +81,14 @@ Each release is pulled from its ledger image digest (`ghcr.io/gnolang/gno/gnolan
 The image built by [`deploy/Dockerfile`](deploy/Dockerfile) has `gnosupervisor` as its entrypoint and holds no gnoland: the supervisor pulls the releases itself, and gnoland runs as its child. No Docker socket is needed. The image runs as uid 65532 and declares the volumes `/data` (gnoland data) and `/cache` (release cache).
 
 ```shell
-docker build -f deploy/Dockerfile -t gnosupervisor .
+docker build -f deploy/Dockerfile -t gnosupervisor .     # development build
 GNOSUPERVISOR_IMAGE=gnosupervisor LEDGER=$PWD/upgrades.json GENESIS=$PWD/genesis.json \
     docker compose -f deploy/compose.yml up
 ```
 
-[`deploy/compose.yml`](deploy/compose.yml) runs a non-signing node. Give the container no restart policy (see gno's `misc/deployments/mainnet.gno.land/VALIDATOR.md`): restarts belong to the supervisor. Set `stop_grace_period` above `--stop-timeout` (60 s by default; Docker's default grace period is 10 s). Replay on a non-signing node; the lock does not stop a second machine signing with the same key.
+In production, pin the image by digest (`GNOSUPERVISOR_IMAGE=<image>@sha256:…`): the supervisor decides which binary runs the node. No image is published yet.
+
+[`deploy/compose.yml`](deploy/compose.yml) runs a non-signing node; its `--lazy` creates the node's config and keys on first start and must not be used on a validator. Give the container no restart policy (see gno's `misc/deployments/mainnet.gno.land/VALIDATOR.md`): restarts belong to the supervisor. Set `stop_grace_period` above `--stop-timeout` (60 s by default; Docker's default grace period is 10 s). Replay on a non-signing node; the lock does not stop a second machine signing with the same key.
 
 ## Tests
 
@@ -98,7 +100,7 @@ make lint
 `internal/supervisor/realchain_test.go` replays a real local chain across a real GovDAO halt. It needs a gno checkout (`GNOROOT`), for example at the commit `go.mod` pins:
 
 ```shell
-export GNOROOT=/path/to/gno
+export GNOROOT=/path/to/gno     # Linux only
 scripts/devchain.sh up           # builds two gnoland versions, halts the chain by vote, upgrades it
 REALCHAIN_ENV=${TMPDIR:-/tmp}/gnosupervisor-devchain-$(id -u)/run/nodeb.env \
     go test -tags realchain -run TestRealChainReplay -v ./internal/supervisor/

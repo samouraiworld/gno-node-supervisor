@@ -2,16 +2,20 @@
 # process. Example for gnoland-1: replay from genesis across every upgrade the
 # ledger records.
 #
-#   GNOSUPERVISOR_IMAGE   the gnosupervisor image, pinned by digest
-#                         (build one with: docker build -f deploy/Dockerfile .)
+#   GNOSUPERVISOR_IMAGE   the gnosupervisor image, pinned by digest in production
+#                         (image@sha256:...); a local build
+#                         (docker build -f deploy/Dockerfile .) is for development
 #   LEDGER                the chain's upgrades.json, from a gno checkout you trust
 #                         (misc/deployments/mainnet.gno.land/upgrades.json)
 #   GENESIS               the genesis.json the ledger records (sha256 checked)
 #
 # Arguments after `--` go to `gnoland start`. `--lazy` makes gnoland create
 # config/config.toml and the node's secrets on first start; it keeps existing
-# files. Peers and other node settings go in config/config.toml of the data
-# volume (`gnoland config set`), or after `--`.
+# files. Do not use `--lazy` on a validator: if its key is missing, gnoland
+# creates a new one and the node starts as a non-validator without an error.
+# Peers and other node settings go in config/config.toml of the data volume
+# (`gnoland config set`), or after `--`. A bind mount instead of a named
+# volume must be owned by uid 65532 and writable by no one else.
 
 services:
   gnosupervisor:

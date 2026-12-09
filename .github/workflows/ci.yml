@@ -64,4 +64,6 @@ jobs:
       - name: check entrypoint
         run: |
           test "$(docker image inspect gnosupervisor:ci --format '{{json .Config.Entrypoint}}')" = '["/usr/bin/gnosupervisor"]'
-          docker run --rm gnosupervisor:ci --help
+          # --help exits with code 1 (flag.ErrHelp): check the output instead.
+          out=$(docker run --rm gnosupervisor:ci --help 2>&1 || true)
+          grep -q 'run a node' <<<"$out"
