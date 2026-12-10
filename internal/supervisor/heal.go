@@ -242,6 +242,7 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 	det := heal.NewDetector(heal.Params{StuckAfter: h.StuckAfter, MaxPlausibleGap: h.MaxPlausibleGap, Trusted: h.Trusted})
 	rep := newRepeater(&c)
 	sig := &signatures{}
+	var lastHeight int64 // the last height the node reported, for alerts
 	t := time.NewTicker(c.PollInterval)
 	defer t.Stop()
 	for {
@@ -255,6 +256,7 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 			return
 		}
 		if s.Err == nil {
+			lastHeight = s.Height
 			c.Metrics.Node(s.Height, s.BlockTime)
 			if c.Role == RoleValidator && s.Validator != "" {
 				c.checkSignatures(ctx, rep, sig, s)
@@ -276,7 +278,7 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 		if o.Idle < h.StuckAfter {
 			continue
 		}
-		args := []any{"height", s.Height, "version", leg.Version, "condition", string(cond), "for", o.Idle.Round(time.Second)}
+		args := []any{"height", lastHeight, "version", leg.Version, "condition", string(cond), "for", o.Idle.Round(time.Second)}
 		switch {
 		case view.ParamsErr != nil:
 			// Fail closed, every role (Lours, 2026-12-10).
