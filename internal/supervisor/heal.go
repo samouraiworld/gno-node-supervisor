@@ -294,7 +294,12 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 		switch {
 		case view.ParamsErr != nil:
 			// Fail closed, every role (Lours, 2026-12-10).
-			rep.alert("halt-unknown", append(args, "err", view.ParamsErr, "note", "no restart while the halt state is unknown")...)
+			a := append(args, "err", view.ParamsErr, "note", "no restart while the halt state is unknown")
+			if view.PendingHeight > 0 {
+				// gnoland at a halt answers abci_query with an internal error.
+				a = append(a, "pending_halt", view.PendingHeight)
+			}
+			rep.alert("halt-unknown", a...)
 			continue
 		case why != "":
 			rep.info("guard", "the node commits no block, but heal does not act", append(args, "why", why)...)

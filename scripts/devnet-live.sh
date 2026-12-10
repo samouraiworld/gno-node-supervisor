@@ -100,6 +100,10 @@ SUP_ARGS=()          # extra supervisor flags for the next sup_start
 N_DIR="$RUN/nodeN"   # scenarios G..K: the supervised full node
 SUP_DIR="$A_DIR"     # the data dir the supervisor runs (N_DIR in G..K)
 FREEZE="$RUN/proxy.freeze" # while it exists, the proxy holds N's bytes to A
+# Exact command prefixes stop_pid matches: a stale pid file never stops
+# another process.
+PROXY_CMD="python3 -I $SCRIPTS/devnet-proxy.py $PROXY_PORT"
+KILLER="devnet-live-killer:$RUN"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -528,10 +532,16 @@ HEAL_ARGS=(--heal --stuck-after 1m)
 
 scenario_F() {
 	sign "$NEW" --replace
-	SUP_ARGS=("${HEAL_ARGS[@]}" --halt-confirm-after 3m)
+	# A is the only validator: --role validator, which heal requires to have a
+	# trusted peer (an ID nobody uses: A has no peer at all).
+	SUP_ARGS=("${HEAL_ARGS[@]}" --role validator --trusted-peers "$TEST1_ADDR" --halt-confirm-after 3m)
 	start_supervised_and_halt "$NEW"
-	wait_log 'heal does not act|alert=halt-unknown' $((HALT_OFFSET * 3 + 240)) || fail "heal never looked at the node at the halt"
-	grep -E 'heal does not act|alert=halt-unknown' "$SUPLOG" | head -1 | cut -c1-400 >&2
+	wait_log 'heal does not act|alert=halt-unknown|alert=role-mismatch' $((HALT_OFFSET * 3 + 240)) ||
+		fail "heal never looked at the node at the halt"
+	grep -E 'heal does not act|alert=halt-unknown|alert=role-mismatch' "$SUPLOG" | head -1 | cut -c1-400 >&2
+	grep -qE 'alert=(halt-unknown|role-mismatch)' "$SUPLOG" && fail "heal held back for the wrong reason"
+	grep -E 'heal does not act' "$SUPLOG" | head -1 | grep -qE 'why="[^"]*(halt is pending|schedule a halt)' ||
+		fail "the guard line does not name the halt"
 	wait_log 'alert=switch-done' 600 || fail "no switch-done"
 	grep -qE 'alert=heal-restart' "$SUPLOG" && fail "heal restarted the node at the voted halt"
 	check_switched
@@ -670,18 +680,21 @@ scenario_I() {
 
 scenario_J() {
 	n_up --max-restarts-per-hour 3
-	# Kill N's gnoland 3 s after each start, until the supervisor exits.
+	# Kill N's gnoland 3 s after each start, until the supervisor exits. The
+	# killer's argv[0] names it (KILLER), so stop_pid matches only it.
 	(
-		set +e
-		while kill -0 "$SUP_PID" 2>/dev/null; do
-			c=$(n_child)
-			[ -n "$c" ] && sleep 3 && kill -KILL "$c" 2>/dev/null && echo "killed $c" >>"$LOGS/killer.log"
-			sleep 0.2
-		done
+		exec -a "$KILLER" bash -c '
+			while kill -0 "$1" 2>/dev/null; do
+				for c in $(pgrep -P "$1"); do
+					tr "\0" " " <"/proc/$c/cmdline" 2>/dev/null | grep -q "^$2" || continue
+					sleep 3 && kill -KILL "$c" 2>/dev/null && echo "killed $c" >>"$3"
+				done
+				sleep 0.2
+			done' killer "$SUP_PID" "$RUN/cache/" "$LOGS/killer.log"
 	) &
 	echo $! >"$RUN/killer.pid"
 	sup_exit 300
-	stop_pid killer bash
+	stop_pid killer "$KILLER"
 	log "supervisor exit code $SUP_CODE; kills: $(wc -l <"$LOGS/killer.log")"
 	grep -E 'alert=crash-loop' "$SUPLOG" | head -1 | cut -c1-400 >&2
 	[ "$SUP_CODE" = 3 ] || fail "exit code $SUP_CODE, not 3"
@@ -737,8 +750,8 @@ cmd_status() {
 cmd_down() {
 	sup_stop
 	stop_native
-	stop_pid killer bash
-	stop_pid proxy python3
+	stop_pid killer "$KILLER"
+	stop_pid proxy "$PROXY_CMD"
 	rm -f "$FREEZE"
 	# A gnoland the supervisor started and left behind (it should not).
 	local d p

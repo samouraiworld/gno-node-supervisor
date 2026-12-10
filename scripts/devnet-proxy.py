@@ -23,24 +23,27 @@ async def pump(reader, writer, freeze=None):
             writer.write(held.pop(0))
         await writer.drain()
 
+    def frozen():
+        return freeze is not None and os.path.exists(freeze)
+
     try:
         while True:
-            if freeze is not None and os.path.exists(freeze):
-                # Keep reading so the client never blocks, hold the bytes.
-                try:
-                    data = await asyncio.wait_for(reader.read(65536), 0.2)
-                except asyncio.TimeoutError:
-                    continue
-                if not data:
-                    while os.path.exists(freeze):
-                        await asyncio.sleep(0.2)
-                    break
-                held.append(data)
+            if not frozen():
+                await flush()
+            # A short read timeout, so that the flag is looked at again
+            # before each chunk is forwarded: nothing passes once it is set.
+            try:
+                data = await asyncio.wait_for(reader.read(65536), 0.2)
+            except asyncio.TimeoutError:
+                continue
+            if not data:
+                while frozen():
+                    await asyncio.sleep(0.2)
+                break
+            if frozen():
+                held.append(data)  # keep reading, hold the bytes
                 continue
             await flush()
-            data = await reader.read(65536)
-            if not data:
-                break
             writer.write(data)
             await writer.drain()
         await flush()
