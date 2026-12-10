@@ -142,6 +142,9 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 	if c.heal && c.maxRestartsHour < 1 {
 		return errors.New("--max-restarts-per-hour must be at least 1 with --heal")
 	}
+	if c.heal && c.maxPlausibleGap < 2 {
+		return errors.New("--max-plausible-gap must be at least 2 with --heal")
+	}
 	if c.stuckAfter < time.Minute {
 		return errors.New("--stuck-after must be at least 1m")
 	}
@@ -208,6 +211,9 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 	switch {
 	case probe == nil:
 		log.Warn("the node's RPC does not listen on TCP: no health watch, no heal")
+	case len(trusted) == 0 && c.heal && c.role == supervisor.RoleValidator:
+		return errors.New("--heal on a validator needs trusted peers (persistent_peers, private_peer_ids or --trusted-peers): " +
+			"without them a stuck validator cannot be told from a stalled network")
 	case len(trusted) == 0:
 		log.Warn("no trusted peer (persistent_peers, private_peer_ids, --trusted-peers): a stuck node cannot be told from a stalled network")
 	}
@@ -215,7 +221,12 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		"max_restarts_per_hour", c.maxRestartsHour)
 
 	var alerts supervisor.Alerter
-	if url := os.Getenv(alert.EnvWebhookURL); url != "" {
+	url := os.Getenv(alert.EnvWebhookURL)
+	// Not passed on to gnoland, whose environment is the supervisor's.
+	if err := os.Unsetenv(alert.EnvWebhookURL); err != nil {
+		return err
+	}
+	if url != "" {
 		wh, err := alert.NewWebhook(url, log)
 		if err != nil {
 			return err

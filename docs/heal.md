@@ -13,26 +13,26 @@ Every `--poll-interval`, while the node runs the chain's last release (the one a
 
 Peer heights are self-reported and unauthenticated. Only **trusted peers** count: the node's `persistent_peers` and `private_peer_ids` (from its `config.toml`), plus `--trusted-peers`. A peer that claims to be more than `--max-plausible-gap` blocks ahead (10,000 by default) is ignored.
 
-Once the node has committed no block, it is classified, and the class must hold for `--stuck-after` (10 minutes by default; any change of class starts the wait again):
+Once the node has committed no block for `--stuck-after` (10 minutes by default), it is classified. A restart also needs restartable conditions without a break for that long: a change between two restartable conditions (a peer reconnects: `no-peers` then `behind-stuck`) keeps the count, and a non-restartable one starts it again.
 
 | Condition | When | What heal does |
 | --- | --- | --- |
 | `behind-stuck` | not catching up, and most of the connected trusted peers work two or more blocks ahead | restart |
 | `sync-stuck` | catching up (block sync), and no progress | restart |
-| `no-peers` | no trusted peer connected: no evidence either way | restart |
+| `no-peers` | no trusted peer connected: no evidence either way | restart, except on a validator (alert `node-stuck`) |
 | `network-stall` | most trusted peers work on our height (± 1): the network is stalled, not the node | alert `network-stall`, never restart |
-| `unclear` | trusted peers split | alert `node-stuck`, no restart |
+| `unclear` | trusted peers split, a trusted peer whose state cannot be read, or connected peers with no consensus state yet | alert `node-stuck`, no restart |
 | `rpc-hung` | the process runs, the RPC does not answer (a consensus deadlock hangs both calls) | alert `halt-unknown`, no restart (see below) |
 
-A restarted validator loses its round state, and its signer then refuses the round regression. This is why a validator is never restarted while its network stalls.
+A restarted validator loses its round state, and its signer then refuses the round regression. This is why a validator is never restarted while its network stalls, nor when it has no trusted peer to tell it the network runs. `--heal --role validator` is refused when the node has no trusted peer at all.
 
 ## Halt guard (fail closed)
 
 Before a restart, heal reads the chain's halt params again, over the same RPC. It does **not** restart the node when:
 
 - the params cannot be read (the RPC does not answer, an `abci_query` fails or times out, or the RPC does not listen on TCP). The halt state is then unknown: heal raises `halt-unknown` and restarts nothing, **on every role** (stricter than the design's per-role table, by decision of 2026-12-10);
-- the node has committed the halt height H the params set, or H + 1: the guard ends only when the node itself has committed H + 2, never on the peers' heights. Upgraded peers work on H + 2 within seconds, long before the network resumes;
-- the state file has a halt pending at or below the node's height, a switch in progress, or a switch whose network has not resumed yet (the node has not committed the switch height + 2);
+- the params set a halt H and the node has not committed H + 2 yet. This holds from the vote on, while H is still ahead, and at H and H + 1. The guard ends only when the node itself has committed H + 2, never on the peers' heights: upgraded peers work on H + 2 within seconds, long before the network resumes;
+- the state file has a halt pending, a switch in progress, or a switch whose network has not resumed yet (the node has not committed the switch height + 2). The state file is checked again, under its lock, when the restart is recorded: a halt the live watcher records meanwhile still stops it;
 - the data directory holds `gnosupervisor.halt`, a halt the ledger does not explain.
 
 A voted halt is the upgrade path. The supervisor crosses it as the README describes, and heal stays out of the way.
@@ -44,7 +44,7 @@ A heal restart is recorded in the state file **before** the node is stopped. The
 - **Budget**: `--max-restarts-per-hour` (3) restarts in any sliding hour. With `--heal`, heal restarts and restarts after a crash share it. It lives in the state file, so a supervisor that crash-loops (systemd, Docker) cannot reset it.
 - **Backoff**: the condition must hold `--stuck-after` before the first restart, then twice as long for each restart already made in the hour.
 - **Heal budget spent** (`heal-exhausted`): heal stops acting and leaves the node running. The supervisor goes on following live halts, and keeps alerting. This survives restarts of the supervisor.
-- **Crash budget spent** (`crash-loop`): with `--heal`, a gnoland that keeps exiting is restarted within the budget, then stopped for good. `gnosupervisor run` then exits with code 3, at once and at every restart, as for the other stops the operator lifts. A switch that fails within the budget stops with `switch-failed`, as before.
+- **Crash budget spent** (`crash-loop`): with `--heal`, a gnoland that keeps exiting is restarted within the budget, then stopped for good, even when it commits blocks between exits. This is stricter than without `--heal`, where a node that makes progress is restarted without end. `gnosupervisor run` then exits with code 3, at once and at every restart, as for the other stops the operator lifts. A switch that fails within the budget stops with `switch-failed`, as before.
 
 To lift either stop, stop the supervisor, then run `gnosupervisor resume --data-dir <dir>`. It also clears the restarts counted in the budget. `gnosupervisor status` prints the state file with `heal` (the restarts in the window, the budget the last run had, a heal stop) and `heal_budget_left`.
 
@@ -57,7 +57,7 @@ Every alert is a log line `alert=<event>`. When `GNOSUPERVISOR_WEBHOOK_URL` is s
  "version":"v1.9.0","detail":"condition=behind-stuck for=10m2s","time":"2026-12-10T12:00:00Z"}
 ```
 
-The URL is read from the environment only, because it often carries a token. It is never logged, and the supervisor's errors leave it out. Alerts are queued and sent in the background with one retry, so a webhook that is down never holds the supervisor back. `--node-name` (default: the host name) and `--role` label every alert.
+The URL is read from the environment only, because it often carries a token. It is never logged, and the supervisor's errors leave it out. Alerts are queued and sent in the background with one retry, so a webhook that is down never holds the supervisor back. `--node-name` (default: the host name) and `--role` label every alert. They go to the webhook's operator with the validator address and error texts: set `--node-name` if the host name should not. The supervisor removes the variable from its environment once read, so gnoland never inherits it. A redirect from the webhook counts as a failed delivery and is not followed.
 
 Heal raises the following alerts. A lasting condition is raised again every 30 minutes.
 
@@ -104,5 +104,6 @@ Nothing in gno-validator-tools changes for this milestone. An Ansible role that 
 
 - Heal watches the node only on the chain's last release. A replay from genesis keeps the milestone 1 rules: restarts after a crash, and a stop at a ledger halt.
 - A hung RPC is never healed: it leaves the halt state unknown. Alerts only.
-- `no-peers` restarts. A validator with no trusted peer connected has no evidence that its network is up, so set its trusted peers.
+- `no-peers` restarts a sentry or a snapshotter, never a validator.
+- A halt voted for a later height turns heal off until the node has crossed it: a node stuck then is only alerted on.
 - A heal stop or a crash-loop stop needs the supervisor stopped to be lifted: there is no inbound control channel.

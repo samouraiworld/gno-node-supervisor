@@ -289,17 +289,19 @@ func Run(ctx context.Context, c Config) error {
 		if ev.failed != "" {
 			return l.stop(StopSwitchFailed, height, ev.failed)
 		}
-		if ev.heal != "" && code != 2 {
-			// Stopped by heal, the restart recorded: start again from the
-			// data directory, as after any stop.
-			c.Log.Info("gnoland stopped by heal; starting it again", "condition", ev.heal, "exit_code", code)
-			failures = 0
-			continue
-		}
 
 		after, err := c.Node.CommittedHeight()
 		if err != nil {
 			return err
+		}
+		if ev.heal != "" && (code != 2 || after <= ev.healHeight) {
+			// Stopped by heal, the restart recorded: start again from the
+			// data directory, as after any stop. Code 2 with no block since
+			// the decision is a panic on the way down, not a halt: the halt
+			// guard checked that height.
+			c.Log.Info("gnoland stopped by heal; starting it again", "condition", ev.heal, "exit_code", code)
+			failures = 0
+			continue
 		}
 		switch {
 		case !leg.Last() && after == leg.Range.To:
@@ -382,11 +384,11 @@ func Run(ctx context.Context, c Config) error {
 		}
 		if c.Heal.Enabled {
 			// The restart counts against the budget, in the state file.
-			ok, err := l.recordRestart("crash", after)
+			out, err := l.recordRestart(restartCrash, after)
 			if err != nil {
 				return err
 			}
-			if !ok {
+			if out != restartAllowed {
 				msg := fmt.Sprintf("gnoland %s exited with code %d at height %d; the budget of %d restarts in %s is spent",
 					leg.Version, code, after, c.Heal.MaxRestarts, c.Heal.Window)
 				if sw, ok := l.justSwitched(leg, after); ok {
@@ -543,6 +545,8 @@ type childEvent struct {
 	halted bool   // confirmed at a scheduled live halt; stopped
 	failed string // a switched release that is not what was switched to
 	heal   string // stuck: heal recorded a restart (the condition); stopped
+	// healHeight is the committed height heal decided the restart at.
+	healHeight int64
 }
 
 // runChild runs gnoland start on the data directory until it exits, or
@@ -647,6 +651,17 @@ func (c Config) runChild(ctx context.Context, l *live, leg Leg, art Artifact) (i
 	}
 	stopWatch()
 	watcher.Wait()
+	if ev == (childEvent{}) {
+		// The child exited by itself as heal stopped it: the restart is
+		// recorded already, so it is heal's, not a crash.
+		select {
+		case e := <-events:
+			if e.heal != "" {
+				ev = e
+			}
+		default:
+		}
+	}
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil:

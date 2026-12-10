@@ -408,3 +408,47 @@ func TestAlertEvent(t *testing.T) {
 	assert.Equal(t, "gnoland-1", e.ChainID)
 	assert.False(t, e.Time.IsZero())
 }
+
+// A halt voted for a height still ahead blocks heal from the vote on: a
+// node stuck below it is left to the upgrade path.
+func TestHealNeverActsBeforeAVotedHalt(t *testing.T) {
+	h, p, al := newHealHarness(t, testChain)
+	h.cfg.HaltParams = func(context.Context) (HaltParams, error) { return HaltParams{Height: 500, Floor: "v1.3.0"}, nil }
+	p.peers = ahead(5)
+	require.NoError(t, h.runUntil(t, after(h.logged("heal does not act"), 300*time.Millisecond)))
+	assert.Equal(t, 0, h.startsAt(t, "start v1.2.0 90"), "no restart")
+	assert.Empty(t, al.named("heal-restart"))
+	assert.Contains(t, h.logs.String(), "the guard ends at 502")
+}
+
+// A validator with no trusted peer connected has no evidence that its
+// network runs: no restart.
+func TestHealValidatorWithNoPeersOnlyAlerts(t *testing.T) {
+	h, _, al := newHealHarness(t, testChain)
+	h.cfg.Role = RoleValidator
+	require.NoError(t, h.runUntil(t, after(h.logged("alert=node-stuck"), 300*time.Millisecond)))
+	assert.Equal(t, 0, h.startsAt(t, "start v1.2.0 90"), "no restart")
+	assert.Contains(t, al.named("node-stuck")[0].Detail, "no trusted peer")
+}
+
+// The guard is checked again under the state lock: a halt the live watcher
+// recorded after the guard ran blocks the restart; a crash restart is not
+// heal's and is not blocked.
+func TestRecordRestartRechecksTheState(t *testing.T) {
+	dir := t.TempDir()
+	c := &Config{DataDir: dir, Heal: HealConfig{MaxRestarts: 3, Window: time.Hour}}
+	l := &live{c: c, st: &State{Pending: &Pending{Height: 100, Floor: "v2.0.0"}}}
+	out, err := l.recordRestart("behind-stuck", 90)
+	require.NoError(t, err)
+	assert.Equal(t, restartBlocked, out)
+	assert.Nil(t, l.st.Heal)
+
+	out, err = l.recordRestart(restartCrash, 90)
+	require.NoError(t, err)
+	assert.Equal(t, restartAllowed, out)
+
+	l.st.Pending, l.st.Switching = nil, &Switch{Height: 100}
+	out, err = l.recordRestart("no-peers", 90)
+	require.NoError(t, err)
+	assert.Equal(t, restartBlocked, out)
+}

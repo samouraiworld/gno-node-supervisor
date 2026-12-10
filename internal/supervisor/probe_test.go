@@ -72,6 +72,7 @@ func TestProbeSample(t *testing.T) {
 		{ID: "g1bbbb", Working: 43},
 		{ID: "g1cccc", Unreadable: true},
 	}, s.Peers)
+	assert.Equal(t, 1, s.Stateless)
 
 	signed, inSet, err := p.Signed(context.Background(), 40, "g1me")
 	require.NoError(t, err)

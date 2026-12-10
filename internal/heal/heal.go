@@ -79,6 +79,9 @@ type Sample struct {
 	// from the same /dump_consensus_state as Peers: compare like with like.
 	Working int64
 	Peers   []Peer
+	// Stateless counts connected peers the node reports with no consensus
+	// state yet (and no ID).
+	Stateless int
 	// Validator is the node's validator address, from /status ("" if
 	// none).
 	Validator string
@@ -96,37 +99,54 @@ type Params struct {
 	Trusted map[string]bool
 }
 
-// Detector follows the node's samples and reports the condition it is in
-// and for how long it has held. A new block resets it.
+// Detector follows the node's samples. A new block resets it.
 type Detector struct {
 	p          Params
 	lastHeight int64
-	cond       Condition
-	since      time.Time
 	started    bool
+	idleSince  time.Time // the first sample with no new block
+	restart    bool      // the condition of the last sample is restartable
+	heldSince  time.Time // since when the conditions have been restartable
+}
+
+// Observation is what Observe reports.
+type Observation struct {
+	Cond Condition
+	// Idle is how long the node has committed no block, whatever the
+	// condition (alerts).
+	Idle time.Duration
+	// Held is how long the conditions have been restartable without a
+	// break: a change between restartable conditions (behind-stuck and
+	// no-peers, as a peer reconnects) does not start it again, a
+	// non-restartable one (a stall, a hung RPC) does.
+	Held time.Duration
 }
 
 // NewDetector returns a detector with no history.
 func NewDetector(p Params) *Detector { return &Detector{p: p} }
 
-// Observe records s and returns the condition the node is in and how long
-// it has held without a new block.
-func (d *Detector) Observe(s Sample) (Condition, time.Duration) {
+// Observe records s and returns the node's condition.
+func (d *Detector) Observe(s Sample) Observation {
 	if s.Err == nil && (!d.started || s.Height != d.lastHeight) {
 		// First reading, or a new block: healthy from now on.
 		d.started, d.lastHeight = true, s.Height
-		d.cond, d.since = Healthy, s.At
-		return Healthy, 0
+		d.idleSince, d.restart = s.At, false
+		return Observation{Cond: Healthy}
+	}
+	if !d.started {
+		d.started, d.idleSince = true, s.At
 	}
 	c := d.Classify(s)
-	if !d.started {
-		d.started = true
-		d.cond, d.since = c, s.At
+	r := c.Restartable()
+	if r && !d.restart {
+		d.heldSince = s.At
 	}
-	if c != d.cond {
-		d.cond, d.since = c, s.At
+	d.restart = r
+	o := Observation{Cond: c, Idle: s.At.Sub(d.idleSince)}
+	if r {
+		o.Held = s.At.Sub(d.heldSince)
 	}
-	return c, s.At.Sub(d.since)
+	return o
 }
 
 // Classify returns the condition of a node that committed no block since
@@ -163,6 +183,10 @@ func (d *Detector) Classify(s Sample) Condition {
 		}
 	}
 	switch {
+	case n == 0 && s.Stateless > 0:
+		// Connected peers whose consensus state is not known yet (their
+		// IDs are not reported then): not alone, but no evidence either.
+		return Unclear
 	case n == 0:
 		return NoPeers
 	case 2*ahead > n:
@@ -193,7 +217,9 @@ type HaltView struct {
 }
 
 // Guard reports why heal must not act now, or "" if it may. It fails
-// closed: an unknown halt state blocks every restart, on every role.
+// closed: an unknown halt state blocks every restart, on every role. A halt
+// voted for a height still ahead blocks it too: from the vote on, nothing
+// but the upgrade path touches the node.
 //
 // The halt guard ends only once the node itself has committed H+2 (spec
 // 4.2): a halt param stays set after the network resumes, and upgraded
@@ -206,10 +232,12 @@ func Guard(v HaltView) string {
 		return "the data directory records a halt the ledger does not explain"
 	case v.ParamsErr != nil:
 		return "halt state unknown: " + v.ParamsErr.Error()
-	case v.PendingHeight > 0 && v.Committed >= v.PendingHeight:
-		return fmt.Sprintf("at the halt scheduled at %d", v.PendingHeight)
-	case v.ParamsHeight > 0 && v.Committed >= v.ParamsHeight && v.Committed < v.ParamsHeight+2:
-		return fmt.Sprintf("at the voted halt %d (the guard ends at %d)", v.ParamsHeight, v.ParamsHeight+2)
+	case v.PendingHeight > 0 && v.Committed < v.PendingHeight+2:
+		return fmt.Sprintf("a halt is pending at %d (the guard ends at %d)", v.PendingHeight, v.PendingHeight+2)
+	case v.PendingHeight > 0:
+		return fmt.Sprintf("the halt pending at %d is not cleared yet", v.PendingHeight)
+	case v.ParamsHeight > 0 && v.Committed < v.ParamsHeight+2:
+		return fmt.Sprintf("the chain's params schedule a halt at %d (the guard ends at %d)", v.ParamsHeight, v.ParamsHeight+2)
 	case v.LastSwitch > 0 && v.Committed < v.LastSwitch+2:
 		return fmt.Sprintf("the network has not resumed after the switch at %d", v.LastSwitch)
 	}

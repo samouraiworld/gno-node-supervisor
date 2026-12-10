@@ -21,6 +21,9 @@ type Probe interface {
 	Signed(ctx context.Context, height int64, addr string) (signed, inSet bool, err error)
 }
 
+// maxDumpBytes bounds a /dump_consensus_state response.
+const maxDumpBytes = 64 << 20
+
 // rpcProbe reads the node's own RPC: no external RPC (spec 4.1).
 type rpcProbe struct {
 	base   string
@@ -120,8 +123,11 @@ func (p *rpcProbe) Sample(ctx context.Context) heal.Sample {
 		return s
 	}
 	var dump rpcDump
-	if err := getJSON(ctx, p.client, p.base+"/dump_consensus_state", &dump); err != nil {
-		s.Err = err
+	// The dump holds the whole round state, proposed block included (up to
+	// tm2's block size, base64 in JSON, up to three times): far above the
+	// 1 MiB the other calls get.
+	if err := getJSONLimit(ctx, p.client, p.base+"/dump_consensus_state", &dump, maxDumpBytes); err != nil {
+		s.Err = fmt.Errorf("/dump_consensus_state: %w", err)
 		return s
 	}
 	if dump.Error != nil {
@@ -135,8 +141,9 @@ func (p *rpcProbe) Sample(ctx context.Context) heal.Sample {
 	s.Working = int64(dump.Result.RoundState.Height)
 	for _, peer := range dump.Result.Peers {
 		id, _, ok := strings.Cut(peer.NodeAddress, "@")
-		if !ok || len(peer.PeerState) == 0 {
-			continue // no consensus state yet
+		if !ok || len(peer.PeerState) == 0 || string(peer.PeerState) == "null" {
+			s.Stateless++ // connected, no consensus state yet
+			continue
 		}
 		ps, err := decodePeerState(peer.PeerState)
 		if err != nil {

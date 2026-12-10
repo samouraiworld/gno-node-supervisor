@@ -42,7 +42,8 @@ type Webhook struct {
 	log    *slog.Logger
 	queue  chan Event
 	wg     sync.WaitGroup
-	once   sync.Once
+	mu     sync.Mutex
+	closed bool
 }
 
 const queueSize = 64
@@ -58,10 +59,15 @@ func NewWebhook(rawURL string, log *slog.Logger) (*Webhook, error) {
 		log.Warn("the alert webhook is plain http: alerts and the URL's token travel unencrypted")
 	}
 	return &Webhook{
-		url:    rawURL,
-		client: &http.Client{Timeout: 10 * time.Second},
-		log:    log,
-		queue:  make(chan Event, queueSize),
+		url: rawURL,
+		client: &http.Client{
+			Timeout: 10 * time.Second,
+			// A redirect would resend the alert, and the URL's token in the
+			// Referer, to another target: a 3xx is a failed delivery.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		log:   log,
+		queue: make(chan Event, queueSize),
 	}, nil
 }
 
@@ -74,8 +80,13 @@ func (w *Webhook) Start() {
 	})
 }
 
-// Send queues e.
+// Send queues e. After Close, e is dropped.
 func (w *Webhook) Send(e Event) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
 	select {
 	case w.queue <- e:
 	default:
@@ -85,7 +96,12 @@ func (w *Webhook) Send(e Event) {
 
 // Close posts what is queued, for at most timeout, and stops.
 func (w *Webhook) Close(timeout time.Duration) {
-	w.once.Do(func() { close(w.queue) })
+	w.mu.Lock()
+	if !w.closed {
+		w.closed = true
+		close(w.queue)
+	}
+	w.mu.Unlock()
 	done := make(chan struct{})
 	go func() { w.wg.Wait(); close(done) }()
 	select {

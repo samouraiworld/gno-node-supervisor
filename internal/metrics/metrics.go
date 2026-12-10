@@ -162,7 +162,8 @@ func (m *Metrics) Node(height int64, blockTime time.Time) {
 		return
 	}
 	m.height.Set(float64(height))
-	if !blockTime.IsZero() {
+	// At height 0 tm2 reports the Unix epoch as the block time.
+	if height > 0 && !blockTime.IsZero() {
 		m.blockAge.Set(time.Since(blockTime).Seconds())
 	}
 }

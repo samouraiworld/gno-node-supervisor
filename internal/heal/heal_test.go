@@ -59,44 +59,57 @@ func TestRestartable(t *testing.T) {
 func TestObserveHoldsAndResets(t *testing.T) {
 	d := NewDetector(params())
 	ahead := []Peer{{ID: "a", Working: 110}, {ID: "b", Working: 110}}
-	c, held := d.Observe(at(0, 100, ahead...))
-	assert.Equal(t, Healthy, c, "the first sample is a start, not evidence")
-	assert.Zero(t, held)
+	o := d.Observe(at(0, 100, ahead...))
+	assert.Equal(t, Healthy, o.Cond, "the first sample is a start, not evidence")
 
-	c, held = d.Observe(at(1, 100, ahead...))
-	assert.Equal(t, BehindStuck, c)
-	assert.Zero(t, held)
-	c, held = d.Observe(at(11, 100, ahead...))
-	assert.Equal(t, BehindStuck, c)
-	assert.Equal(t, 10*time.Minute, held)
+	o = d.Observe(at(1, 100, ahead...))
+	assert.Equal(t, BehindStuck, o.Cond)
+	assert.Equal(t, time.Minute, o.Idle)
+	assert.Zero(t, o.Held)
+	o = d.Observe(at(11, 100, ahead...))
+	assert.Equal(t, 10*time.Minute, o.Held)
 
-	// The evidence changes: the hold starts again.
-	c, held = d.Observe(at(12, 100, Peer{ID: "a", Working: 101}, Peer{ID: "b", Working: 101}))
-	assert.Equal(t, NetworkStall, c)
-	assert.Zero(t, held)
+	// A peer drops: no-peers, still restartable: the hold goes on.
+	o = d.Observe(at(12, 100))
+	assert.Equal(t, NoPeers, o.Cond)
+	assert.Equal(t, 11*time.Minute, o.Held)
+
+	// A stall breaks the hold; idle time goes on for alerts.
+	o = d.Observe(at(13, 100, Peer{ID: "a", Working: 101}, Peer{ID: "b", Working: 101}))
+	assert.Equal(t, NetworkStall, o.Cond)
+	assert.Zero(t, o.Held)
+	assert.Equal(t, 13*time.Minute, o.Idle)
+	o = d.Observe(at(14, 100, ahead...))
+	assert.Equal(t, BehindStuck, o.Cond)
+	assert.Zero(t, o.Held)
 
 	// A new block: healthy, and the next stall starts from zero.
-	c, _ = d.Observe(at(13, 101, ahead...))
-	assert.Equal(t, Healthy, c)
-	c, held = d.Observe(at(14, 101, ahead...))
-	assert.Equal(t, BehindStuck, c)
-	assert.Zero(t, held)
+	o = d.Observe(at(15, 101, ahead...))
+	assert.Equal(t, Healthy, o.Cond)
+	o = d.Observe(at(16, 101, ahead...))
+	assert.Equal(t, time.Minute, o.Idle)
+	assert.Zero(t, o.Held)
 }
 
-func TestObserveRPCHungHolds(t *testing.T) {
+func TestObserveRPCHung(t *testing.T) {
 	d := NewDetector(params())
 	d.Observe(at(0, 100))
-	down := Sample{At: t0.Add(time.Minute), Err: errors.New("timeout")}
-	c, _ := d.Observe(down)
-	assert.Equal(t, RPCHung, c)
-	down.At = t0.Add(20 * time.Minute)
-	c, held := d.Observe(down)
-	assert.Equal(t, RPCHung, c)
-	assert.Equal(t, 19*time.Minute, held)
+	o := d.Observe(Sample{At: t0.Add(20 * time.Minute), Err: errors.New("timeout")})
+	assert.Equal(t, RPCHung, o.Cond)
+	assert.Equal(t, 20*time.Minute, o.Idle)
+	assert.Zero(t, o.Held, "never restartable")
 	// The RPC answers again at the same height: no block yet.
-	c, held = d.Observe(at(21, 100))
-	assert.Equal(t, NoPeers, c)
-	assert.Zero(t, held)
+	o = d.Observe(at(21, 100))
+	assert.Equal(t, NoPeers, o.Cond)
+	assert.Equal(t, 21*time.Minute, o.Idle)
+	assert.Zero(t, o.Held)
+}
+
+func TestStatelessPeersAreNotAbsence(t *testing.T) {
+	d := NewDetector(params())
+	s := at(0, 100)
+	s.Stateless = 1
+	assert.Equal(t, Unclear, d.Classify(s))
 }
 
 func TestGuard(t *testing.T) {
@@ -107,6 +120,8 @@ func TestGuard(t *testing.T) {
 		"switching":                 {Committed: 100, Switching: true},
 		"halt marker":               {Committed: 100, HaltMarker: true},
 		"pending, at it":            {Committed: 100, PendingHeight: 100},
+		"pending ahead":             {Committed: 99, PendingHeight: 100},
+		"halt param ahead":          {Committed: 50, ParamsHeight: 100},
 		"pending, past it":          {Committed: 101, PendingHeight: 100},
 		"voted halt H":              {Committed: 100, ParamsHeight: 100},
 		"voted halt H+1":            {Committed: 101, ParamsHeight: 100},
@@ -116,8 +131,6 @@ func TestGuard(t *testing.T) {
 		assert.NotEmpty(t, Guard(v), name)
 	}
 	for name, v := range map[string]HaltView{
-		"pending ahead":            {Committed: 99, PendingHeight: 100},
-		"halt param ahead":         {Committed: 99, ParamsHeight: 100},
 		"halt param left set, H+2": {Committed: 102, ParamsHeight: 100},
 		"switch done":              {Committed: 102, LastSwitch: 100},
 	} {

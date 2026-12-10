@@ -98,3 +98,22 @@ func TestWebhookDropsWhenFull(t *testing.T) {
 	}
 	assert.True(t, strings.Contains(logs.String(), "queue full"), "Send never blocks: %s", logs.String())
 }
+
+// A redirect is a failed delivery: the alert and the token in the Referer
+// are not resent elsewhere.
+func TestWebhookDoesNotFollowRedirects(t *testing.T) {
+	var followed bool
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { followed = true }))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	var logs bytes.Buffer
+	wh, err := NewWebhook(srv.URL+"/secret-token", slog.New(slog.NewTextHandler(&logs, nil)))
+	require.NoError(t, err)
+	assert.ErrorContains(t, wh.postOnce([]byte(`{}`)), "status 307")
+	assert.False(t, followed)
+	wh.Close(time.Second)
+	wh.Send(Event{Event: "after close"}) // dropped, no panic
+}

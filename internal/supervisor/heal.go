@@ -140,14 +140,31 @@ func (l *live) healExhausted() *Stop {
 	return &s
 }
 
+// Outcomes of recordRestart.
+type restartOutcome int
+
+const (
+	restartAllowed restartOutcome = iota
+	restartSpent                  // the budget is spent
+	restartBlocked                // a halt or a switch appeared meanwhile: heal only
+)
+
 // recordRestart counts a restart against the budget, in the state file,
-// before it is made. It returns false, and records nothing, when the budget
-// is spent; for a heal restart it then records the heal stop.
-func (l *live) recordRestart(reason string, height int64) (bool, error) {
+// before it is made. It records nothing when the budget is spent (for a
+// heal restart it then records the heal stop) or, for a heal restart, when
+// the state file has a halt pending or a switch in progress: checked again
+// here, under the state lock, since the live watcher may have recorded one
+// after the halt guard ran.
+func (l *live) recordRestart(reason string, height int64) (restartOutcome, error) {
 	b := l.c.Heal.budget()
 	now := time.Now().UTC()
-	allowed, left := false, 0
+	out, left := restartSpent, 0
+	isHeal := reason != restartCrash
 	err := l.update(func(st *State) bool {
+		if isHeal && (st.Pending != nil || st.Switching != nil) {
+			out = restartBlocked
+			return false
+		}
 		if st.Heal == nil {
 			st.Heal = &HealState{}
 		}
@@ -161,25 +178,29 @@ func (l *live) recordRestart(reason string, height int64) (bool, error) {
 		h.Restarts = kept
 		if len(kept) < b.Max {
 			h.Restarts = append(h.Restarts, Restart{At: now, Reason: reason, Height: height})
-			allowed, left = true, b.Max-len(h.Restarts)
+			out, left = restartAllowed, b.Max-len(h.Restarts)
 			return true
 		}
-		if reason != "crash" && h.Exhausted == nil {
+		if isHeal && h.Exhausted == nil {
 			h.Exhausted = &Stop{Reason: HealExhausted, Height: height, At: now,
 				Detail: fmt.Sprintf("%s: %d restarts in %s already; heal stops until gnosupervisor resume", reason, len(kept), b.Window)}
 		}
 		return true
 	})
 	if err != nil {
-		return false, err
+		return restartSpent, err
 	}
-	if allowed {
+	switch out {
+	case restartAllowed:
 		l.c.Metrics.Restart(reason, left)
-	} else {
+	case restartSpent:
 		l.c.Metrics.BudgetLeft(0)
 	}
-	return allowed, nil
+	return out, nil
 }
+
+// restartCrash is the reason of a restart after gnoland exited by itself.
+const restartCrash = "crash"
 
 // haltView gathers what the halt guard needs. A sample that failed leaves
 // the halt state unknown.
@@ -239,7 +260,11 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 				c.checkSignatures(ctx, rep, sig, s)
 			}
 		}
-		cond, held := det.Observe(s)
+		o := det.Observe(s)
+		cond := o.Cond
+		if h.Enabled {
+			c.Metrics.BudgetLeft(h.budget().Left(l.restartTimes(), time.Now()))
+		}
 		if cond == heal.Healthy {
 			c.Metrics.Condition(string(cond), false)
 			rep.clear("network-stall", "node-stuck", "halt-unknown", HealExhausted, "guard")
@@ -248,10 +273,10 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 		view := l.haltView(ctx, s)
 		why := heal.Guard(view)
 		c.Metrics.Condition(string(cond), why != "")
-		if held < h.StuckAfter {
+		if o.Idle < h.StuckAfter {
 			continue
 		}
-		args := []any{"height", s.Height, "version", leg.Version, "condition", string(cond), "for", held.Round(time.Second)}
+		args := []any{"height", s.Height, "version", leg.Version, "condition", string(cond), "for", o.Idle.Round(time.Second)}
 		switch {
 		case view.ParamsErr != nil:
 			// Fail closed, every role (Lours, 2026-12-10).
@@ -262,6 +287,12 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 			continue
 		case cond == heal.NetworkStall:
 			rep.alert("network-stall", append(args, "note", "the trusted peers are at our height: no restart")...)
+			continue
+		case cond == heal.NoPeers && c.Role == RoleValidator:
+			// No evidence that the network runs: a validator restarted during
+			// a stall loses its round state, then its signer refuses the
+			// round regression (spec 4.1, 5.2).
+			rep.alert("node-stuck", append(args, "note", "a validator with no trusted peer connected is not restarted")...)
 			continue
 		case !cond.Restartable():
 			rep.alert("node-stuck", append(args, "note", "the trusted peers' heights prove nothing: no restart")...)
@@ -274,15 +305,19 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 			rep.alert(HealExhausted, append(args, "detail", ex.Detail)...)
 			continue
 		}
-		if held < h.budget().HoldFor(h.StuckAfter, l.restartTimes(), time.Now()) {
+		if o.Held < h.budget().HoldFor(h.StuckAfter, l.restartTimes(), time.Now()) {
 			continue // backoff after earlier restarts
 		}
-		ok, err := l.recordRestart(string(cond), s.Height)
-		if err != nil {
+		out, err := l.recordRestart(string(cond), s.Height)
+		switch {
+		case err != nil:
 			c.Log.Error("could not record the restart; not restarting", "err", err)
 			continue
-		}
-		if !ok {
+		case out == restartBlocked:
+			rep.info("guard", "the node commits no block, but heal does not act", append(args, "why", "a halt or a switch was recorded meanwhile")...)
+			continue
+		case out == restartSpent:
+			c.reportState(l, true)
 			ex := l.healExhausted()
 			detail := ""
 			if ex != nil {
@@ -292,7 +327,7 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 			continue
 		}
 		c.alert("heal-restart", args...)
-		sendEvent(ctx, events, childEvent{heal: string(cond)})
+		sendEvent(ctx, events, childEvent{heal: string(cond), healHeight: s.Height})
 		return
 	}
 }
