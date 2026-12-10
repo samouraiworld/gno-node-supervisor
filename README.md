@@ -55,7 +55,7 @@ gnosupervisor run \
 - `--prepare-only`: at a live halt, prepare and verify the release, stop the node, and wait for `gnosupervisor switch`.
 - `--poll-interval` (5 s), `--halt-confirm-after` (60 s): how often the node is polled, and how long it must sit at a scheduled halt before the halt is confirmed.
 - `--platform` (default: the host's), `--registry` (a registry base URL replacing `https://<host>` of every image reference: a mirror), `--stop-timeout`, `--max-restarts`, `--log-format text|json`.
-- `--heal`, `--role validator|sentry|snapshotter` (default sentry), `--node-name`, `--trusted-peers`, `--stuck-after` (10 min), `--max-restarts-per-hour` (3), `--max-plausible-gap` (10000), `--missed-blocks-alert` (20), `--downtime-alert-after` (5 min), `--metrics-addr`: heal, alerts and metrics, see [`docs/heal.md`](docs/heal.md). The webhook URL is read from `GNOSUPERVISOR_WEBHOOK_URL` only, and never logged.
+- `--heal`, `--role validator|sentry|snapshotter` (required with `--heal`), `--node-name`, `--trusted-peers`, `--stuck-after` (10 min), `--max-restarts-per-hour` (3), `--max-plausible-gap` (10000), `--missed-blocks-alert` (20), `--downtime-alert-after` (5 min), `--metrics-addr`: heal, alerts and metrics, see [`docs/heal.md`](docs/heal.md). The webhook URL is read from `GNOSUPERVISOR_WEBHOOK_URL` only, and never logged.
 
 The supervisor takes a lock on the data directory, forwards `SIGINT`/`SIGTERM` to gnoland, and kills it after `--stop-timeout`. Logs go to stderr; gnoland's output is passed through.
 

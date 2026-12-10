@@ -67,7 +67,7 @@ func (c *runCfg) RegisterFlags(fs *flag.FlagSet) {
 	fs.DurationVar(&c.haltConfirm, "halt-confirm-after", time.Minute, "how long the node must sit at a scheduled halt height before the halt is confirmed")
 
 	fs.BoolVar(&c.heal, "heal", false, "restart a node at the chain's tip that is stuck, within a restart budget; off: detect and alert only")
-	fs.StringVar(&c.role, "role", supervisor.RoleSentry, "the node's role: validator, sentry or snapshotter (a validator is alerted when down or not signing)")
+	fs.StringVar(&c.role, "role", "", "the node's role: validator, sentry or snapshotter; required with --heal (a validator is never restarted without trusted peers, and is alerted when down or not signing)")
 	fs.StringVar(&c.nodeName, "node-name", "", "the node's name in alerts (default: the host name)")
 	fs.StringVar(&c.trustedPeers, "trusted-peers", "", "comma-separated peer IDs whose heights count, beside the node's persistent_peers and private_peer_ids")
 	fs.DurationVar(&c.stuckAfter, "stuck-after", 10*time.Minute, "how long a node must commit no block, in the same condition, before heal acts or alerts")
@@ -136,6 +136,10 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 
 	switch c.role {
 	case supervisor.RoleValidator, supervisor.RoleSentry, supervisor.RoleSnapshotter:
+	case "":
+		if c.heal {
+			return errors.New("--heal needs --role validator, sentry or snapshotter: the validator rules depend on it")
+		}
 	default:
 		return fmt.Errorf("--role %q: want validator, sentry or snapshotter", c.role)
 	}

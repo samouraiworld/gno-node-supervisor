@@ -18,20 +18,20 @@ Once the node has committed no block for `--stuck-after` (10 minutes by default)
 | Condition | When | What heal does |
 | --- | --- | --- |
 | `behind-stuck` | not catching up, and most of the connected trusted peers work two or more blocks ahead | restart |
-| `sync-stuck` | catching up (block sync), and no progress | restart |
+| `sync-stuck` | catching up (block sync), no progress, and a trusted peer connected (with none, block sync never reports caught up: that is `no-peers`) | restart |
 | `no-peers` | no trusted peer connected: no evidence either way | restart, except on a validator (alert `node-stuck`) |
 | `network-stall` | most trusted peers work on our height (± 1): the network is stalled, not the node | alert `network-stall`, never restart |
 | `unclear` | trusted peers split, a trusted peer whose state cannot be read, or connected peers with no consensus state yet | alert `node-stuck`, no restart |
 | `rpc-hung` | the process runs, the RPC does not answer (a consensus deadlock hangs both calls) | alert `halt-unknown`, no restart (see below) |
 
-A restarted validator loses its round state, and its signer then refuses the round regression. This is why a validator is never restarted while its network stalls, nor when it has no trusted peer to tell it the network runs. `--heal --role validator` is refused when the node has no trusted peer at all.
+A restarted validator loses its round state, and its signer then refuses the round regression. This is why a validator is never restarted while its network stalls, nor when it has no trusted peer to tell it the network runs. `--heal --role validator` is refused when the node has no trusted peer at all. `--heal` needs an explicit `--role`. A node that `/status` shows with voting power, but that runs with another role, raises `role-mismatch`, and heal never restarts it until it runs with `--role validator`.
 
 ## Halt guard (fail closed)
 
 Before a restart, heal reads the chain's halt params again, over the same RPC. It does **not** restart the node when:
 
 - the params cannot be read (the RPC does not answer, an `abci_query` fails or times out, or the RPC does not listen on TCP). The halt state is then unknown: heal raises `halt-unknown` and restarts nothing, **on every role** (stricter than the design's per-role table, by decision of 2026-12-10);
-- the params set a halt H and the node has not committed H + 2 yet. This holds from the vote on, while H is still ahead, and at H and H + 1. The guard ends only when the node itself has committed H + 2, never on the peers' heights: upgraded peers work on H + 2 within seconds, long before the network resumes;
+- the params set a halt H and the node has not committed H + 2 yet. This holds as soon as the node has executed the vote, while H is still ahead, and at H and H + 1. A node stuck below the block that executed the vote does not know of it: a restart then runs the release it already ran, which gnoland stops at H itself. The guard ends only when the node itself has committed H + 2, never on the peers' heights: upgraded peers work on H + 2 within seconds, long before the network resumes;
 - the state file has a halt pending, a switch in progress, or a switch whose network has not resumed yet (the node has not committed the switch height + 2). The state file is checked again, under its lock, when the restart is recorded: a halt the live watcher records meanwhile still stops it;
 - the data directory holds `gnosupervisor.halt`, a halt the ledger does not explain.
 
@@ -107,3 +107,5 @@ Nothing in gno-validator-tools changes for this milestone. An Ansible role that 
 - `no-peers` restarts a sentry or a snapshotter, never a validator.
 - A halt voted for a later height turns heal off until the node has crossed it: a node stuck then is only alerted on.
 - A heal stop or a crash-loop stop needs the supervisor stopped to be lifted: there is no inbound control channel.
+- Peer evidence is a majority of the connected trusted peers, by count, not by voting power, and their heights are not checked against signed commits. A single connected trusted peer decides alone. Heal trusts the operator's choice of trusted peers; roll it out on a validator last (spec 6.1).
+- `/dump_consensus_state` copies the whole round state under the consensus lock: it is read only when the node's height has not moved since the previous poll.

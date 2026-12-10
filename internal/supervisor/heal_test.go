@@ -26,6 +26,7 @@ type fakeProbe struct {
 	// height.
 	peers  func(h int64) []heal.Peer
 	signed func(h int64) (bool, bool)
+	power  int64
 }
 
 func (p *fakeProbe) Sample(context.Context) heal.Sample {
@@ -39,6 +40,7 @@ func (p *fakeProbe) Sample(context.Context) heal.Sample {
 	s.Validator = "g1me"
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	s.VotingPower = p.power
 	if p.peers != nil {
 		s.Peers = p.peers(s.Height)
 	}
@@ -451,4 +453,15 @@ func TestRecordRestartRechecksTheState(t *testing.T) {
 	out, err = l.recordRestart("no-peers", 90)
 	require.NoError(t, err)
 	assert.Equal(t, restartBlocked, out)
+}
+
+// A node in the validator set run without --role validator is not healed:
+// the validator rules depend on the role.
+func TestHealRoleMismatchBlocksHeal(t *testing.T) {
+	h, p, al := newHealHarness(t, testChain)
+	p.peers = ahead(5)
+	p.power = 10
+	require.NoError(t, h.runUntil(t, after(h.logged("heal does not act"), 300*time.Millisecond)))
+	assert.Equal(t, 0, h.startsAt(t, "start v1.2.0 90"), "no restart")
+	require.Len(t, al.named("role-mismatch"), 1)
 }

@@ -83,8 +83,10 @@ type Sample struct {
 	// state yet (and no ID).
 	Stateless int
 	// Validator is the node's validator address, from /status ("" if
-	// none).
-	Validator string
+	// none), and VotingPower its power in the validator set (0: not a
+	// validator).
+	Validator   string
+	VotingPower int64
 }
 
 // Params tune the detector.
@@ -97,6 +99,15 @@ type Params struct {
 	MaxPlausibleGap int64
 	// Trusted are the peer IDs whose heights count.
 	Trusted map[string]bool
+	// Validator: no-peers is not restartable (a validator is never
+	// restarted without evidence that its network runs).
+	Validator bool
+}
+
+// Restartable reports whether a restart may heal c on a node of these
+// params: Condition.Restartable, except no-peers on a validator.
+func (p Params) Restartable(c Condition) bool {
+	return c.Restartable() && !(p.Validator && c == NoPeers)
 }
 
 // Detector follows the node's samples. A new block resets it.
@@ -137,7 +148,7 @@ func (d *Detector) Observe(s Sample) Observation {
 		d.started, d.idleSince = true, s.At
 	}
 	c := d.Classify(s)
-	r := c.Restartable()
+	r := d.p.Restartable(c)
 	if r && !d.restart {
 		d.heldSince = s.At
 	}
@@ -154,9 +165,6 @@ func (d *Detector) Observe(s Sample) Observation {
 func (d *Detector) Classify(s Sample) Condition {
 	if s.Err != nil {
 		return RPCHung
-	}
-	if s.CatchingUp {
-		return SyncStuck
 	}
 	n, ahead, level := 0, 0, 0
 	for _, p := range s.Peers {
@@ -183,6 +191,11 @@ func (d *Detector) Classify(s Sample) Condition {
 		}
 	}
 	switch {
+	case s.CatchingUp && n > 0:
+		// Block sync makes no progress although a trusted peer is
+		// connected. With none, tm2's block sync never reports caught up:
+		// that is no-peers.
+		return SyncStuck
 	case n == 0 && s.Stateless > 0:
 		// Connected peers whose consensus state is not known yet (their
 		// IDs are not reported then): not alone, but no evidence either.

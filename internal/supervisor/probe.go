@@ -28,6 +28,10 @@ const maxDumpBytes = 64 << 20
 type rpcProbe struct {
 	base   string
 	client *http.Client
+	// last is the height of the previous sample: the consensus dump, which
+	// copies the whole round state under the consensus lock, is read only
+	// when the height has not moved since. One watcher samples at a time.
+	last int64
 }
 
 // Probe returns a reader of the running node's health over its RPC, or nil
@@ -86,7 +90,8 @@ type rpcStatus struct {
 			CatchingUp bool      `json:"catching_up"`
 		} `json:"sync_info"`
 		ValidatorInfo struct {
-			Address string `json:"address"`
+			Address     string   `json:"address"`
+			VotingPower aminoInt `json:"voting_power"`
 		} `json:"validator_info"`
 	} `json:"result"`
 	Error any `json:"error"`
@@ -122,6 +127,15 @@ func (p *rpcProbe) Sample(ctx context.Context) heal.Sample {
 		s.Err = fmt.Errorf("/status: %v", st.Error)
 		return s
 	}
+	s.Height = int64(st.Result.SyncInfo.Height)
+	s.BlockTime = st.Result.SyncInfo.BlockTime
+	s.CatchingUp = st.Result.SyncInfo.CatchingUp
+	s.Validator = st.Result.ValidatorInfo.Address
+	s.VotingPower = int64(st.Result.ValidatorInfo.VotingPower)
+	if s.Height != p.last {
+		p.last = s.Height // a new block: no need for peer evidence
+		return s
+	}
 	var dump rpcDump
 	// The dump holds the whole round state, proposed block included (up to
 	// tm2's block size, base64 in JSON, up to three times): far above the
@@ -134,10 +148,6 @@ func (p *rpcProbe) Sample(ctx context.Context) heal.Sample {
 		s.Err = fmt.Errorf("/dump_consensus_state: %v", dump.Error)
 		return s
 	}
-	s.Height = int64(st.Result.SyncInfo.Height)
-	s.BlockTime = st.Result.SyncInfo.BlockTime
-	s.CatchingUp = st.Result.SyncInfo.CatchingUp
-	s.Validator = st.Result.ValidatorInfo.Address
 	s.Working = int64(dump.Result.RoundState.Height)
 	for _, peer := range dump.Result.Peers {
 		id, _, ok := strings.Cut(peer.NodeAddress, "@")

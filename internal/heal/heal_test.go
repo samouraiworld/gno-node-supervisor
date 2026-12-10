@@ -40,6 +40,7 @@ func TestClassify(t *testing.T) {
 		{"unreadable trusted peer is no evidence of being alone", at(0, 100, Peer{ID: "a", Unreadable: true}), Unclear},
 		{"unreadable peer dilutes a majority", at(0, 100, Peer{ID: "a", Working: 110}, Peer{ID: "b", Unreadable: true}), Unclear},
 		{"catching up", Sample{At: t0, Height: 100, CatchingUp: true, Peers: []Peer{{ID: "a", Working: 101}}}, SyncStuck},
+		{"catching up, no trusted peer", Sample{At: t0, Height: 100, CatchingUp: true}, NoPeers},
 		{"rpc down", Sample{At: t0, Err: errors.New("timeout")}, RPCHung},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -156,4 +157,20 @@ func TestBudget(t *testing.T) {
 
 	// A restart dated in the future (clock moved back) still counts.
 	assert.Equal(t, 2, b.Left([]time.Time{now.Add(time.Minute)}, now))
+}
+
+// On a validator no-peers is not restartable, so time spent in it does not
+// count toward a later restart.
+func TestValidatorNoPeersHoldsNothing(t *testing.T) {
+	p := params()
+	p.Validator = true
+	d := NewDetector(p)
+	d.Observe(at(0, 100))
+	o := d.Observe(at(15, 100))
+	assert.Equal(t, NoPeers, o.Cond)
+	assert.Zero(t, o.Held)
+	o = d.Observe(at(16, 100, Peer{ID: "a", Working: 110}))
+	assert.Equal(t, BehindStuck, o.Cond)
+	assert.Zero(t, o.Held, "the hold starts at behind-stuck")
+	assert.Equal(t, 16*time.Minute, o.Idle)
 }

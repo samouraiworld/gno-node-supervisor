@@ -239,7 +239,11 @@ func (l *live) haltView(ctx context.Context, s heal.Sample) heal.HaltView {
 // the state file.
 func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- childEvent) {
 	h := c.Heal
-	det := heal.NewDetector(heal.Params{StuckAfter: h.StuckAfter, MaxPlausibleGap: h.MaxPlausibleGap, Trusted: h.Trusted})
+	det := heal.NewDetector(heal.Params{StuckAfter: h.StuckAfter, MaxPlausibleGap: h.MaxPlausibleGap, Trusted: h.Trusted,
+		Validator: c.Role == RoleValidator})
+	// mismatch: the node has voting power but was not declared a validator.
+	// Heal then never restarts it: the validator rules depend on the role.
+	mismatch := false
 	rep := newRepeater(&c)
 	sig := &signatures{}
 	var lastHeight int64 // the last height the node reported, for alerts
@@ -254,6 +258,11 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 		s := c.Probe.Sample(ctx)
 		if ctx.Err() != nil {
 			return
+		}
+		if s.Err == nil && s.VotingPower > 0 && c.Role != RoleValidator && !mismatch {
+			mismatch = true
+			c.alert("role-mismatch", "height", s.Height, "role", c.Role, "voting_power", s.VotingPower,
+				"note", "the node is in the validator set: run it with --role validator; heal does not restart it until then")
 		}
 		if s.Err == nil {
 			lastHeight = s.Height
@@ -280,6 +289,9 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 		}
 		args := []any{"height", lastHeight, "version", leg.Version, "condition", string(cond), "for", o.Idle.Round(time.Second)}
 		switch {
+		case mismatch:
+			rep.info("guard", "the node commits no block, but heal does not act", append(args, "why", "the node has voting power but --role is "+c.Role)...)
+			continue
 		case view.ParamsErr != nil:
 			// Fail closed, every role (Lours, 2026-12-10).
 			rep.alert("halt-unknown", append(args, "err", view.ParamsErr, "note", "no restart while the halt state is unknown")...)
@@ -290,7 +302,7 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 		case cond == heal.NetworkStall:
 			rep.alert("network-stall", append(args, "note", "the trusted peers are at our height: no restart")...)
 			continue
-		case cond == heal.NoPeers && c.Role == RoleValidator:
+		case cond == heal.NoPeers && c.Role == RoleValidator: // not restartable on a validator
 			// No evidence that the network runs: a validator restarted during
 			// a stall loses its round state, then its signer refuses the
 			// round regression (spec 4.1, 5.2).
@@ -309,6 +321,11 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 		}
 		if o.Held < h.budget().HoldFor(h.StuckAfter, l.restartTimes(), time.Now()) {
 			continue // backoff after earlier restarts
+		}
+		// One more look right before acting: a block committed since the
+		// sample makes the decision stale.
+		if fresh := c.Probe.Sample(ctx); fresh.Err != nil || fresh.Height != s.Height {
+			continue
 		}
 		out, err := l.recordRestart(string(cond), s.Height)
 		switch {

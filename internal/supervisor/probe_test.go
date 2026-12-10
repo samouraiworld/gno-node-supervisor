@@ -63,6 +63,10 @@ func TestProbeSample(t *testing.T) {
 	s := p.Sample(context.Background())
 	require.NoError(t, s.Err)
 	assert.Equal(t, int64(41), s.Height)
+	assert.Equal(t, int64(10), s.VotingPower)
+	assert.Nil(t, s.Peers, "a new height: no consensus dump read")
+	s = p.Sample(context.Background()) // the same height: peers read
+	require.NoError(t, s.Err)
 	assert.Equal(t, int64(42), s.Working)
 	assert.False(t, s.CatchingUp)
 	assert.Equal(t, "g1me", s.Validator)

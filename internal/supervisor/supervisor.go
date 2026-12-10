@@ -382,8 +382,9 @@ func Run(ctx context.Context, c Config) error {
 			}
 			return errors.New(msg)
 		}
-		if c.Heal.Enabled {
-			// The restart counts against the budget, in the state file.
+		if c.Heal.Enabled && ev.heal == "" {
+			// The restart counts against the budget, in the state file
+			// (a heal stop recorded its own).
 			out, err := l.recordRestart(restartCrash, after)
 			if err != nil {
 				return err
