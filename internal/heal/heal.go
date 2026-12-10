@@ -59,6 +59,10 @@ type Peer struct {
 	ID string
 	// Working is the height the peer works on (its committed height + 1).
 	Working int64
+	// Unreadable: the node reported a state for the peer that could not be
+	// read. A trusted peer in that case counts as evidence of nothing: it
+	// is neither ahead nor level, so it cannot make the node look alone.
+	Unreadable bool
 }
 
 // Sample is one reading of the node's RPC.
@@ -136,7 +140,14 @@ func (d *Detector) Classify(s Sample) Condition {
 	}
 	n, ahead, level := 0, 0, 0
 	for _, p := range s.Peers {
-		if !d.p.Trusted[p.ID] || p.Working <= 0 {
+		if !d.p.Trusted[p.ID] {
+			continue
+		}
+		if p.Unreadable {
+			n++
+			continue
+		}
+		if p.Working <= 0 {
 			continue
 		}
 		gap := p.Working - s.Working

@@ -27,17 +27,19 @@ func TestClassify(t *testing.T) {
 		s    Sample
 		want Condition
 	}{
-		{"majority ahead by 2", at(0, 100, Peer{"a", 103}, Peer{"b", 103}, Peer{"c", 101}), BehindStuck},
-		{"working heights compared, not committed", at(0, 100, Peer{"a", 102}, Peer{"b", 102}), NetworkStall},
-		{"ahead by 1 is no evidence", at(0, 100, Peer{"a", 102}, Peer{"b", 101}, Peer{"c", 101}), NetworkStall},
-		{"level", at(0, 100, Peer{"a", 101}, Peer{"b", 101}, Peer{"c", 100}), NetworkStall},
-		{"split", at(0, 100, Peer{"a", 110}, Peer{"b", 101}), Unclear},
-		{"untrusted peers ignored", at(0, 100, Peer{"x", 500}, Peer{"y", 500}, Peer{"a", 101}), NetworkStall},
-		{"only untrusted peers", at(0, 100, Peer{"x", 500}), NoPeers},
+		{"majority ahead by 2", at(0, 100, Peer{ID: "a", Working: 103}, Peer{ID: "b", Working: 103}, Peer{ID: "c", Working: 101}), BehindStuck},
+		{"working heights compared, not committed", at(0, 100, Peer{ID: "a", Working: 102}, Peer{ID: "b", Working: 102}), NetworkStall},
+		{"ahead by 1 is no evidence", at(0, 100, Peer{ID: "a", Working: 102}, Peer{ID: "b", Working: 101}, Peer{ID: "c", Working: 101}), NetworkStall},
+		{"level", at(0, 100, Peer{ID: "a", Working: 101}, Peer{ID: "b", Working: 101}, Peer{ID: "c", Working: 100}), NetworkStall},
+		{"split", at(0, 100, Peer{ID: "a", Working: 110}, Peer{ID: "b", Working: 101}), Unclear},
+		{"untrusted peers ignored", at(0, 100, Peer{ID: "x", Working: 500}, Peer{ID: "y", Working: 500}, Peer{ID: "a", Working: 101}), NetworkStall},
+		{"only untrusted peers", at(0, 100, Peer{ID: "x", Working: 500}), NoPeers},
 		{"no peers", at(0, 100), NoPeers},
-		{"implausible jump ignored", at(0, 100, Peer{"a", 20000}, Peer{"b", 20000}, Peer{"c", 101}), NetworkStall},
-		{"peer without state ignored", at(0, 100, Peer{"a", 0}), NoPeers},
-		{"catching up", Sample{At: t0, Height: 100, CatchingUp: true, Peers: []Peer{{"a", 101}}}, SyncStuck},
+		{"implausible jump ignored", at(0, 100, Peer{ID: "a", Working: 20000}, Peer{ID: "b", Working: 20000}, Peer{ID: "c", Working: 101}), NetworkStall},
+		{"peer without state ignored", at(0, 100, Peer{ID: "a"}), NoPeers},
+		{"unreadable trusted peer is no evidence of being alone", at(0, 100, Peer{ID: "a", Unreadable: true}), Unclear},
+		{"unreadable peer dilutes a majority", at(0, 100, Peer{ID: "a", Working: 110}, Peer{ID: "b", Unreadable: true}), Unclear},
+		{"catching up", Sample{At: t0, Height: 100, CatchingUp: true, Peers: []Peer{{ID: "a", Working: 101}}}, SyncStuck},
 		{"rpc down", Sample{At: t0, Err: errors.New("timeout")}, RPCHung},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -56,7 +58,7 @@ func TestRestartable(t *testing.T) {
 
 func TestObserveHoldsAndResets(t *testing.T) {
 	d := NewDetector(params())
-	ahead := []Peer{{"a", 110}, {"b", 110}}
+	ahead := []Peer{{ID: "a", Working: 110}, {ID: "b", Working: 110}}
 	c, held := d.Observe(at(0, 100, ahead...))
 	assert.Equal(t, Healthy, c, "the first sample is a start, not evidence")
 	assert.Zero(t, held)
@@ -69,7 +71,7 @@ func TestObserveHoldsAndResets(t *testing.T) {
 	assert.Equal(t, 10*time.Minute, held)
 
 	// The evidence changes: the hold starts again.
-	c, held = d.Observe(at(12, 100, Peer{"a", 101}, Peer{"b", 101}))
+	c, held = d.Observe(at(12, 100, Peer{ID: "a", Working: 101}, Peer{ID: "b", Working: 101}))
 	assert.Equal(t, NetworkStall, c)
 	assert.Zero(t, held)
 

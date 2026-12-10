@@ -138,13 +138,32 @@ func (p *rpcProbe) Sample(ctx context.Context) heal.Sample {
 		if !ok || len(peer.PeerState) == 0 {
 			continue // no consensus state yet
 		}
-		var ps rpcPeerState
-		if err := json.Unmarshal(peer.PeerState, &ps); err != nil {
+		ps, err := decodePeerState(peer.PeerState)
+		if err != nil {
+			s.Peers = append(s.Peers, heal.Peer{ID: id, Unreadable: true})
 			continue
 		}
 		s.Peers = append(s.Peers, heal.Peer{ID: id, Working: int64(ps.RoundState.Height)})
 	}
 	return s
+}
+
+// decodePeerState reads a peer's consensus state. tm2 holds it as raw JSON
+// bytes (json.RawMessage), which amino's JSON writes as a base64 string; a
+// plain JSON object is accepted too.
+func decodePeerState(raw json.RawMessage) (rpcPeerState, error) {
+	var ps rpcPeerState
+	if len(raw) > 0 && raw[0] == '"' {
+		var b []byte // encoding/json decodes a base64 string into []byte
+		if err := json.Unmarshal(raw, &b); err != nil {
+			return ps, err
+		}
+		raw = b
+	}
+	if err := json.Unmarshal(raw, &ps); err != nil {
+		return ps, err
+	}
+	return ps, nil
 }
 
 type rpcCommit struct {
