@@ -41,7 +41,9 @@ type fakeChain struct {
 	Ranges  []fakeRange `json:"ranges"`
 	Tip     int64       `json:"tip"`      // the network's height: idle there
 	CrashAt int64       `json:"crash_at"` // exit 1 once before this block
-	PanicAt int64       `json:"panic_at"` // exit 2 after this block, every time
+	// CrashFrom: every start at or above this height exits 1 at once.
+	CrashFrom int64 `json:"crash_from"`
+	PanicAt   int64 `json:"panic_at"` // exit 2 after this block, every time
 	// Once it panicked at PanicAt, every later start exits with this code
 	// (a kill, a timeout): not gnoland's refusal.
 	AfterPanic int   `json:"after_panic"`
@@ -113,6 +115,11 @@ func fakeGnoland(args []string) int {
 			fmt.Fprintf(os.Stderr, "binary version %q is an upgrade intended for halt height %d\n", version, halt.Height)
 			return 1
 		}
+	}
+
+	if chain.CrashFrom > 0 && h >= chain.CrashFrom {
+		fmt.Fprintf(os.Stderr, "panic: crash loop at %d\n", h)
+		return 1
 	}
 
 	panicMarker := filepath.Join(*dataDir, "panicked")

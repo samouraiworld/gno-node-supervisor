@@ -218,7 +218,8 @@ type Budget struct {
 func (b Budget) InWindow(at []time.Time, now time.Time) []time.Time {
 	var kept []time.Time
 	for _, t := range at {
-		if now.Sub(t) < b.Window && !t.After(now) {
+		// A restart dated after now (the clock went back) still counts.
+		if now.Sub(t) < b.Window {
 			kept = append(kept, t)
 		}
 	}

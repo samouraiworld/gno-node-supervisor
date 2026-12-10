@@ -1,0 +1,144 @@
+package heal
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+)
+
+var t0 = time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+func params() Params {
+	return Params{StuckAfter: 10 * time.Minute, MaxPlausibleGap: 10000, Trusted: map[string]bool{"a": true, "b": true, "c": true}}
+}
+
+// at returns a sample of a node that committed height and works on the
+// next one, with the given trusted peers' working heights.
+func at(minute int, height int64, peers ...Peer) Sample {
+	return Sample{At: t0.Add(time.Duration(minute) * time.Minute), Height: height, Working: height + 1, Peers: peers}
+}
+
+func TestClassify(t *testing.T) {
+	d := NewDetector(params())
+	for _, tc := range []struct {
+		name string
+		s    Sample
+		want Condition
+	}{
+		{"majority ahead by 2", at(0, 100, Peer{"a", 103}, Peer{"b", 103}, Peer{"c", 101}), BehindStuck},
+		{"working heights compared, not committed", at(0, 100, Peer{"a", 102}, Peer{"b", 102}), NetworkStall},
+		{"ahead by 1 is no evidence", at(0, 100, Peer{"a", 102}, Peer{"b", 101}, Peer{"c", 101}), NetworkStall},
+		{"level", at(0, 100, Peer{"a", 101}, Peer{"b", 101}, Peer{"c", 100}), NetworkStall},
+		{"split", at(0, 100, Peer{"a", 110}, Peer{"b", 101}), Unclear},
+		{"untrusted peers ignored", at(0, 100, Peer{"x", 500}, Peer{"y", 500}, Peer{"a", 101}), NetworkStall},
+		{"only untrusted peers", at(0, 100, Peer{"x", 500}), NoPeers},
+		{"no peers", at(0, 100), NoPeers},
+		{"implausible jump ignored", at(0, 100, Peer{"a", 20000}, Peer{"b", 20000}, Peer{"c", 101}), NetworkStall},
+		{"peer without state ignored", at(0, 100, Peer{"a", 0}), NoPeers},
+		{"catching up", Sample{At: t0, Height: 100, CatchingUp: true, Peers: []Peer{{"a", 101}}}, SyncStuck},
+		{"rpc down", Sample{At: t0, Err: errors.New("timeout")}, RPCHung},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, d.Classify(tc.s))
+		})
+	}
+}
+
+func TestRestartable(t *testing.T) {
+	for c, want := range map[Condition]bool{
+		Healthy: false, BehindStuck: true, NetworkStall: false, SyncStuck: true, RPCHung: false, NoPeers: true, Unclear: false,
+	} {
+		assert.Equal(t, want, c.Restartable(), c)
+	}
+}
+
+func TestObserveHoldsAndResets(t *testing.T) {
+	d := NewDetector(params())
+	ahead := []Peer{{"a", 110}, {"b", 110}}
+	c, held := d.Observe(at(0, 100, ahead...))
+	assert.Equal(t, Healthy, c, "the first sample is a start, not evidence")
+	assert.Zero(t, held)
+
+	c, held = d.Observe(at(1, 100, ahead...))
+	assert.Equal(t, BehindStuck, c)
+	assert.Zero(t, held)
+	c, held = d.Observe(at(11, 100, ahead...))
+	assert.Equal(t, BehindStuck, c)
+	assert.Equal(t, 10*time.Minute, held)
+
+	// The evidence changes: the hold starts again.
+	c, held = d.Observe(at(12, 100, Peer{"a", 101}, Peer{"b", 101}))
+	assert.Equal(t, NetworkStall, c)
+	assert.Zero(t, held)
+
+	// A new block: healthy, and the next stall starts from zero.
+	c, _ = d.Observe(at(13, 101, ahead...))
+	assert.Equal(t, Healthy, c)
+	c, held = d.Observe(at(14, 101, ahead...))
+	assert.Equal(t, BehindStuck, c)
+	assert.Zero(t, held)
+}
+
+func TestObserveRPCHungHolds(t *testing.T) {
+	d := NewDetector(params())
+	d.Observe(at(0, 100))
+	down := Sample{At: t0.Add(time.Minute), Err: errors.New("timeout")}
+	c, _ := d.Observe(down)
+	assert.Equal(t, RPCHung, c)
+	down.At = t0.Add(20 * time.Minute)
+	c, held := d.Observe(down)
+	assert.Equal(t, RPCHung, c)
+	assert.Equal(t, 19*time.Minute, held)
+	// The RPC answers again at the same height: no block yet.
+	c, held = d.Observe(at(21, 100))
+	assert.Equal(t, NoPeers, c)
+	assert.Zero(t, held)
+}
+
+func TestGuard(t *testing.T) {
+	ok := HaltView{Committed: 100}
+	assert.Empty(t, Guard(ok))
+	for name, v := range map[string]HaltView{
+		"params unreadable":         {Committed: 100, ParamsErr: errors.New("timeout")},
+		"switching":                 {Committed: 100, Switching: true},
+		"halt marker":               {Committed: 100, HaltMarker: true},
+		"pending, at it":            {Committed: 100, PendingHeight: 100},
+		"pending, past it":          {Committed: 101, PendingHeight: 100},
+		"voted halt H":              {Committed: 100, ParamsHeight: 100},
+		"voted halt H+1":            {Committed: 101, ParamsHeight: 100},
+		"after switch, before H+2":  {Committed: 101, LastSwitch: 100},
+		"after switch, at the halt": {Committed: 100, LastSwitch: 100},
+	} {
+		assert.NotEmpty(t, Guard(v), name)
+	}
+	for name, v := range map[string]HaltView{
+		"pending ahead":            {Committed: 99, PendingHeight: 100},
+		"halt param ahead":         {Committed: 99, ParamsHeight: 100},
+		"halt param left set, H+2": {Committed: 102, ParamsHeight: 100},
+		"switch done":              {Committed: 102, LastSwitch: 100},
+	} {
+		assert.Empty(t, Guard(v), name)
+	}
+}
+
+func TestBudget(t *testing.T) {
+	b := Budget{Max: 3, Window: time.Hour}
+	now := t0
+	var at []time.Time
+	assert.Equal(t, 3, b.Left(at, now))
+	assert.Equal(t, 10*time.Minute, b.HoldFor(10*time.Minute, at, now))
+
+	at = []time.Time{now.Add(-61 * time.Minute), now.Add(-30 * time.Minute), now.Add(-5 * time.Minute)}
+	assert.Len(t, b.InWindow(at, now), 2, "a restart older than the window no longer counts")
+	assert.Equal(t, 1, b.Left(at, now))
+	assert.Equal(t, 40*time.Minute, b.HoldFor(10*time.Minute, at, now), "doubled per restart in the window")
+
+	at = append(at, now.Add(-time.Minute))
+	assert.Equal(t, 0, b.Left(at, now))
+	assert.Equal(t, time.Hour, b.HoldFor(10*time.Minute, at, now), "capped at the window")
+
+	// A restart dated in the future (clock moved back) still counts.
+	assert.Equal(t, 2, b.Left([]time.Time{now.Add(time.Minute)}, now))
+}
