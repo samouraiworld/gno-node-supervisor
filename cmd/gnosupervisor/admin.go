@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gnolang/gno/tm2/pkg/commands"
+	"github.com/samouraiworld/gno-node-supervisor/internal/heal"
 	"github.com/samouraiworld/gno-node-supervisor/internal/oci"
 	"github.com/samouraiworld/gno-node-supervisor/internal/release"
 	"github.com/samouraiworld/gno-node-supervisor/internal/supervisor"
@@ -34,7 +35,7 @@ func newStatusCmd(io commands.IO) *commands.Command {
 		commands.Metadata{
 			Name:       "status",
 			ShortUsage: "status [--data-dir <dir>]",
-			ShortHelp:  "print the supervisor's state file",
+			ShortHelp:  "print the supervisor's state file, with the heal budget left",
 		},
 		cfg,
 		func(_ context.Context, _ []string) error {
@@ -42,7 +43,7 @@ func newStatusCmd(io commands.IO) *commands.Command {
 			if err != nil {
 				return err
 			}
-			out, err := json.MarshalIndent(st, "", "  ")
+			out, err := json.MarshalIndent(statusOf(st, time.Now()), "", "  ")
 			if err != nil {
 				return err
 			}
@@ -50,6 +51,23 @@ func newStatusCmd(io commands.IO) *commands.Command {
 			return nil
 		},
 	)
+}
+
+// status is what gnosupervisor status prints: the state file, and the
+// restarts the heal budget still allows, as the last run counted them.
+type status struct {
+	*supervisor.State
+	HealBudgetLeft *int `json:"heal_budget_left,omitempty"`
+}
+
+func statusOf(st *supervisor.State, now time.Time) status {
+	s := status{State: st}
+	if h := st.Heal; h != nil && h.MaxRestarts > 0 {
+		b := heal.Budget{Max: h.MaxRestarts, Window: time.Duration(h.WindowSeconds) * time.Second}
+		left := b.Left(h.RestartTimes(), now)
+		s.HealBudgetLeft = &left
+	}
+	return s
 }
 
 // editState runs f on the state file under the data directory lock.
@@ -112,19 +130,34 @@ func newResumeCmd(io commands.IO) *commands.Command {
 		commands.Metadata{
 			Name:       "resume",
 			ShortUsage: "resume [--data-dir <dir>]",
-			ShortHelp:  "lift a stop the supervisor recorded (after a failed switch, for example)",
+			ShortHelp:  "lift a stop the supervisor recorded (a failed switch, a crash loop, heal-exhausted)",
+			LongHelp: `Lifts a stop only the operator can lift: a failed switch, a crash loop
+(crash-loop), or a heal that spent its restart budget (heal-exhausted). It
+also clears the restarts counted against the budget. Stop the supervisor
+first: this command takes the data directory lock.`,
 		},
 		cfg,
 		func(_ context.Context, _ []string) error {
 			return editState(cfg.dataDir, func(st *supervisor.State) error {
+				exhausted := st.Heal != nil && st.Heal.Exhausted != nil
 				switch {
-				case st.Stopped == nil:
-					return errors.New("the supervisor is not stopped")
-				case st.Stopped.Reason == supervisor.StopHaltReadyManual:
+				case st.Stopped == nil && !exhausted:
+					return errors.New("the supervisor is not stopped and heal is not exhausted")
+				case st.Stopped != nil && st.Stopped.Reason == supervisor.StopHaltReadyManual:
 					return errors.New("a prepared switch waits for approval: use gnosupervisor switch")
 				}
-				io.Printf("lifted the stop %q at %d\n", st.Stopped.Reason, st.Stopped.Height)
-				st.Stopped = nil
+				if st.Stopped != nil {
+					io.Printf("lifted the stop %q at %d\n", st.Stopped.Reason, st.Stopped.Height)
+					st.Stopped = nil
+				}
+				if exhausted {
+					io.Printf("lifted %q at %d\n", st.Heal.Exhausted.Reason, st.Heal.Exhausted.Height)
+					st.Heal.Exhausted = nil
+				}
+				if st.Heal != nil && len(st.Heal.Restarts) > 0 {
+					io.Printf("cleared %d restarts from the heal budget\n", len(st.Heal.Restarts))
+					st.Heal.Restarts = nil
+				}
 				return nil
 			})
 		},

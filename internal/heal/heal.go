@@ -1,0 +1,245 @@
+// Package heal tells a stuck node from a healthy one, a halted chain and a
+// stalled network, from what the node's own RPC reports, and decides when a
+// restart is allowed. It never acts itself: the supervisor restarts the node,
+// after the halt guard (Guard) and the restart budget (Budget) allow it.
+//
+// The signals are local only (design spec 4.1): the node's committed height
+// and sync mode (/status), and the working height of the node and of each
+// connected peer (/dump_consensus_state). Peer heights are self-reported and
+// unauthenticated, so only trusted peers count, a majority of them is needed,
+// and an implausible jump is ignored.
+package heal
+
+import (
+	"fmt"
+	"time"
+)
+
+// Condition is what a node that commits no block is doing.
+type Condition string
+
+const (
+	// Healthy: the node committed a block since the condition was last
+	// classified.
+	Healthy Condition = "healthy"
+	// BehindStuck: committed height unchanged, not catching up, and a
+	// majority of the trusted peers work on a height at least two above
+	// ours. A restart may unstick it.
+	BehindStuck Condition = "behind-stuck"
+	// NetworkStall: a majority of the trusted peers work on our height
+	// (± 1). The network is stalled, not the node: never restarted (a
+	// restarted validator loses its round state, then its signer refuses
+	// the round regression).
+	NetworkStall Condition = "network-stall"
+	// SyncStuck: catching up, and no progress.
+	SyncStuck Condition = "sync-stuck"
+	// RPCHung: the process runs, the RPC does not answer. /status and
+	// /dump_consensus_state both take the consensus lock, so a consensus
+	// deadlock looks like this. The halt state is then unknown: alert only.
+	RPCHung Condition = "rpc-hung"
+	// NoPeers: no trusted peer connected, so no evidence either way.
+	NoPeers Condition = "no-peers"
+	// Unclear: trusted peers neither mostly ahead nor mostly level.
+	Unclear Condition = "unclear"
+)
+
+// Restartable reports whether a restart may heal the condition (spec 4.1):
+// a stalled network is not the node's fault, a hung RPC leaves the halt
+// state unknown, and split evidence proves nothing.
+func (c Condition) Restartable() bool {
+	switch c {
+	case BehindStuck, SyncStuck, NoPeers:
+		return true
+	}
+	return false
+}
+
+// Peer is a connected peer's consensus state, as the node reports it.
+type Peer struct {
+	ID string
+	// Working is the height the peer works on (its committed height + 1).
+	Working int64
+}
+
+// Sample is one reading of the node's RPC.
+type Sample struct {
+	At time.Time
+	// Err is set when the node's RPC failed or timed out; the other fields
+	// are then meaningless.
+	Err error
+	// Height is the last committed block, from /status.
+	Height     int64
+	CatchingUp bool
+	BlockTime  time.Time // time of block Height
+	// Working is the height the node's consensus works on (committed + 1),
+	// from the same /dump_consensus_state as Peers: compare like with like.
+	Working int64
+	Peers   []Peer
+	// Validator is the node's validator address, from /status ("" if
+	// none).
+	Validator string
+}
+
+// Params tune the detector.
+type Params struct {
+	// StuckAfter is how long a condition must hold, with no new block,
+	// before it is acted on.
+	StuckAfter time.Duration
+	// MaxPlausibleGap: a trusted peer that claims to be further ahead than
+	// this is ignored.
+	MaxPlausibleGap int64
+	// Trusted are the peer IDs whose heights count.
+	Trusted map[string]bool
+}
+
+// Detector follows the node's samples and reports the condition it is in
+// and for how long it has held. A new block resets it.
+type Detector struct {
+	p          Params
+	lastHeight int64
+	cond       Condition
+	since      time.Time
+	started    bool
+}
+
+// NewDetector returns a detector with no history.
+func NewDetector(p Params) *Detector { return &Detector{p: p} }
+
+// Observe records s and returns the condition the node is in and how long
+// it has held without a new block.
+func (d *Detector) Observe(s Sample) (Condition, time.Duration) {
+	if s.Err == nil && (!d.started || s.Height != d.lastHeight) {
+		// First reading, or a new block: healthy from now on.
+		d.started, d.lastHeight = true, s.Height
+		d.cond, d.since = Healthy, s.At
+		return Healthy, 0
+	}
+	c := d.Classify(s)
+	if !d.started {
+		d.started = true
+		d.cond, d.since = c, s.At
+	}
+	if c != d.cond {
+		d.cond, d.since = c, s.At
+	}
+	return c, s.At.Sub(d.since)
+}
+
+// Classify returns the condition of a node that committed no block since
+// the last sample.
+func (d *Detector) Classify(s Sample) Condition {
+	if s.Err != nil {
+		return RPCHung
+	}
+	if s.CatchingUp {
+		return SyncStuck
+	}
+	n, ahead, level := 0, 0, 0
+	for _, p := range s.Peers {
+		if !d.p.Trusted[p.ID] || p.Working <= 0 {
+			continue
+		}
+		gap := p.Working - s.Working
+		if d.p.MaxPlausibleGap > 0 && gap > d.p.MaxPlausibleGap {
+			continue // a lie, or a different chain: no evidence
+		}
+		n++
+		switch {
+		case gap >= 2:
+			ahead++
+		case gap >= -1 && gap <= 1:
+			level++
+		}
+	}
+	switch {
+	case n == 0:
+		return NoPeers
+	case 2*ahead > n:
+		return BehindStuck
+	case 2*level > n:
+		return NetworkStall
+	}
+	return Unclear
+}
+
+// HaltView is what the supervisor knows of the chain's halts when the heal
+// watcher considers a restart.
+type HaltView struct {
+	// ParamsErr is set when the chain's halt params could not be read now.
+	ParamsErr error
+	// ParamsHeight is node:p:halt_height as read now (0: none).
+	ParamsHeight int64
+	// Committed is the node's committed height, from the same poll.
+	Committed int64
+	// PendingHeight is the halt the state file has pending (0: none).
+	PendingHeight int64
+	// LastSwitch is the height of the last live switch recorded (0: none).
+	LastSwitch int64
+	// Switching: a switch is in progress.
+	Switching bool
+	// HaltMarker: the data directory records a halt nothing explains.
+	HaltMarker bool
+}
+
+// Guard reports why heal must not act now, or "" if it may. It fails
+// closed: an unknown halt state blocks every restart, on every role.
+//
+// The halt guard ends only once the node itself has committed H+2 (spec
+// 4.2): a halt param stays set after the network resumes, and upgraded
+// peers work on H+2 long before the network has switched.
+func Guard(v HaltView) string {
+	switch {
+	case v.Switching:
+		return "a release switch is in progress"
+	case v.HaltMarker:
+		return "the data directory records a halt the ledger does not explain"
+	case v.ParamsErr != nil:
+		return "halt state unknown: " + v.ParamsErr.Error()
+	case v.PendingHeight > 0 && v.Committed >= v.PendingHeight:
+		return fmt.Sprintf("at the halt scheduled at %d", v.PendingHeight)
+	case v.ParamsHeight > 0 && v.Committed >= v.ParamsHeight && v.Committed < v.ParamsHeight+2:
+		return fmt.Sprintf("at the voted halt %d (the guard ends at %d)", v.ParamsHeight, v.ParamsHeight+2)
+	case v.LastSwitch > 0 && v.Committed < v.LastSwitch+2:
+		return fmt.Sprintf("the network has not resumed after the switch at %d", v.LastSwitch)
+	}
+	return ""
+}
+
+// Budget bounds restarts in a sliding window. The restarts are kept in the
+// supervisor's state file, so a supervisor that crash-loops does not reset
+// them.
+type Budget struct {
+	Max    int
+	Window time.Duration
+}
+
+// InWindow returns the restarts of at that fall inside the window ending at
+// now.
+func (b Budget) InWindow(at []time.Time, now time.Time) []time.Time {
+	var kept []time.Time
+	for _, t := range at {
+		if now.Sub(t) < b.Window && !t.After(now) {
+			kept = append(kept, t)
+		}
+	}
+	return kept
+}
+
+// Left is how many restarts the budget still allows at now.
+func (b Budget) Left(at []time.Time, now time.Time) int {
+	return max(b.Max-len(b.InWindow(at, now)), 0)
+}
+
+// HoldFor is how long a condition must hold before the next restart: it
+// doubles with each restart already made in the window (a backoff), up to
+// the window.
+func (b Budget) HoldFor(stuckAfter time.Duration, at []time.Time, now time.Time) time.Duration {
+	d := stuckAfter
+	for range b.InWindow(at, now) {
+		if d >= b.Window {
+			break
+		}
+		d *= 2
+	}
+	return min(d, max(b.Window, stuckAfter))
+}

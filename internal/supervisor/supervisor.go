@@ -20,6 +20,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/samouraiworld/gno-node-supervisor/internal/metrics"
 )
 
 // Heights reads the node's last committed block. It is only called while no
@@ -105,6 +107,17 @@ type Config struct {
 	// pause). 0 refuses every such stop.
 	ContinueAfterHalt int64
 
+	// Heal restarts a node at the chain's tip that is stuck (spec 4),
+	// through Probe. Nil Probe disables the health watch.
+	Heal  HealConfig
+	Probe Probe
+	// Alerts receives every alert, beside the log line. Nil: log only.
+	Alerts Alerter
+	// Metrics, nil when not served.
+	Metrics *metrics.Metrics
+	// NodeName, Role and ChainID label the alerts.
+	NodeName, Role, ChainID string
+
 	Stdout, Stderr io.Writer
 	Log            *slog.Logger
 }
@@ -120,7 +133,7 @@ func Run(ctx context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
-	l := &live{c: &c, st: st}
+	l := &live{c: &c, st: st, down: &downtime{}}
 	if st.Stopped != nil {
 		c.alert(st.Stopped.Reason, "height", st.Stopped.Height, "detail", st.Stopped.Detail)
 		return l.stoppedError()
@@ -132,6 +145,13 @@ func Run(ctx context.Context, c Config) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel() // stops a prefetch or preparation still running when Run returns
 	l.ctx = ctx
+
+	if err := l.startHeal(); err != nil {
+		return err
+	}
+	if c.Role == RoleValidator && c.Heal.DowntimeAlertAfter > 0 {
+		prefetch.Go(func() { c.watchDown(ctx, l.down) })
+	}
 
 	failures := 0
 	// probed: the unconfirmed halt the release before it was restarted at;
@@ -269,6 +289,13 @@ func Run(ctx context.Context, c Config) error {
 		if ev.failed != "" {
 			return l.stop(StopSwitchFailed, height, ev.failed)
 		}
+		if ev.heal != "" && code != 2 {
+			// Stopped by heal, the restart recorded: start again from the
+			// data directory, as after any stop.
+			c.Log.Info("gnoland stopped by heal; starting it again", "condition", ev.heal, "exit_code", code)
+			failures = 0
+			continue
+		}
 
 		after, err := c.Node.CommittedHeight()
 		if err != nil {
@@ -344,8 +371,29 @@ func Run(ctx context.Context, c Config) error {
 				// after a halt (checkNodeStartupParams).
 				hint = "; if the node crossed a halt the ledger does not record yet, without this supervisor, record its release with gnosupervisor init"
 			}
-			return fmt.Errorf("gnoland %s exited %d times in a row at height %d (last exit code %d); giving up%s",
+			msg := fmt.Sprintf("gnoland %s exited %d times in a row at height %d (last exit code %d); giving up%s",
 				leg.Version, failures, after, code, hint)
+			if c.Heal.Enabled {
+				// A stop that survives restarts of the supervisor: systemd
+				// or Docker restarting it would reset the count.
+				return l.stop(StopCrashLoop, after, msg)
+			}
+			return errors.New(msg)
+		}
+		if c.Heal.Enabled {
+			// The restart counts against the budget, in the state file.
+			ok, err := l.recordRestart("crash", after)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				msg := fmt.Sprintf("gnoland %s exited with code %d at height %d; the budget of %d restarts in %s is spent",
+					leg.Version, code, after, c.Heal.MaxRestarts, c.Heal.Window)
+				if sw, ok := l.justSwitched(leg, after); ok {
+					return l.stop(StopSwitchFailed, sw.Height, msg+" after the switch")
+				}
+				return l.stop(StopCrashLoop, after, msg)
+			}
 		}
 		wait := c.backoff(failures)
 		c.Log.Warn("gnoland exited unexpectedly; restarting the same release",
@@ -494,6 +542,7 @@ type childEvent struct {
 	stuck  bool   // idle at its ledger range's halt height; stopped
 	halted bool   // confirmed at a scheduled live halt; stopped
 	failed string // a switched release that is not what was switched to
+	heal   string // stuck: heal recorded a restart (the condition); stopped
 }
 
 // runChild runs gnoland start on the data directory until it exits, or
@@ -532,6 +581,15 @@ func (c Config) runChild(ctx context.Context, l *live, leg Leg, art Artifact) (i
 	if err := <-started; err != nil {
 		return -1, childEvent{}, err
 	}
+	l.down.set(true)
+	c.Metrics.ChildUp(true)
+	c.Metrics.Version(leg.Version)
+	c.reportState(l, true)
+	defer func() {
+		l.down.set(false)
+		c.Metrics.ChildUp(false)
+		c.reportState(l, false)
+	}()
 
 	events := make(chan childEvent, 1)
 	watchCtx, stopWatch := context.WithCancel(ctx)
@@ -547,6 +605,11 @@ func (c Config) runChild(ctx context.Context, l *live, leg Leg, art Artifact) (i
 		watcher.Go(func() {
 			c.watchLive(watchCtx, l, leg, events)
 		})
+		if c.Probe != nil {
+			watcher.Go(func() {
+				c.watchHeal(watchCtx, l, leg, events)
+			})
+		}
 	default:
 		// A switch the ledger now records with the next halt (a supervisor
 		// restarted mid-switch with a newer ledger): the ledger names the
@@ -647,7 +710,7 @@ func (c Config) watchHalt(ctx context.Context, l *live, leg Leg, events chan<- c
 		if h >= leg.Range.To {
 			c.Log.Info("node is idle at its range's halt height without exiting; stopping it",
 				"version", leg.Version, "height", h, "halt_height", leg.Range.To)
-			events <- childEvent{stuck: true}
+			sendEvent(ctx, events, childEvent{stuck: true})
 			return
 		}
 		if c.StallAfter > 0 && !warned && idle >= c.StallAfter {
@@ -698,7 +761,7 @@ func (c Config) watchLive(ctx context.Context, l *live, leg Leg, events chan<- c
 					continue
 				}
 				if versionLabel(v) != leg.Version {
-					events <- childEvent{failed: fmt.Sprintf("switched to %s but the node reports version %q", leg.Version, v)}
+					sendEvent(ctx, events, childEvent{failed: fmt.Sprintf("switched to %s but the node reports version %q", leg.Version, v)})
 					return
 				}
 			}
@@ -752,7 +815,7 @@ func (c Config) watchLive(ctx context.Context, l *live, leg Leg, events chan<- c
 					}
 					c.Log.Info("node is idle at the scheduled halt; stopping it", "version", leg.Version,
 						"height", h, "halt_height", pend.Height, "floor", pend.Floor)
-					events <- childEvent{halted: true}
+					sendEvent(ctx, events, childEvent{halted: true})
 					return
 				}
 			}
