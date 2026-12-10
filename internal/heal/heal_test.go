@@ -40,6 +40,7 @@ func TestClassify(t *testing.T) {
 		{"unreadable trusted peer is no evidence of being alone", at(0, 100, Peer{ID: "a", Unreadable: true}), Unclear},
 		{"unreadable peer dilutes a majority", at(0, 100, Peer{ID: "a", Working: 110}, Peer{ID: "b", Unreadable: true}), Unclear},
 		{"catching up", Sample{At: t0, Height: 100, CatchingUp: true, Peers: []Peer{{ID: "a", Working: 101}}}, SyncStuck},
+		{"catching up far: gap from the synced height", Sample{At: t0, Height: 20000, Working: 5, CatchingUp: true, Peers: []Peer{{ID: "a", Working: 25000}}}, SyncStuck},
 		{"catching up, no trusted peer", Sample{At: t0, Height: 100, CatchingUp: true}, NoPeers},
 		{"rpc down", Sample{At: t0, Err: errors.New("timeout")}, RPCHung},
 	} {

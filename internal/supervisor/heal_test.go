@@ -461,7 +461,19 @@ func TestHealRoleMismatchBlocksHeal(t *testing.T) {
 	h, p, al := newHealHarness(t, testChain)
 	p.peers = ahead(5)
 	p.power = 10
-	require.NoError(t, h.runUntil(t, after(h.logged("heal does not act"), 300*time.Millisecond)))
+	require.NoError(t, h.runUntil(t, after(h.logged("alert=node-stuck"), 300*time.Millisecond)))
 	assert.Equal(t, 0, h.startsAt(t, "start v1.2.0 90"), "no restart")
 	require.Len(t, al.named("role-mismatch"), 1)
+	assert.Contains(t, al.named("node-stuck")[0].Detail, "voting power")
+}
+
+// Heal off: no role-mismatch noise, and a stall is still alerted.
+func TestHealOffWithVotingPowerStillAlerts(t *testing.T) {
+	h, p, al := newHealHarness(t, testChain)
+	h.cfg.Heal.Enabled = false
+	h.cfg.Role = ""
+	p.peers = ahead(0)
+	p.power = 10
+	require.NoError(t, h.runUntil(t, after(h.logged("alert=network-stall"), 300*time.Millisecond)))
+	assert.Empty(t, al.named("role-mismatch"))
 }

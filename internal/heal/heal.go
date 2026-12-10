@@ -128,8 +128,9 @@ type Observation struct {
 	Idle time.Duration
 	// Held is how long the conditions have been restartable without a
 	// break: a change between restartable conditions (behind-stuck and
-	// no-peers, as a peer reconnects) does not start it again, a
-	// non-restartable one (a stall, a hung RPC) does.
+	// no-peers, as a peer reconnects, on a node that is not a validator)
+	// does not start it again, a non-restartable one (a stall, a hung RPC,
+	// no-peers on a validator) does.
 	Held time.Duration
 }
 
@@ -166,6 +167,12 @@ func (d *Detector) Classify(s Sample) Condition {
 	if s.Err != nil {
 		return RPCHung
 	}
+	// Block sync leaves the consensus height where block sync started:
+	// compare with the height it has reached.
+	our := s.Working
+	if s.CatchingUp && s.Height+1 > our {
+		our = s.Height + 1
+	}
 	n, ahead, level := 0, 0, 0
 	for _, p := range s.Peers {
 		if !d.p.Trusted[p.ID] {
@@ -178,7 +185,7 @@ func (d *Detector) Classify(s Sample) Condition {
 		if p.Working <= 0 {
 			continue
 		}
-		gap := p.Working - s.Working
+		gap := p.Working - our
 		if d.p.MaxPlausibleGap > 0 && gap > d.p.MaxPlausibleGap {
 			continue // a lie, or a different chain: no evidence
 		}

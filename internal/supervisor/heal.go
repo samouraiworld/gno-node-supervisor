@@ -259,10 +259,13 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 		if ctx.Err() != nil {
 			return
 		}
-		if s.Err == nil && s.VotingPower > 0 && c.Role != RoleValidator && !mismatch {
-			mismatch = true
-			c.alert("role-mismatch", "height", s.Height, "role", c.Role, "voting_power", s.VotingPower,
-				"note", "the node is in the validator set: run it with --role validator; heal does not restart it until then")
+		if s.Err == nil {
+			was := mismatch
+			mismatch = s.VotingPower > 0 && c.Role != RoleValidator
+			if mismatch && !was && h.Enabled {
+				c.alert("role-mismatch", "height", s.Height, "role", c.Role, "voting_power", s.VotingPower,
+					"note", "the node is in the validator set: run it with --role validator; heal does not restart it until then")
+			}
 		}
 		if s.Err == nil {
 			lastHeight = s.Height
@@ -289,9 +292,6 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 		}
 		args := []any{"height", lastHeight, "version", leg.Version, "condition", string(cond), "for", o.Idle.Round(time.Second)}
 		switch {
-		case mismatch:
-			rep.info("guard", "the node commits no block, but heal does not act", append(args, "why", "the node has voting power but --role is "+c.Role)...)
-			continue
 		case view.ParamsErr != nil:
 			// Fail closed, every role (Lours, 2026-12-10).
 			rep.alert("halt-unknown", append(args, "err", view.ParamsErr, "note", "no restart while the halt state is unknown")...)
@@ -314,6 +314,9 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 		case !h.Enabled:
 			rep.alert("node-stuck", append(args, "note", "heal is off (--heal): no restart")...)
 			continue
+		case mismatch:
+			rep.alert("node-stuck", append(args, "note", "the node has voting power but --role is "+c.Role+": no restart")...)
+			continue
 		}
 		if ex := l.healExhausted(); ex != nil {
 			rep.alert(HealExhausted, append(args, "detail", ex.Detail)...)
@@ -325,6 +328,7 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 		// One more look right before acting: a block committed since the
 		// sample makes the decision stale.
 		if fresh := c.Probe.Sample(ctx); fresh.Err != nil || fresh.Height != s.Height {
+			det.Observe(fresh) // keep the detector in step with the probe
 			continue
 		}
 		out, err := l.recordRestart(string(cond), s.Height)
