@@ -4,8 +4,13 @@
 # Restart=on-failure restarts the supervisor, which reads the release to run
 # from the data directory (its state file and the node's height): it cannot
 # bring an old gnoland back after a halt. Exit code 3 is a stop the operator
-# lifts (gnosupervisor resume, or gnosupervisor switch in prepare-only mode):
-# systemd must not restart on it.
+# lifts (gnosupervisor resume, or gnosupervisor switch in prepare-only mode;
+# with --heal, also a crash loop): systemd must not restart on it.
+#
+# Heal (--heal, docs/heal.md) restarts a stuck node: disable the node's other
+# healer (the Ansible autoheal timer) first. Alerts go to the webhook in
+# GNOSUPERVISOR_WEBHOOK_URL, read from the optional environment file below
+# (mode 0600: the URL carries a token).
 
 [Unit]
 Description=gno.land node under gnosupervisor
@@ -24,6 +29,7 @@ ExecStart=/usr/local/bin/gnosupervisor run \
     --cache-dir /var/cache/gnosupervisor \
     --log-format json \
     -- --log-level info
+EnvironmentFile=-/etc/gnosupervisor/env
 Restart=on-failure
 RestartSec=10s
 RestartPreventExitStatus=3

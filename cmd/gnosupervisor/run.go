@@ -101,6 +101,13 @@ resolved to a digest, accepted only with a signature of the release policy's
 identity for that tag, and pulled. When the node sits at the halt, it is
 switched to that release. The state file in the data directory records it.
 
+With --heal, a node at the tip that commits no block is restarted when its
+trusted peers are ahead, it is stuck in block sync, or no trusted peer is
+connected; never at a halt, never while the halt params cannot be read, never
+while the trusted peers are at its height (a network stall). Restarts are
+counted in the state file: at most --max-restarts-per-hour. Alerts are log
+lines, and JSON posted to GNOSUPERVISOR_WEBHOOK_URL when set.
+
 Arguments after -- are passed to gnoland start, except --data-dir, --genesis
 and --gnoroot-dir, which the supervisor sets.`,
 		},
