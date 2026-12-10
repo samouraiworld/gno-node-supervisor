@@ -62,7 +62,19 @@ type Store struct {
 	Platform string // os/arch
 	Client   *oci.Client
 	Log      *slog.Logger
+	// Verify checks a signature bundle against an image digest and the
+	// version it must be the release of. Signed legs (source A) need it:
+	// their bundle is kept next to the artifact and verified again before
+	// every start, so a digest written into the state file by someone else
+	// cannot run.
+	Verify func(bundle []byte, digest, version string) error
+	// FetchBundle fetches a signature bundle for digest again, when the
+	// cache lost the one kept for a signed leg (a recreated cache volume).
+	// It returns only a bundle the policy accepts for version.
+	FetchBundle func(ctx context.Context, digest, version string) ([]byte, error)
 }
+
+const bundleSuffix = ".bundle.json"
 
 // Prepare returns the artifact for leg, pulling it if the cache does not
 // hold a verified copy. A pull is extracted into a temporary directory and
@@ -86,6 +98,12 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 		return Artifact{}, err
 	}
 	defer lock.Close()
+
+	if leg.Signed {
+		if err := s.checkSignature(ctx, final+bundleSuffix, leg); err != nil {
+			return Artifact{}, fmt.Errorf("%s (%s): %w", leg.Version, digest, err)
+		}
+	}
 
 	art := Artifact{
 		Version: leg.Version,
@@ -140,6 +158,47 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 	}
 	s.Log.Info("release image ready", "version", leg.Version, "dir", final)
 	return art, nil
+}
+
+// checkSignature verifies the signature bundle of a signed leg: the one
+// the leg carries (just fetched), which is then kept at path, or the one
+// kept at path from an earlier preparation, or fetched again if the cache
+// lost it.
+func (s *Store) checkSignature(ctx context.Context, path string, leg Leg) error {
+	if s.Verify == nil {
+		return errors.New("no signature verifier configured for a release resolved from the chain")
+	}
+	digest := *leg.Entry.Image.Digest
+	if leg.Bundle == nil && s.FetchBundle != nil {
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			s.Log.Warn("the cache holds no signature for this release; fetching it again", "version", leg.Version, "digest", digest)
+			b, err := s.FetchBundle(ctx, digest, leg.Version)
+			if err != nil {
+				return fmt.Errorf("signature bundle: %w", err)
+			}
+			leg.Bundle = b
+		}
+	}
+	if leg.Bundle != nil {
+		if err := s.Verify(leg.Bundle, digest, leg.Version); err != nil {
+			return fmt.Errorf("signature: %w", err)
+		}
+		if err := writeFileSyncMode(path+".tmp", leg.Bundle, 0o600); err != nil {
+			return err
+		}
+		if err := os.Rename(path+".tmp", path); err != nil {
+			return err
+		}
+		return syncDir(s.Dir)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("signature bundle: %w", err)
+	}
+	if err := s.Verify(b, digest, leg.Version); err != nil {
+		return fmt.Errorf("signature: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) pull(ctx context.Context, leg Leg, rootfs string) error {
@@ -256,7 +315,11 @@ func treeHash(root string) (string, error) {
 }
 
 func writeFileSync(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	return writeFileSyncMode(path, data, 0o644)
+}
+
+func writeFileSyncMode(path string, data []byte, mode os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 	if err != nil {
 		return err
 	}
@@ -279,3 +342,8 @@ func syncDir(dir string) error {
 	defer d.Close()
 	return d.Sync()
 }
+
+// CheckPrivateDir refuses a directory someone else owns or could write in:
+// the cache holds what the supervisor runs, and the trusted root it
+// verifies signatures with.
+func CheckPrivateDir(dir string) error { return checkPrivateDir(dir) }

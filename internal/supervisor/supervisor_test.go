@@ -37,14 +37,22 @@ const (
 )
 
 type fakeChain struct {
-	Halts      []fakeHalt  `json:"halts"`
-	Ranges     []fakeRange `json:"ranges"`
-	Tip        int64       `json:"tip"`      // the network's height: idle there
-	CrashAt    int64       `json:"crash_at"` // exit 1 once before this block
-	Past       int64       `json:"past"`     // keep committing past halts up to this
-	IgnoreTerm bool        `json:"ignore_term"`
-	StayAtHalt bool        `json:"stay_at_halt"` // a node in consensus mode
-	StayAt     int64       `json:"stay_at"`      // the same, at this halt only
+	Halts   []fakeHalt  `json:"halts"`
+	Ranges  []fakeRange `json:"ranges"`
+	Tip     int64       `json:"tip"`      // the network's height: idle there
+	CrashAt int64       `json:"crash_at"` // exit 1 once before this block
+	PanicAt int64       `json:"panic_at"` // exit 2 after this block, every time
+	// Once it panicked at PanicAt, every later start exits with this code
+	// (a kill, a timeout): not gnoland's refusal.
+	AfterPanic int   `json:"after_panic"`
+	Past       int64 `json:"past"` // keep committing past halts up to this
+	IgnoreTerm bool  `json:"ignore_term"`
+	StayAtHalt bool  `json:"stay_at_halt"` // a node in consensus mode
+	StayAt     int64 `json:"stay_at"`      // the same, at this halt only
+	// From block SlowFrom on, each block takes BlockMs: the live watcher
+	// polls, so it sees heights only when they last.
+	SlowFrom int64 `json:"slow_from"`
+	BlockMs  int   `json:"block_ms"`
 }
 
 type fakeHalt struct {
@@ -86,6 +94,10 @@ func fakeGnoland(args []string) int {
 	version := string(vb)
 	h := readHeight(*dataDir)
 	logRun(*dataDir, fmt.Sprintf("start %s %d", version, h))
+	// What /status reports, while the process runs.
+	rpc := filepath.Join(*dataDir, "rpc")
+	os.WriteFile(rpc, []byte(version), 0o644)
+	defer os.Remove(rpc)
 
 	// Startup gates, as checkNodeStartupParams.
 	for _, halt := range chain.Halts {
@@ -103,6 +115,11 @@ func fakeGnoland(args []string) int {
 		}
 	}
 
+	panicMarker := filepath.Join(*dataDir, "panicked")
+	if _, err := os.Stat(panicMarker); err == nil && chain.AfterPanic != 0 {
+		return chain.AfterPanic
+	}
+
 	term := make(chan os.Signal, 1)
 	signal.Notify(term, syscall.SIGTERM)
 	crashMarker := filepath.Join(*dataDir, "crashed")
@@ -116,11 +133,19 @@ func fakeGnoland(args []string) int {
 				}
 			}
 		}
+		if b == chain.PanicAt+1 && chain.PanicAt > 0 {
+			fmt.Fprintf(os.Stderr, "panic: something unrelated at %d\n", b)
+			os.WriteFile(panicMarker, nil, 0o644)
+			return 2
+		}
 		if b == chain.CrashAt {
 			if _, err := os.Stat(crashMarker); err != nil {
 				os.WriteFile(crashMarker, nil, 0o644)
 				return 1
 			}
+		}
+		if chain.SlowFrom > 0 && b >= chain.SlowFrom {
+			time.Sleep(time.Duration(chain.BlockMs) * time.Millisecond)
 		}
 		if !runs(chain, b, version) {
 			fmt.Fprintf(os.Stderr, "wrong Block.Header.AppHash at %d\n", b)
@@ -159,8 +184,12 @@ func readHeight(dataDir string) int64 {
 	return h
 }
 
+// writeHeight replaces the height file atomically: the supervisor reads it
+// concurrently, as it reads a running node's RPC.
 func writeHeight(dataDir string, h int64) {
-	os.WriteFile(filepath.Join(dataDir, "height"), []byte(strconv.FormatInt(h, 10)), 0o644)
+	p := filepath.Join(dataDir, "height")
+	os.WriteFile(p+".tmp", []byte(strconv.FormatInt(h, 10)), 0o644)
+	os.Rename(p+".tmp", p)
 }
 
 func logRun(dataDir, line string) {
@@ -411,11 +440,11 @@ func TestRunRecordsAnUnknownHaltAtTheTip(t *testing.T) {
 	chain.Halts = append(chain.Halts, fakeHalt{Height: 75}) // no floor
 	h := newHarness(t, chain)
 	h.cfg.Live = func(context.Context) (int64, error) { return readHeight(h.dataDir), nil }
-	h.cfg.HaltParam = func(context.Context) (int64, error) {
+	h.cfg.HaltParams = func(context.Context) (HaltParams, error) {
 		if readHeight(h.dataDir) >= 75 {
-			return 75, nil
+			return HaltParams{Height: 75}, nil
 		}
-		return 60, nil
+		return HaltParams{Height: 60, Floor: "v1.2.0"}, nil
 	}
 	h.cfg.PollInterval = 5 * time.Millisecond
 	h.cfg.StuckAfter = 50 * time.Millisecond
@@ -440,11 +469,11 @@ func TestRunRecordsAnUnknownHaltAtOnce(t *testing.T) {
 			chain.Halts = append(chain.Halts, fakeHalt{Height: 75}) // no floor
 			h := newHarness(t, chain)
 			h.cfg.Live = func(context.Context) (int64, error) { return readHeight(h.dataDir), nil }
-			h.cfg.HaltParam = func(context.Context) (int64, error) {
+			h.cfg.HaltParams = func(context.Context) (HaltParams, error) {
 				if readHeight(h.dataDir) >= 75 {
-					return 75, nil
+					return HaltParams{Height: 75}, nil
 				}
-				return 60, nil // the last halt's param stays set
+				return HaltParams{Height: 60, Floor: "v1.2.0"}, nil // the last halt's params stay set
 			}
 			h.cfg.PollInterval = poll
 			h.cfg.StuckAfter = time.Hour

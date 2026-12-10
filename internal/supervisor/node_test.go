@@ -114,11 +114,18 @@ func TestLiveHeight(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/status":
-			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","result":{"sync_info":{"latest_block_height":"1651500"}}}`))
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","result":{"node_info":{"version":"v1.0.0-rc.0"},"build_version":"v1.8.0","sync_info":{"latest_block_height":"1651500"}}}`))
 		case "/abci_query":
-			require.Equal(t, `"params/node:p:halt_height"`, r.URL.Query().Get("path"))
-			// What a node answers: the param as a JSON string, base64-encoded.
-			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","result":{"response":{"ResponseBase":{"Error":null,"Data":"IjE2NTE1MDAi"}}}}`))
+			// What a node answers: the param JSON-encoded (an int64 as a
+			// string), base64-encoded.
+			switch r.URL.Query().Get("path") {
+			case `"params/node:p:halt_height"`:
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","result":{"response":{"ResponseBase":{"Error":null,"Data":"IjE2NTE1MDAi"}}}}`))
+			case `"params/node:p:halt_min_version"`:
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","result":{"response":{"ResponseBase":{"Error":null,"Data":"InYxLjguMCI="}}}}`))
+			default:
+				t.Errorf("unexpected query %q", r.URL.Query().Get("path"))
+			}
 		default:
 			http.NotFound(w, r)
 		}
@@ -144,8 +151,11 @@ func TestLiveHeight(t *testing.T) {
 		h, err := live(context.Background())
 		require.NoError(t, err, laddr)
 		assert.Equal(t, int64(1651500), h, laddr)
-		hh, err := n.HaltParam()(context.Background())
+		v, err := n.NodeVersion()(context.Background())
 		require.NoError(t, err, laddr)
-		assert.Equal(t, int64(1651500), hh, laddr)
+		assert.Equal(t, "v1.8.0", v, laddr, "the release tag, not the p2p protocol version")
+		hp, err := n.HaltParams()(context.Background())
+		require.NoError(t, err, laddr)
+		assert.Equal(t, HaltParams{Height: 1651500, Floor: "v1.8.0"}, hp, laddr)
 	}
 }

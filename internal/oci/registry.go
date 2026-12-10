@@ -44,10 +44,11 @@ var digestRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 // Descriptor points at a blob or manifest by digest.
 type Descriptor struct {
-	MediaType string    `json:"mediaType"`
-	Digest    string    `json:"digest"`
-	Size      int64     `json:"size"`
-	Platform  *Platform `json:"platform,omitempty"`
+	MediaType    string    `json:"mediaType"`
+	ArtifactType string    `json:"artifactType,omitempty"`
+	Digest       string    `json:"digest"`
+	Size         int64     `json:"size"`
+	Platform     *Platform `json:"platform,omitempty"`
 }
 
 // Platform is the os/arch an image manifest is built for.
@@ -57,11 +58,16 @@ type Platform struct {
 	Variant      string `json:"variant,omitempty"`
 }
 
+// ErrNotFound is a 404 from the registry.
+var ErrNotFound = errors.New("not found")
+
 type manifest struct {
-	MediaType string       `json:"mediaType"`
-	Manifests []Descriptor `json:"manifests"` // index
-	Layers    []Descriptor `json:"layers"`    // image manifest
-	size      int64
+	MediaType    string       `json:"mediaType"`
+	ArtifactType string       `json:"artifactType,omitempty"`
+	Subject      *Descriptor  `json:"subject,omitempty"`
+	Manifests    []Descriptor `json:"manifests"` // index
+	Layers       []Descriptor `json:"layers"`    // image manifest
+	size         int64
 }
 
 // Ref is an image reference split into what the registry API needs.
@@ -198,10 +204,19 @@ func pickPlatform(ds []Descriptor, platform string) (Descriptor, error) {
 }
 
 func (c *Client) fetchManifest(ctx context.Context, r Ref, digest string) (*manifest, string, error) {
+	_, m, mt, err := c.fetchManifestRef(ctx, r, digest)
+	return m, mt, err
+}
+
+// fetchManifestRef fetches a manifest by digest (checked) or by tag (its
+// digest is then computed from the body) and returns its digest.
+func (c *Client) fetchManifestRef(ctx context.Context, r Ref, reference string) (string, *manifest, string, error) {
+	digest := reference
+	byTag := !strings.HasPrefix(reference, "sha256:")
 	accept := strings.Join([]string{MediaTypeOCIIndex, MediaTypeDockerList, MediaTypeOCIManifest, MediaTypeDockerV2}, ",")
 	var body []byte
 	err := c.retry(ctx, func(ctx context.Context) error {
-		resp, err := c.get(ctx, r, "/manifests/"+digest, accept)
+		resp, err := c.get(ctx, r, "/manifests/"+reference, accept)
 		if err != nil {
 			return err
 		}
@@ -211,19 +226,21 @@ func (c *Client) fetchManifest(ctx context.Context, r Ref, digest string) (*mani
 			return retryable(err)
 		}
 		if len(body) > maxManifestSize {
-			return fmt.Errorf("manifest %s is larger than %d bytes", digest, maxManifestSize)
+			return fmt.Errorf("manifest %s is larger than %d bytes", reference, maxManifestSize)
 		}
-		if got := sha256Digest(body); got != digest {
+		if byTag {
+			digest = sha256Digest(body)
+		} else if got := sha256Digest(body); got != digest {
 			return retryable(fmt.Errorf("manifest %s: body has digest %s", digest, got))
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, "", err
+		return "", nil, "", err
 	}
 	var m manifest
 	if err := json.Unmarshal(body, &m); err != nil {
-		return nil, "", fmt.Errorf("manifest %s: %w", digest, err)
+		return "", nil, "", fmt.Errorf("manifest %s: %w", reference, err)
 	}
 	m.size = int64(len(body))
 	// Only the body is covered by the digest, so the media type comes from
@@ -237,7 +254,7 @@ func (c *Client) fetchManifest(ctx context.Context, r Ref, digest string) (*mani
 			mt = MediaTypeOCIManifest
 		}
 	}
-	return &m, mt, nil
+	return digest, &m, mt, nil
 }
 
 // FetchBlob downloads the blob d names into a new file in dir, checking its
@@ -318,6 +335,10 @@ func (c *Client) get(ctx context.Context, r Ref, path, accept string) (*http.Res
 		if resp, err = do(); err != nil {
 			return nil, err
 		}
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		resp.Body.Close()
+		return nil, fmt.Errorf("GET %s: %w", u, ErrNotFound)
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()

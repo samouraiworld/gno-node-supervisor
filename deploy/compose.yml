@@ -1,6 +1,7 @@
 # A non-signing gno.land node run by gnosupervisor, as the container's main
 # process. Example for gnoland-1: replay from genesis across every upgrade the
-# ledger records.
+# ledger records, then follow the chain's tip and switch release at each halt
+# GovDAO votes (the release is verified against gnolang's signing identity).
 #
 #   GNOSUPERVISOR_IMAGE   the gnosupervisor image, pinned by digest in production
 #                         (image@sha256:...); a local build
@@ -29,11 +30,22 @@ services:
       - --log-format=json
       - --
       - --lazy
-    # No restart policy: restarts belong to the supervisor (--max-restarts).
-    restart: "no"
+    # gnoland's own restarts belong to the supervisor (--max-restarts). Docker
+    # restarts only the supervisor, which reads the release to run from the
+    # data volume (its state file and the node's height), never from the
+    # image, so a restart cannot bring an old gnoland back after a halt. A
+    # stop the operator must lift (exit code 3: a failed switch, a
+    # prepare-only halt) stays stopped after the capped retries.
+    restart: on-failure:5
     # Above the supervisor's --stop-timeout (60 s), so gnoland can flush its
     # state before Docker kills the container.
     stop_grace_period: 75s
+    # The supervisor and gnoland need no privilege: they write only to the
+    # two volumes (and /tmp).
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/tmp]
     volumes:
       - ${LEDGER:?set LEDGER}:/etc/gnosupervisor/upgrades.json:ro
       - ${GENESIS:?set GENESIS}:/etc/gnosupervisor/genesis.json:ro

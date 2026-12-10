@@ -1,0 +1,584 @@
+package supervisor
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gnolang/gno/gno.land/pkg/upgrades"
+	"golang.org/x/mod/semver"
+)
+
+// Release is a release resolved for a halt's version floor (source A): an
+// image digest whose signature was verified, and the signature bundle the
+// artifact store keeps to verify it again before each start.
+type Release struct {
+	Version string
+	Image   string // repository reference, without tag or digest
+	Digest  string
+	Bundle  []byte
+}
+
+// Releases resolves a version floor to a verified release. running is the
+// version the node runs now; a target that is not above it is refused.
+type Releases interface {
+	Resolve(ctx context.Context, floor, running string) (Release, error)
+}
+
+// live holds the state file and what reads and writes it while the node
+// runs: the param watcher and the preparation of the next release run
+// beside the child.
+type live struct {
+	c  *Config
+	mu sync.Mutex
+	st *State
+
+	// ctx is Run's: a preparation outlives the child it started beside.
+	ctx     context.Context
+	prepMu  sync.Mutex
+	prepKey string // "H/floor" being prepared
+	prepWG  sync.WaitGroup
+
+	// restartedAt is the halt the running release was restarted past (its
+	// floor met already), under mu: it is not scheduled again.
+	restartedAt int64
+}
+
+func prepKey(p Pending) string { return fmt.Sprintf("%d/%s", p.Height, p.Floor) }
+
+// preparing reports whether a background preparation for p runs.
+func (l *live) preparing(p Pending) bool {
+	l.prepMu.Lock()
+	defer l.prepMu.Unlock()
+	return l.prepKey == prepKey(p)
+}
+
+func (l *live) save() error { return l.st.Save(l.c.DataDir) }
+
+// update changes the state under the lock and saves it.
+func (l *live) update(f func(st *State) bool) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !f(l.st) {
+		return nil
+	}
+	return l.save()
+}
+
+func (l *live) pending() *Pending {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.st.Pending == nil {
+		return nil
+	}
+	p := *l.st.Pending
+	return &p
+}
+
+func (c *Config) alert(name string, args ...any) {
+	c.Log.Warn("alert: "+name, append([]any{"alert", name}, args...)...)
+}
+
+// meetsFloor is gnoland's startup rule (node_params.go meetsMinVersion) for
+// the release tags the supervisor deals in: vMAJOR.MINOR.PATCH[-PRE].
+func meetsFloor(version, floor string) bool {
+	if floor == "" {
+		return true
+	}
+	v, okV := upgrades.ParseVersion(version)
+	f, okF := upgrades.ParseVersion(floor)
+	if okV && okF {
+		return semver.Compare(v, f) >= 0
+	}
+	return version == floor
+}
+
+// observe records what the chain's halt params say while leg runs at
+// height h: a new halt, a changed one, or a cancelled one. It starts the
+// preparation of the release a new halt names.
+func (l *live) observe(leg Leg, h int64, p HaltParams) {
+	cur := l.pending()
+	// A halt the node sits at, first seen now (the supervisor started at
+	// the halt): schedule it as well, so it can be confirmed and crossed.
+	atHalt := p.Height > 0 && p.Floor != "" && p.Height >= leg.Range.From && p.Height >= h-1 && p.Height <= h
+	// A pending halt the params, read now, no longer schedule was cancelled
+	// (params set back to 0), moved or given another floor: the halt at a
+	// height keeps its params, so this holds whether the node is before
+	// the recorded height, at it or past it.
+	stale := cur != nil && (cur.Height != p.Height || cur.Floor != p.Floor)
+	switch {
+	case (p.Height == 0 || p.Height <= h) && !atHalt:
+		// No halt ahead.
+		switch {
+		case stale:
+			l.dropPending(*cur, "the params no longer schedule it")
+		case cur != nil && h > cur.Height+1:
+			// Crossed on the release that meets its floor.
+			_ = l.update(func(st *State) bool {
+				if st.Pending == nil || st.Pending.Height != cur.Height {
+					return false
+				}
+				st.Pending = nil
+				return true
+			})
+		}
+		return
+	case p.Floor != "" && meetsFloor(leg.Version, p.Floor):
+		// The running release meets the floor already (it ran before the
+		// vote, or the floor names it): the node halts at H all the same,
+		// and restarts on the same release after it.
+		l.mu.Lock()
+		restarted := l.restartedAt == p.Height
+		l.mu.Unlock()
+		if cur != nil && !stale || restarted {
+			return
+		}
+		np := Pending{Height: p.Height, Floor: p.Floor, Version: leg.Version, Ready: true, SeenAt: time.Now().UTC()}
+		if err := l.update(func(st *State) bool { st.Pending = &np; return true }); err != nil {
+			l.c.Log.Error("could not record the scheduled halt", "err", err)
+			return
+		}
+		l.c.alert("halt-scheduled", "halt_height", p.Height, "floor", p.Floor, "running", leg.Version,
+			"note", "the running release meets the floor: it restarts after the halt")
+		return
+	}
+	if cur != nil && cur.Height == p.Height && cur.Floor == p.Floor {
+		if !cur.Ready && p.Floor != "" {
+			l.prepare(leg.Version, *cur)
+		}
+		return
+	}
+	np := Pending{Height: p.Height, Floor: p.Floor, SeenAt: time.Now().UTC()}
+	if err := l.update(func(st *State) bool { st.Pending = &np; return true }); err != nil {
+		l.c.Log.Error("could not record the scheduled halt", "err", err)
+		return
+	}
+	if p.Floor == "" {
+		l.c.alert("halt-scheduled", "halt_height", p.Height, "floor", "", "note", "empty floor: a pause, the node will not be switched")
+		return
+	}
+	l.c.alert("halt-scheduled", "halt_height", p.Height, "floor", p.Floor, "running", leg.Version)
+	l.prepare(leg.Version, np)
+}
+
+// dropPending forgets the pending halt p, if it is still the one recorded.
+func (l *live) dropPending(p Pending, why string) {
+	dropped := false
+	if err := l.update(func(st *State) bool {
+		cur := st.Pending
+		if cur == nil || cur.Height != p.Height || cur.Floor != p.Floor {
+			return false
+		}
+		st.Pending, dropped = nil, true
+		return true
+	}); err != nil {
+		l.c.Log.Error("could not drop the cancelled halt", "err", err)
+		return
+	}
+	if dropped {
+		l.c.alert("halt-cancelled", "halt_height", p.Height, "floor", p.Floor, "note", why)
+	}
+}
+
+// confirm records that the node halted at the pending halt p: only a
+// confirmed halt is crossed without the operator.
+func (l *live) confirm(p Pending) error {
+	return l.update(func(st *State) bool {
+		cur := st.Pending
+		if cur == nil || cur.Height != p.Height || cur.Floor != p.Floor || cur.Confirmed {
+			return false
+		}
+		cur.Confirmed = true
+		return true
+	})
+}
+
+// sameRelease reports whether the pending halt p restarts the release leg
+// runs: a halt recorded while a release that meets its floor ran (ready,
+// with no image to pull), and the release that runs now meets it too.
+func sameRelease(leg Leg, p Pending) bool {
+	return p.Ready && p.Digest == "" && p.Floor != "" && meetsFloor(leg.Version, p.Floor)
+}
+
+// unconfirmed reports whether the pending halt p needs a confirmation it
+// does not have before it is crossed: a pause stops anyway, and the same
+// release can always restart.
+func (l *live) unconfirmed(leg Leg, p Pending) bool {
+	return p.Floor != "" && !p.Confirmed && !p.Approved && !sameRelease(leg, p)
+}
+
+// switchAt reports whether the state file records a switch at exactly h.
+func (l *live) switchAt(h int64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	sw, ok := l.st.SwitchFor(h)
+	return ok && sw.Height == h
+}
+
+// prepare resolves and pulls the release for p in the background, retrying
+// until it is ready, the halt changes, or ctx ends. One preparation runs at
+// a time.
+func (l *live) prepare(running string, p Pending) {
+	if l.c.Releases == nil {
+		l.c.alert("halt-not-ready", "halt_height", p.Height, "floor", p.Floor, "err", "no release source configured")
+		return
+	}
+	ctx := l.ctx
+	key := prepKey(p)
+	l.prepMu.Lock()
+	if l.prepKey == key {
+		l.prepMu.Unlock()
+		return
+	}
+	l.prepKey = key
+	l.prepMu.Unlock()
+
+	l.prepWG.Go(func() {
+		defer func() {
+			l.prepMu.Lock()
+			if l.prepKey == key {
+				l.prepKey = ""
+			}
+			l.prepMu.Unlock()
+		}()
+		for attempt := 1; ; attempt++ {
+			if cur := l.pending(); cur == nil || prepKey(*cur) != key {
+				return // the halt was cancelled or changed meanwhile
+			}
+			err := l.prepareOnce(ctx, running, p)
+			if err == nil || ctx.Err() != nil {
+				return
+			}
+			if errors.Is(err, errHaltChanged) {
+				return
+			}
+			wait := l.c.prepareBackoff(attempt)
+			l.c.alert("halt-not-ready", "halt_height", p.Height, "floor", p.Floor, "err", err, "retry_in", wait)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+		}
+	})
+}
+
+var errHaltChanged = errors.New("the scheduled halt changed")
+
+func (l *live) prepareOnce(ctx context.Context, running string, p Pending) error {
+	rel, err := l.c.Releases.Resolve(ctx, p.Floor, running)
+	if err != nil {
+		return err
+	}
+	leg := ReleaseLeg(Switch{Height: p.Height, Version: rel.Version, Image: rel.Image, Digest: rel.Digest})
+	leg.Bundle = rel.Bundle
+	if _, err := l.c.Artifacts.Prepare(ctx, leg); err != nil {
+		return err
+	}
+	changed := false
+	err = l.update(func(st *State) bool {
+		cur := st.Pending
+		if cur == nil || cur.Height != p.Height || cur.Floor != p.Floor {
+			changed = true
+			return false
+		}
+		cur.Version, cur.Image, cur.Digest, cur.Ready = rel.Version, rel.Image, rel.Digest, true
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	if changed {
+		return errHaltChanged
+	}
+	l.c.alert("halt-ready", "halt_height", p.Height, "version", rel.Version, "image", rel.Image, "digest", rel.Digest, "source", "A")
+	return nil
+}
+
+func (c *Config) prepareBackoff(attempt int) time.Duration {
+	d := c.BackoffMin
+	for i := 1; i < attempt && d < c.BackoffMax; i++ {
+		d *= 2
+	}
+	return min(d, c.BackoffMax)
+}
+
+// ReleaseLeg is the leg a live switch record runs: from the block after its
+// halt on, with no end the supervisor knows of.
+func ReleaseLeg(s Switch) Leg {
+	digest := s.Digest
+	return Leg{
+		Range:   upgrades.Range{From: s.Height + 1, Version: s.Version},
+		Version: s.Version,
+		Entry: upgrades.Entry{
+			Version: s.Version,
+			Image:   upgrades.Image{Ref: s.Image + ":" + s.Version, Digest: &digest},
+		},
+		Signed: true,
+	}
+}
+
+// resolveLeg returns the leg that runs block height+1: from the ledger for
+// the heights it covers, from the state file above the last halt the ledger
+// records. A ledger and a state file that disagree on a halt both record
+// stop the supervisor (spec 3.8).
+func (l *live) resolveLeg(height int64) (Leg, error) {
+	ledger, err := l.c.Plan.Resolve(height + 1)
+	if err != nil {
+		return Leg{}, err
+	}
+	l.mu.Lock()
+	sw, ok := l.st.SwitchFor(height)
+	last, _ := l.st.LastSwitch()
+	if s := l.st.Switching; s != nil && height >= s.Height && (!ok || s.Height > sw.Height) {
+		sw, ok = *s, true
+	}
+	l.mu.Unlock()
+	if last.Height > height {
+		// A switch is recorded only once the node has committed its halt:
+		// the data directory went back (restored, or damaged). Running the
+		// ledger's release here could cross that halt again to another
+		// digest; restores are milestone 4's.
+		return Leg{}, fmt.Errorf("the node's committed height %d is below the switch at %d the state file records: "+
+			"the data directory went back; stopping", height, last.Height)
+	}
+	if !ok {
+		return ledger, nil
+	}
+	ledgerHalt := ledger.Range.From - 1
+	agree := func() error {
+		if ledger.Range.Version != sw.Version && !contains(ledger.Range.Rolling, sw.Version) {
+			return fmt.Errorf("the ledger runs %s from block %d, the state file %s from block %d: they disagree; stopping",
+				ledger.Range.Version, ledger.Range.From, sw.Version, sw.Height+1)
+		}
+		if ledger.Version == sw.Version && *ledger.Entry.Image.Digest != sw.Digest {
+			return fmt.Errorf("the ledger pins %s at %s, the state file at %s: they disagree; stopping",
+				sw.Version, *ledger.Entry.Image.Digest, sw.Digest)
+		}
+		return nil
+	}
+	switch {
+	case ledgerHalt > sw.Height:
+		// The ledger now records a later halt: it covers this height.
+		return ledger, nil
+	case ledgerHalt == sw.Height:
+		if err := agree(); err != nil {
+			return Leg{}, err
+		}
+		// Keep the ledger's range: it may record the next halt.
+		leg := ReleaseLeg(sw)
+		leg.Range = ledger.Range
+		return leg, nil
+	case sw.Init && !ledger.Last():
+		// gnosupervisor init recorded the release at a height, not at a
+		// halt: a ledger that now records a later halt has caught up with
+		// the one the node crossed before init.
+		if err := agree(); err != nil {
+			return Leg{}, err
+		}
+		return ledger, nil
+	case !ledger.Last():
+		return Leg{}, fmt.Errorf("the state file records a switch at %d, but the ledger records no halt there and a later one at %d: they disagree; stopping",
+			sw.Height, ledger.Range.To)
+	}
+	return ReleaseLeg(sw), nil
+}
+
+func contains(s []string, v string) bool {
+	for _, x := range s {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// crossHalt handles a node stopped at or past the pending halt, before the
+// next start. It returns nil once the state holds the switch to make (the
+// next leg runs it), errContinue when the halt is a confirmed pause, or why
+// the node must stay stopped.
+func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
+	p := l.pending()
+	c := l.c
+	if p.Floor == "" {
+		if c.ContinueAfterHalt == p.Height {
+			c.Log.Info("pause confirmed by the operator; going on on the same release", "halt_height", p.Height)
+			return errContinue
+		}
+		c.alert("halt-pause", "halt_height", p.Height, "version", leg.Version)
+		if err := writeHaltMarker(c.DataDir, p.Height); err != nil {
+			return err
+		}
+		return fmt.Errorf("the chain paused at %d (halt with no version floor); run again with --continue-after-halt %d once the network resumes",
+			p.Height, p.Height)
+	}
+
+	if sameRelease(leg, *p) {
+		c.Log.Info("halt reached; the running release meets its floor: restarting it", "version", leg.Version, "halt_height", p.Height)
+		l.mu.Lock()
+		l.restartedAt = p.Height
+		l.mu.Unlock()
+		return errContinue
+	}
+	if c.Releases == nil {
+		return fmt.Errorf("the chain halted at %d for %s, and no release source is configured", p.Height, p.Floor)
+	}
+	// Make sure the release is in the cache and verified; at the halt, a
+	// node without it stays stopped while preparation is retried.
+	waiting := false
+	// A halt recorded for the release that ran then has no image: prepare
+	// one if the release that runs now does not meet the floor.
+	for attempt := 0; !p.Ready || p.Digest == ""; {
+		if l.preparing(*p) {
+			if !waiting {
+				c.alert("halt-not-ready", "halt_height", p.Height, "floor", p.Floor, "note", "the node stays stopped at the halt until its release is ready")
+				waiting = true
+			}
+			// A background preparation runs: wait for it rather than race it.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(c.PollInterval):
+			}
+			if p = l.pending(); p == nil {
+				return errContinue // the halt was dropped meanwhile; resolve again
+			}
+			continue
+		}
+		attempt++
+		err := l.prepareOnce(ctx, leg.Version, *p)
+		if err == nil {
+			p = l.pending()
+			break
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		wait := c.prepareBackoff(attempt)
+		c.alert("halt-not-ready", "halt_height", p.Height, "floor", p.Floor, "err", err, "retry_in", wait, "note", "the node stays stopped at the halt")
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+
+	if c.PrepareOnly && !p.Approved {
+		err := l.update(func(st *State) bool {
+			st.Stopped = &Stop{Reason: StopHaltReadyManual, Height: p.Height, At: time.Now().UTC(),
+				Detail: fmt.Sprintf("prepare-only: %s@%s is ready; run gnosupervisor switch to start it", p.Version, p.Digest)}
+			return true
+		})
+		if err != nil {
+			return err
+		}
+		c.alert("halt-ready-manual", "halt_height", p.Height, "version", p.Version, "digest", p.Digest)
+		return l.stoppedError()
+	}
+
+	// Startup gates, as gnoland checks them (checkNodeStartupParams): the
+	// new release meets the floor and the node has committed the halt.
+	if !meetsFloor(p.Version, p.Floor) {
+		return fmt.Errorf("release %s does not meet the floor %s", p.Version, p.Floor)
+	}
+	if c.CheckConfig != nil {
+		if err := c.CheckConfig(); err != nil {
+			return err
+		}
+	}
+	if p.Digest == "" {
+		return fmt.Errorf("release %s for the halt at %d has no digest; stopping", p.Version, p.Height)
+	}
+	sw := Switch{Height: p.Height, From: leg.Version, Version: p.Version, Image: p.Image, Digest: p.Digest, At: time.Now().UTC()}
+	if err := l.update(func(st *State) bool { st.Switching, st.Pending = &sw, nil; return true }); err != nil {
+		return err
+	}
+	c.alert("switching", "halt_height", sw.Height, "from", sw.From, "to", sw.Version, "digest", sw.Digest)
+	return nil
+}
+
+var errContinue = errors.New("continue")
+
+// started confirms a switch: the new release runs, reports its version,
+// and answers RPC. The switch becomes a record of the state file.
+func (l *live) started(leg Leg) error {
+	var sw Switch
+	err := l.update(func(st *State) bool {
+		if st.Switching == nil || st.Switching.Version != leg.Version {
+			return false
+		}
+		sw = *st.Switching
+		st.Switches = append(st.Switches, sw)
+		st.Switching = nil
+		return true
+	})
+	if err == nil && sw.Version != "" {
+		l.c.alert("switch-started", "halt_height", sw.Height, "version", sw.Version, "digest", sw.Digest)
+	}
+	return err
+}
+
+func (l *live) switching() *Switch {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.st.Switching == nil {
+		return nil
+	}
+	s := *l.st.Switching
+	return &s
+}
+
+func (l *live) stoppedError() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.st.Stopped
+	return fmt.Errorf("%w: %s at height %d: %s", ErrStopped, s.Reason, s.Height, s.Detail)
+}
+
+// stop records a sticky stop and returns it as an error.
+func (l *live) stop(reason string, height int64, detail string) error {
+	if err := l.update(func(st *State) bool {
+		st.Stopped = &Stop{Reason: reason, Height: height, Detail: detail, At: time.Now().UTC()}
+		return true
+	}); err != nil {
+		return err
+	}
+	l.c.alert(reason, "height", height, "detail", detail)
+	return l.stoppedError()
+}
+
+// versionLabel trims build metadata for comparisons with a node's report.
+func versionLabel(v string) string {
+	v, _, _ = strings.Cut(v, "+")
+	return v
+}
+
+// scheduledAt reports whether h is the halt the state file has pending,
+// within leg.
+func (l *live) scheduledAt(leg Leg, h int64) bool {
+	p := l.pending()
+	return p != nil && p.Height == h && leg.Range.From <= h
+}
+
+// justSwitched returns the switch that leg runs if it is not done yet: the
+// node has not committed two blocks past the halt. A release that fails
+// then cannot fall back (spec 3.5).
+func (l *live) justSwitched(leg Leg, height int64) (Switch, bool) {
+	if !leg.Signed {
+		return Switch{}, false
+	}
+	if sw := l.switching(); sw != nil && sw.Version == leg.Version {
+		return *sw, true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	sw, ok := l.st.LastSwitch()
+	// An init record is not a halt: no release refuses to run below it.
+	if ok && !sw.Init && sw.Version == leg.Version && sw.Height == leg.Range.From-1 && height < sw.Height+2 {
+		return sw, true
+	}
+	return Switch{}, false
+}

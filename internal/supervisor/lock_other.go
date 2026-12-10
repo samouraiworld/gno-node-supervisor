@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"syscall"
 )
 
 // LockFile is the file the supervisor locks inside the data directory.
@@ -23,3 +24,9 @@ func lockPath(context.Context, string) (*os.File, error) {
 func checkPrivateDir(string) error {
 	return errors.New("the supervisor runs on unix systems only")
 }
+
+func checkPrivateFile(string) error {
+	return errors.New("the supervisor runs on unix systems only")
+}
+
+func signalGroup(p *os.Process, sig syscall.Signal) error { return p.Signal(sig) }

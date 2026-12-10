@@ -28,6 +28,15 @@ func Lock(dataDir string) (*os.File, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
 	}
+	// The data directory holds the state file, which decides what runs:
+	// no one else may write in it (spec 5.3).
+	resolved, err := filepath.EvalSymlinks(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPrivateDir(resolved); err != nil {
+		return nil, fmt.Errorf("data directory: %w", err)
+	}
 	path := filepath.Join(dataDir, LockFile)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -82,9 +91,37 @@ func checkPrivateDir(dir string) error {
 	case !fi.IsDir():
 		return fmt.Errorf("%s is not a directory", dir)
 	case fi.Mode().Perm()&0o022 != 0:
-		return fmt.Errorf("%s is writable by group or others (%v); the supervisor runs what it holds", dir, fi.Mode().Perm())
+		return fmt.Errorf("%s is writable by group or others (%v); the supervisor runs what it holds (chmod go-w %s)", dir, fi.Mode().Perm(), dir)
 	case !ok || int(st.Uid) != os.Geteuid():
 		return fmt.Errorf("%s is not owned by this user; the supervisor runs what it holds", dir)
+	}
+	return nil
+}
+
+// checkPrivateFile refuses a regular file someone else could have written:
+// it must be owned by this user and writable by no one else.
+func checkPrivateFile(path string) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	switch {
+	case !fi.Mode().IsRegular():
+		return fmt.Errorf("%s is not a regular file", path)
+	case fi.Mode().Perm()&0o022 != 0:
+		return fmt.Errorf("%s is writable by group or others (%v)", path, fi.Mode().Perm())
+	case !ok || int(st.Uid) != os.Geteuid():
+		return fmt.Errorf("%s is not owned by this user", path)
+	}
+	return nil
+}
+
+// signalGroup signals the child's process group (see childAttrs), so that
+// processes gnoland may start stop with it.
+func signalGroup(p *os.Process, sig syscall.Signal) error {
+	if err := syscall.Kill(-p.Pid, sig); err != nil {
+		return p.Signal(sig)
 	}
 	return nil
 }

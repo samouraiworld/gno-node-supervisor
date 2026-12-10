@@ -233,3 +233,44 @@ func TestApplyLayerUnsupportedMediaType(t *testing.T) {
 	err := oci.ApplyLayer(t.TempDir(), layer, "application/vnd.oci.image.layer.v1.tar+zstd", keepAll)
 	assert.ErrorContains(t, err, "unsupported layer media type")
 }
+
+func TestResolveTagAndSignatureBundles(t *testing.T) {
+	t.Parallel()
+	reg := ocitest.New(t)
+	c := newClient(reg)
+	ctx := context.Background()
+	ref, err := oci.ParseRef("ghcr.io/gnolang/gno/gnoland")
+	require.NoError(t, err)
+
+	d := reg.PushImage(t, []string{"linux/amd64"}, ocitest.Layer(t, ocitest.File{Name: "a", Body: "a"}))
+	reg.Tag("v1.3.0", d)
+	got, err := c.ResolveTag(ctx, ref, "v1.3.0")
+	require.NoError(t, err)
+	assert.Equal(t, d, got)
+	_, err = c.ResolveTag(ctx, ref, "v9.9.9")
+	require.ErrorIs(t, err, oci.ErrNotFound)
+	_, err = c.ResolveTag(ctx, ref, "../x")
+	require.Error(t, err)
+
+	bundles, err := c.SignatureBundles(ctx, ref, d)
+	require.NoError(t, err)
+	assert.Empty(t, bundles, "unsigned")
+
+	reg.AttachBundle(t, d, []byte(`{"n":1}`))
+	reg.AttachBundle(t, d, []byte(`{"n":2}`))
+	other := reg.PushImage(t, []string{"linux/arm64"}, ocitest.Layer(t, ocitest.File{Name: "b", Body: "b"}))
+	reg.AttachBundle(t, other, []byte(`{"n":3}`))
+	bundles, err = c.SignatureBundles(ctx, ref, d)
+	require.NoError(t, err)
+	assert.Equal(t, [][]byte{[]byte(`{"n":1}`), []byte(`{"n":2}`)}, bundles, "both retries, not the other image's")
+
+	// A referrer whose bundle was altered in the registry is refused.
+	reg.Tamper = func(path string, _ int, body []byte) []byte {
+		if strings.HasSuffix(path, ocitest.Digest([]byte(`{"n":1}`))) {
+			return []byte(`{"n":9}`)
+		}
+		return body
+	}
+	_, err = c.SignatureBundles(ctx, ref, d)
+	require.Error(t, err)
+}

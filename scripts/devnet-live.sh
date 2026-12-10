@@ -1,0 +1,541 @@
+#!/usr/bin/env bash
+# Devnet acceptance of gnosupervisor's live halt switch (milestone 2): a local
+# single-validator chain "dev" whose only node, A, runs under the supervisor
+# from an early height. A GovDAO proposal halts the chain at H with a version
+# floor; the supervisor resolves the floor's image tag on a local registry,
+# verifies its Sigstore signature against a test CA, pulls it, and switches A
+# to it at H.
+#
+# Usage: devnet-live.sh <command>
+#   setup       build gnoland OLD/NEW + gnokey (devchain.sh build), gnosupervisor
+#               and testsign; start a local registry; build and push the release
+#               images OLD and NEW; create the test CA and release policy
+#   run <S>     run scenario S on a fresh chain, then stop it (KEEP=1 keeps it):
+#                 A  voted halt with floor NEW: switch to NEW, the chain goes on
+#                 B  halt with an empty floor (a pause): no switch, halt marker;
+#                    then --continue-after-halt H resumes on OLD
+#                 C  RPC on a unix socket: the halt params cannot be read; no
+#                    switch at H, the node stays halted
+#                 D  supervisor SIGKILLed mid-switch (KILL_AT=child: once the NEW
+#                    child runs, the default; KILL_AT=idle: when it stops OLD);
+#                    gnoland dies with it; a restarted supervisor completes it
+#                 E  NEW signed by a wrong identity: halt-not-ready, no switch at
+#                    H; then signed correctly: the switch happens
+#   status      supervisor state file, node A height and version
+#   down        stop the supervisor and node A this script started
+#   rm-registry remove the registry container and the release images
+#
+# Environment: GNOROOT (required by setup: a gno checkout at the commit go.mod
+# pins), LIVE_DIR (default: gnosupervisor-live-<uid> in $TMPDIR), REGISTRY_PORT
+# (5047), REGISTRY_NAME (container name, gnosupervisor-live-registry),
+# OLD_VERSION (v9.0.0), NEW_VERSION (v9.1.0), A_RPC/A_P2P (46657/46656),
+# SUPERVISOR_BIN (another gnosupervisor binary to run, default the one setup builds),
+# HALT_OFFSET (25). Linux only; needs docker (registry and image builds only:
+# the supervisor itself pulls over the registry HTTP API), curl and jq.
+#
+# Release images are pushed as 127.0.0.1:$REGISTRY_PORT/gnolang/gno/gnoland:<v>
+# and hold what gnolang's Dockerfile.release puts in theirs: /usr/bin/gnoland
+# and /gnoroot/{examples,gnovm/stdlibs,gnovm/tests/stdlibs,gno.land/genesis}.
+# The supervisor maps ghcr.io to the registry with --registry.
+set -euo pipefail
+[ "$(uname -s)" = Linux ] || { echo "error: devnet-live.sh runs on Linux only" >&2; exit 1; }
+
+SCRIPTS=$(cd "$(dirname "$0")" && pwd)
+REPO=$(dirname "$SCRIPTS")
+GNOROOT="${GNOROOT:-}"
+R="${LIVE_DIR:-${TMPDIR:-/tmp}/gnosupervisor-live-$(id -u)}"
+if [ -e "$R" ] && { [ -L "$R" ] || [ ! -O "$R" ]; }; then
+	echo "error: $R is a symlink or is not owned by $(id -un)" >&2
+	exit 1
+fi
+mkdir -p -m 700 "$R"
+DEVCHAIN_DIR="$R/devchain"
+BIN="$DEVCHAIN_DIR/bin" # gnoland-OLD, gnoland-NEW, gnokey (devchain.sh build)
+TOOLS="$R/bin"          # gnosupervisor, testsign
+SUPERVISOR="${SUPERVISOR_BIN:-$TOOLS/gnosupervisor}"
+CA="$R/ca"              # test CA, trusted_root.json, policy.json
+RUN="$R/run"            # one scenario's chain; removed by the next run
+OLD="${OLD_VERSION:-v9.0.0}"
+NEW="${NEW_VERSION:-v9.1.0}"
+CHAIN_ID=dev # r/gov/dao/init/v0 only works on chain "dev"
+A_RPC="${A_RPC:-46657}" A_P2P="${A_P2P:-46656}"
+HALT_OFFSET="${HALT_OFFSET:-25}"
+REGISTRY_PORT="${REGISTRY_PORT:-5047}"
+REGISTRY_NAME="${REGISTRY_NAME:-gnosupervisor-live-registry}"
+REG="http://127.0.0.1:$REGISTRY_PORT"
+REPO_PATH=gnolang/gno/gnoland
+IMAGE="127.0.0.1:$REGISTRY_PORT/$REPO_PATH"
+TEST1_ADDR=g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5
+# Public test mnemonic shipped in the repo (gno.land/pkg/integration/node_testing.go).
+TEST1_MNEMONIC="source bonus chronic canvas draft south burst lottery vacant surface solve popular case indicate oppose farm nothing bullet exhibit title speed wink action roast"
+WRONG_SUBJECT="https://github.com/someone/fork/.github/workflows/release-docker.yml@refs/tags/{version}"
+
+A_DIR="$RUN/nodeA" GENESIS="$RUN/genesis.json" KEYS="$RUN/gnokey-home" LOGS="$RUN/logs"
+SUPLOG="$LOGS/supervisor.log"
+SOCK="$RUN/rpc.sock" # scenario C
+SUP_ARGS=()          # extra supervisor flags for the next sup_start
+
+log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+need_gnoroot() {
+	[ -n "$GNOROOT" ] && [ -f "$GNOROOT/misc/govdao-scripts/set-halt.sh" ] ||
+		die "set GNOROOT to a gno checkout (github.com/gnolang/gno)"
+	GNOROOT=$(cd "$GNOROOT" && pwd)
+	export GNOROOT
+}
+
+# ---------------------------------------------------------------- setup
+cmd_setup() {
+	need_gnoroot
+	DEVCHAIN_DIR="$DEVCHAIN_DIR" OLD_VERSION="$OLD" NEW_VERSION="$NEW" "$SCRIPTS/devchain.sh" build
+	mkdir -p "$TOOLS"
+	(cd "$REPO" && go build -o "$TOOLS/gnosupervisor" ./cmd/gnosupervisor &&
+		go build -o "$TOOLS/testsign" ./scripts/testsign)
+
+	if [ -z "$(docker ps -q --filter "name=^${REGISTRY_NAME}$")" ]; then
+		docker rm -f "$REGISTRY_NAME" >/dev/null 2>&1 || true
+		docker run -d --name "$REGISTRY_NAME" -p "127.0.0.1:$REGISTRY_PORT:5000" registry:2 >/dev/null
+		log "registry $REGISTRY_NAME on $REG"
+	fi
+	for _ in $(seq 30); do curl -fsS "$REG/v2/" >/dev/null 2>&1 && break; sleep 1; done
+
+	# One build context: the gnoroot subset release images carry, and the
+	# binaries. FROM scratch: gnoland is static (CGO_ENABLED=0).
+	local ctx="$R/image-context" v
+	rm -rf "$ctx"
+	mkdir -p "$ctx/gnoroot/gnovm/tests" "$ctx/gnoroot/gno.land/genesis"
+	cp -r "$GNOROOT/examples" "$ctx/gnoroot/"
+	cp -r "$GNOROOT/gnovm/stdlibs" "$ctx/gnoroot/gnovm/"
+	cp -r "$GNOROOT/gnovm/tests/stdlibs" "$ctx/gnoroot/gnovm/tests/"
+	cp "$GNOROOT/gno.land/genesis/genesis_balances.txt" "$GNOROOT/gno.land/genesis/genesis_txs.jsonl" \
+		"$ctx/gnoroot/gno.land/genesis/"
+	cat >"$ctx/Dockerfile" <<'EOF'
+FROM scratch
+ARG VERSION
+COPY gnoland-${VERSION} /usr/bin/gnoland
+COPY gnoroot/ /gnoroot/
+ENTRYPOINT ["/usr/bin/gnoland"]
+EOF
+	for v in "$OLD" "$NEW"; do
+		cp "$BIN/gnoland-$v" "$ctx/"
+		docker build -q --platform linux/amd64 --build-arg "VERSION=$v" -t "$IMAGE:$v" "$ctx" >/dev/null
+		docker push -q "$IMAGE:$v" >/dev/null
+		log "pushed $IMAGE:$v $(digest_of "$v")"
+	done
+
+	[ -f "$CA/policy.json" ] || "$TOOLS/testsign" ca --dir "$CA" --chain-id "$CHAIN_ID" >/dev/null
+	log "release policy $CA/policy.json"
+}
+
+digest_of() { # digest_of TAG -> the manifest digest the registry serves for it
+	curl -fsSI \
+		-H "Accept: application/vnd.oci.image.index.v1+json" \
+		-H "Accept: application/vnd.oci.image.manifest.v1+json" \
+		-H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" \
+		-H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
+		"$REG/v2/$REPO_PATH/manifests/$1" | tr -d '\r' | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: //p'
+}
+
+sign() { # sign VERSION [--identity-subject URI] [--replace]
+	"$TOOLS/testsign" sign --dir "$CA" --registry "$REG" --repo "$REPO_PATH" --tag "$@" >&2
+}
+
+# ---------------------------------------------------------------- helpers
+port_free() { ! ss -ltnH "sport = :$1" | grep -q .; }
+
+status_json() { # the node's /status, over TCP or, in scenario C, the socket
+	if [ -S "$SOCK" ]; then
+		curl -fsS --max-time 2 --unix-socket "$SOCK" http://localhost/status 2>/dev/null
+	else
+		curl -fsS --max-time 2 "http://127.0.0.1:$A_RPC/status" 2>/dev/null
+	fi
+}
+height() { status_json | jq -r '.result.sync_info.latest_block_height' 2>/dev/null || true; }
+# The release version is build_version (tm2/pkg/version.Version, set by the
+# release build); node_info.version is tm2's protocol version, the same in
+# every release.
+node_version() { status_json | jq -r '.result.build_version' 2>/dev/null || true; }
+
+wait_height() { # wait_height TARGET TIMEOUT
+	local i h
+	for ((i = 0; i < $2; i++)); do
+		h=$(height)
+		[ -n "$h" ] && [ "$h" -ge "$1" ] && return 0
+		sleep 1
+	done
+	return 1
+}
+
+wait_log() { # wait_log ERE TIMEOUT -> succeeds once the supervisor log matches
+	local i
+	for ((i = 0; i < $2 * 10; i++)); do
+		grep -qE "$1" "$SUPLOG" 2>/dev/null && return 0
+		# The supervisor exited: the line will not come.
+		kill -0 "${SUP_PID:-0}" 2>/dev/null || { grep -qE "$1" "$SUPLOG" 2>/dev/null; return; }
+		sleep 0.1
+	done
+	return 1
+}
+
+# Signal lines of the supervisor log: alerts, switch steps, errors, warnings.
+show_log() {
+	# The supervisor's own lines (slog, component=gnosupervisor), its exit
+	# error (a line that starts with a letter: gnoland's lines start with a
+	# date), and the script's start markers.
+	grep -E '(component=gnosupervisor|^-- |^[a-z])' "$SUPLOG" | grep -vE 'release policy from|^(github\.com|runtime|panic|goroutine|main\.)' |
+		sed -E 's/^time=[^ ]+ //; s/ component=gnosupervisor//' | cut -c1-400 >&2 || true
+}
+
+init_node() {
+	local g="$BIN/gnoland-$OLD" c=(--config-path "$A_DIR/config/config.toml")
+	mkdir -p "$A_DIR"
+	"$g" config init "${c[@]}" >/dev/null
+	"$g" secrets init --data-dir "$A_DIR/secrets" >/dev/null
+	"$g" config set "${c[@]}" rpc.laddr "tcp://127.0.0.1:$A_RPC" >/dev/null
+	"$g" config set "${c[@]}" p2p.laddr "tcp://127.0.0.1:$A_P2P" >/dev/null
+	"$g" config set "${c[@]}" p2p.pex false >/dev/null
+	"$g" config set "${c[@]}" consensus.timeout_commit 1s >/dev/null
+}
+
+proc_is() { # proc_is PID PREFIX: PID runs a binary whose path starts with PREFIX
+	kill -0 "$1" 2>/dev/null && tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null | grep -q "^$2"
+}
+
+stop_pid() { # stop_pid NAME PREFIX
+	local f="$RUN/$1.pid" pid i
+	[ -f "$f" ] || return 0
+	pid=$(cat "$f")
+	if proc_is "$pid" "$2"; then
+		kill -TERM "$pid"
+		for ((i = 0; i < 70; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+		kill -0 "$pid" 2>/dev/null && kill -KILL "$pid"
+		log "stopped $1 (pid $pid)"
+	fi
+	rm -f "$f"
+}
+
+gk() { GNOHOME="$KEYS" "$BIN/gnokey" "$@"; }
+
+tx() { # tx <maketx args...>; empty password on stdin
+	echo "" | GNOHOME="$KEYS" "$BIN/gnokey" maketx "$1" -insecure-password-stdin \
+		-gas-fee 10000000ugnot -gas-wanted 100000000 -broadcast \
+		-chainid "$CHAIN_ID" -remote "tcp://127.0.0.1:$A_RPC" "${@:2}"
+}
+
+qparam() { gk query "params/$1" -remote "tcp://127.0.0.1:$A_RPC" 2>/dev/null | sed -n 's/^data: //p'; }
+
+# ---------------------------------------------------------------- chain
+# chain_up: a fresh chain. Node A runs OLD natively with --lazy just long
+# enough to write the genesis and make test1 the GovDAO member, then stops;
+# the ledger pins OLD's image digest.
+chain_up() {
+	[ -x "$SUPERVISOR" ] && [ -f "$CA/policy.json" ] || die "run '$0 setup' first"
+	[ -n "$(digest_of "$OLD")" ] || die "$IMAGE:$OLD is not in the registry; run '$0 setup'"
+	cmd_down
+	for p in "$A_RPC" "$A_P2P"; do port_free "$p" || die "port $p busy"; done
+	rm -rf "$RUN"
+	mkdir -p "$RUN" "$LOGS"
+
+	printf '%s\n\n\n' "$TEST1_MNEMONIC" | gk add test1 -recover -insecure-password-stdin >/dev/null 2>&1
+	# set-halt.sh calls a bare `gnokey maketx run ...` that prompts on a TTY.
+	mkdir -p "$RUN/shim"
+	cat >"$RUN/shim/gnokey" <<EOF
+#!/usr/bin/env bash
+if [ "\$1" = maketx ]; then
+  sub=\$2; shift 2
+  echo "" | GNOHOME="$KEYS" exec "$BIN/gnokey" maketx "\$sub" -insecure-password-stdin "\$@"
+  exit \$?
+fi
+GNOHOME="$KEYS" exec "$BIN/gnokey" "\$@"
+EOF
+	chmod +x "$RUN/shim/gnokey"
+
+	init_node
+	"$BIN/gnoland-$OLD" start --data-dir "$A_DIR" --genesis "$GENESIS" --chainid "$CHAIN_ID" \
+		--gnoroot-dir "$GNOROOT" --skip-genesis-sig-verification --log-level info --lazy \
+		>>"$LOGS/nodeA-native.log" 2>&1 &
+	echo $! >"$RUN/nodeA.pid"
+	wait_height 2 300 || die "node A produces no blocks; see $LOGS/nodeA-native.log"
+
+	cat >"$RUN/init_govdao.gno" <<EOF
+package main
+
+import dao "gno.land/r/gov/dao/init/v0"
+
+func main(cur realm) {
+	dao.InitWithUsers(cross(cur), "$TEST1_ADDR")
+}
+EOF
+	tx run test1 "$RUN/init_govdao.gno" >"$LOGS/tx-init.log" 2>&1 || { cat "$LOGS/tx-init.log"; die "InitWithUsers failed"; }
+	log "chain up (native $OLD), GovDAO = test1, height $(height)"
+}
+
+stop_native() { stop_pid nodeA "$BIN/gnoland-"; }
+
+write_ledger() {
+	"$TOOLS/testsign" ledger --out "$RUN/upgrades.json" --genesis "$GENESIS" --chain-id "$CHAIN_ID" \
+		--version "$OLD" --image-digest "$(digest_of "$OLD")" --binary "$BIN/gnoland-$OLD" >/dev/null
+	log "ledger: genesis release $OLD@$(digest_of "$OLD")"
+}
+
+# sup_start: node A under the supervisor, on the data dir chain_up made.
+sup_start() {
+	echo "-- supervisor start ${SUP_ARGS[*]:-} ----" >>"$SUPLOG"
+	"$SUPERVISOR" run --ledger "$RUN/upgrades.json" --genesis "$GENESIS" \
+		--data-dir "$A_DIR" --cache-dir "$RUN/cache" --registry "$REG" \
+		--release-policy "$CA/policy.json" --poll-interval 1s --halt-confirm-after 10s \
+		"${SUP_ARGS[@]}" -- --chainid "$CHAIN_ID" --skip-genesis-sig-verification --log-level info \
+		>>"$SUPLOG" 2>&1 &
+	SUP_PID=$!
+	echo "$SUP_PID" >"$RUN/supervisor.pid"
+	log "supervisor pid=$SUP_PID log=$SUPLOG"
+}
+
+sup_stop() { stop_pid supervisor "$SUPERVISOR"; }
+
+sup_exit() { # sup_exit TIMEOUT -> sets SUP_CODE: the exit code, or "running"
+	local i
+	SUP_CODE=running
+	for ((i = 0; i < $1; i++)); do
+		if ! kill -0 "$SUP_PID" 2>/dev/null; then
+			SUP_CODE=0
+			wait "$SUP_PID" || SUP_CODE=$?
+			return
+		fi
+		sleep 1
+	done
+}
+
+# propose_halt H FLOOR: create the halt proposal (set-halt.sh, or by hand for
+# an empty floor, which set-halt.sh refuses), vote YES, execute.
+propose_halt() {
+	local H=$1 floor=$2
+	if [ -n "$floor" ]; then
+		PATH="$RUN/shim:$PATH" GNOKEY_NAME=test1 CHAIN_ID="$CHAIN_ID" \
+			REMOTE="127.0.0.1:$A_RPC" GAS_WANTED=100000000 GAS_FEE=10000000ugnot \
+			"$GNOROOT/misc/govdao-scripts/set-halt.sh" "$H" "$floor" >"$LOGS/tx-set-halt.log" 2>&1 ||
+			{ cat "$LOGS/tx-set-halt.log"; die "set-halt.sh failed"; }
+	else
+		# The realm accepts an empty floor: a pause, nodes restart on the
+		# same release.
+		cat >"$RUN/set_pause.gno" <<EOF
+package main
+
+import (
+	"gno.land/r/gov/dao"
+	"gno.land/r/sys/params"
+)
+
+func main(cur realm) {
+	req := params.NewSetHaltRequest(cross(cur), $H, "")
+	dao.MustCreateProposal(cross(cur), req)
+}
+EOF
+		tx run test1 "$RUN/set_pause.gno" >"$LOGS/tx-set-halt.log" 2>&1 ||
+			{ cat "$LOGS/tx-set-halt.log"; die "pause proposal failed"; }
+	fi
+	# InitWithUsers installs a fresh GovDAO instance, so this is proposal 0.
+	tx call -pkgpath gno.land/r/gov/dao -func MustVoteOnProposalSimple -args 0 -args YES test1 \
+		>"$LOGS/tx-vote.log" 2>&1 || { cat "$LOGS/tx-vote.log"; die "vote failed"; }
+	tx call -pkgpath gno.land/r/gov/dao -func ExecuteProposal -args 0 test1 \
+		>"$LOGS/tx-exec.log" 2>&1 || { cat "$LOGS/tx-exec.log"; die "execute failed"; }
+	log "halt proposal executed at height $(height): halt_height=$(qparam node:p:halt_height) halt_min_version=$(qparam node:p:halt_min_version)"
+}
+
+# halted_at H SECONDS: the node reached H and has not moved for SECONDS.
+halted_at() {
+	wait_height "$1" $((HALT_OFFSET * 5 + 60)) || return 1
+	local last="" same=0 h
+	while [ $same -lt "$2" ]; do
+		sleep 1
+		h=$(height)
+		if [ "$h" = "$last" ]; then same=$((same + 1)); else same=0; last=$h; fi
+	done
+	[ "$last" = "$1" ]
+}
+
+state() { "$SUPERVISOR" status --data-dir "$A_DIR" 2>&1 || true; }
+
+pass() { log "PASS scenario $SCENARIO: $*"; }
+fail() { show_log; log "FAIL scenario $SCENARIO: $*"; exit 1; }
+
+# Common start: chain, ledger, supervisor on OLD, then the halt proposal.
+# Prints H.
+start_supervised_and_halt() { # FLOOR
+	chain_up
+	local h0
+	h0=$(height)
+	stop_native
+	write_ledger
+	sup_start
+	wait_height $((h0 + 2)) 120 || fail "node A does not run under the supervisor"
+	[ "$(node_version)" = "$OLD" ] || fail "node A runs $(node_version), not $OLD"
+	H=$(($(height) + HALT_OFFSET))
+	echo "$H" >"$RUN/halt_height"
+	propose_halt "$H" "$1"
+}
+
+# A switch is complete: the node runs NEW past H+10, the state file records it.
+check_switched() {
+	wait_height $((H + 10)) 180 || fail "the chain did not pass H+10=$((H + 10)) (height $(height))"
+	local v d
+	v=$(node_version)
+	[ "$v" = "$NEW" ] || fail "build_version is $v, not $NEW"
+	d=$(digest_of "$NEW")
+	state | grep -q "$d" || fail "the state file does not record $NEW@$d"
+	log "node A at height $(height) on $v; state file:"
+	state | sed 's/^/    /' >&2
+}
+
+# ---------------------------------------------------------------- scenarios
+scenario_A() {
+	sign "$NEW" --replace
+	start_supervised_and_halt "$NEW"
+	wait_log 'alert=halt-ready' $((HALT_OFFSET + 30)) || fail "no halt-ready"
+	local hr
+	hr=$(height)
+	[ "$hr" -lt "$H" ] || fail "halt-ready only at height $hr, H=$H"
+	log "halt-ready at height $hr < H=$H"
+	wait_log 'alert=switch-done' $((HALT_OFFSET * 3 + 120)) || fail "no switch-done"
+	check_switched
+	pass "switched to $NEW at H=$H"
+}
+
+scenario_B() {
+	start_supervised_and_halt ""
+	wait_log 'alert=halt-pause' $((HALT_OFFSET * 3 + 60)) || fail "no halt-pause"
+	[ "$(cat "$A_DIR/gnosupervisor.halt" 2>/dev/null)" = "$H" ] || fail "no halt marker at $H"
+	halted_at "$H" 5 || fail "node A did not stay at H=$H (height $(height))"
+	grep -qE 'alert=switching' "$SUPLOG" && fail "the supervisor switched at a pause"
+	log "paused at H=$H, marker $(cat "$A_DIR/gnosupervisor.halt"), version $(node_version); state:"
+	state | sed 's/^/    /' >&2
+	sup_stop
+	# Without the confirmation, a restart refuses to go on.
+	sup_start
+	sup_exit 60
+	log "restart without --continue-after-halt: exit code $SUP_CODE: $(tail -1 "$SUPLOG" | cut -c1-200)"
+	[ "$SUP_CODE" != running ] && [ "$SUP_CODE" != 0 ] || fail "the supervisor went on past the pause unconfirmed"
+	SUP_ARGS=(--continue-after-halt "$H")
+	sup_start
+	wait_height $((H + 5)) 120 || fail "the chain did not resume after H=$H"
+	[ "$(node_version)" = "$OLD" ] || fail "resumed on $(node_version), not $OLD"
+	[ ! -e "$A_DIR/gnosupervisor.halt" ] || fail "the halt marker is still there"
+	pass "pause at H=$H, resumed on $OLD at height $(height)"
+}
+
+scenario_C() {
+	sign "$NEW" --replace
+	chain_up
+	# The proposal is made while the RPC still listens on TCP; the node then
+	# runs under the supervisor with its RPC on a unix socket only.
+	H=$(($(height) + HALT_OFFSET + 20))
+	echo "$H" >"$RUN/halt_height"
+	propose_halt "$H" "$NEW"
+	stop_native
+	"$BIN/gnoland-$OLD" config set --config-path "$A_DIR/config/config.toml" rpc.laddr "unix://$SOCK" >/dev/null
+	write_ledger
+	sup_start
+	for _ in $(seq 60); do [ -S "$SOCK" ] && break; sleep 1; done
+	[ -S "$SOCK" ] || fail "no RPC socket"
+	halted_at "$H" 25 || fail "node A did not stop at H=$H (height $(height))"
+	kill -0 "$SUP_PID" || fail "the supervisor exited"
+	grep -qE 'alert=switching' "$SUPLOG" && fail "the supervisor switched without reading the params"
+	log "node A halted at H=$H on $(node_version), supervisor still up; state:"
+	state | sed 's/^/    /' >&2
+	pass "no switch without readable params"
+}
+
+scenario_D() {
+	sign "$NEW" --replace
+	start_supervised_and_halt "$NEW"
+	local pat='alert=switching' child=""
+	[ "${KILL_AT:-child}" = idle ] && pat='idle at the scheduled halt'
+	wait_log "$pat" $((HALT_OFFSET * 3 + 120)) || fail "never saw '$pat'"
+	if [ "${KILL_AT:-child}" = child ]; then
+		# Wait for the new child, so that only Pdeathsig can stop it.
+		for _ in $(seq 100); do
+			child=$(pgrep -P "$SUP_PID" | head -1 || true)
+			[ -n "$child" ] && proc_is "$child" "$RUN/cache" && break
+			child=""
+			sleep 0.1
+		done
+	else
+		child=$(pgrep -P "$SUP_PID" | head -1 || true)
+	fi
+	local cmdline=""
+	[ -n "$child" ] && cmdline=$(tr '\0' ' ' <"/proc/$child/cmdline" | cut -c1-120)
+	kill -KILL "$SUP_PID"
+	log "SIGKILLed supervisor $SUP_PID at '$pat'; its child: ${child:-none} $cmdline"
+	if [ -n "$child" ]; then
+		local i
+		for ((i = 0; i < 30; i++)); do kill -0 "$child" 2>/dev/null || break; sleep 1; done
+		kill -0 "$child" 2>/dev/null && fail "gnoland $child survived the supervisor"
+		log "gnoland $child exited ${i}s after the supervisor died"
+	fi
+	log "state after the kill:"
+	state | sed 's/^/    /' >&2
+	sup_start
+	wait_log 'alert=switch-done' 180 || fail "no switch-done after the restart"
+	check_switched
+	pass "switch completed by the restarted supervisor"
+}
+
+scenario_E() {
+	sign "$NEW" --identity-subject "$WRONG_SUBJECT" --replace
+	start_supervised_and_halt "$NEW"
+	wait_log 'alert=halt-not-ready' $((HALT_OFFSET + 30)) || fail "no halt-not-ready"
+	log "halt-not-ready at height $(height) < H=$H"
+	wait_log 'idle at the scheduled halt' $((HALT_OFFSET * 3 + 60)) || fail "the node did not halt at H=$H"
+	sleep 20
+	grep -qE 'alert=switching' "$SUPLOG" && fail "switched on a wrongly signed release"
+	grep -qE 'alert=halt-not-ready.*stays stopped' "$SUPLOG" || fail "no halt-not-ready at the halt"
+	[ -z "$(height)" ] || fail "node A answers at height $(height): it should be stopped at H"
+	log "stopped at H=$H for 20s with a wrong signature only, no switch"
+	sign "$NEW"
+	wait_log 'alert=switch-done' 240 || fail "no switch after the correct signature"
+	check_switched
+	pass "refused the wrong identity, switched once correctly signed"
+}
+
+cmd_run() {
+	SCENARIO=${1:-}
+	case "$SCENARIO" in A | B | C | D | E) ;; *) die "scenario: A, B, C, D or E" ;; esac
+	need_gnoroot
+	local t0=$SECONDS
+	"scenario_$SCENARIO"
+	show_log
+	log "scenario $SCENARIO took $((SECONDS - t0))s; logs in $LOGS"
+	[ "${KEEP:-}" = 1 ] || cmd_down
+}
+
+cmd_status() {
+	echo "A height=$(height) version=$(node_version) H=$(cat "$RUN/halt_height" 2>/dev/null)"
+	state
+}
+
+cmd_down() {
+	sup_stop
+	stop_native
+	# A gnoland the supervisor started and left behind (it should not).
+	local d p
+	for d in /proc/[0-9]*; do
+		p=${d#/proc/}
+		proc_is "$p" "$RUN/cache/" && { kill -TERM "$p"; log "stopped orphan gnoland $p"; }
+	done
+	return 0
+}
+
+cmd_rm_registry() {
+	docker rm -f "$REGISTRY_NAME" >/dev/null 2>&1 || true
+	docker rmi "$IMAGE:$OLD" "$IMAGE:$NEW" >/dev/null 2>&1 || true
+	log "removed $REGISTRY_NAME and $IMAGE:{$OLD,$NEW}"
+}
+
+case "${1:-}" in
+setup) cmd_setup ;;
+run) shift; cmd_run "$@" ;;
+status) cmd_status ;;
+down) cmd_down ;;
+rm-registry) cmd_rm_registry ;;
+*) sed -n '2,38p' "$0"; exit 1 ;;
+esac

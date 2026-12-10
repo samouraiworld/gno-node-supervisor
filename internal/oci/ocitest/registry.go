@@ -34,6 +34,7 @@ type Registry struct {
 	mu    sync.Mutex
 	blobs map[string][]byte // digest -> body
 	types map[string]string // manifest digest -> media type
+	tags  map[string]string // tag -> digest
 
 	// Token, when set, makes the registry answer a bearer challenge and
 	// require "Bearer <Token>".
@@ -51,7 +52,7 @@ type Registry struct {
 // New starts a registry and stops it with the test.
 func New(t *testing.T) *Registry {
 	t.Helper()
-	r := &Registry{blobs: map[string][]byte{}, types: map[string]string{}}
+	r := &Registry{blobs: map[string][]byte{}, types: map[string]string{}, tags: map[string]string{}}
 	r.Server = httptest.NewServer(http.HandlerFunc(r.serve))
 	t.Cleanup(r.Close)
 	return r
@@ -197,9 +198,17 @@ func (r *Registry) serve(w http.ResponseWriter, req *http.Request) {
 	v, _ := r.requests.LoadOrStore(req.URL.Path, new(atomic.Int64))
 	attempt := int(v.(*atomic.Int64).Add(1))
 
+	if strings.Contains(req.URL.Path, "/referrers/") {
+		// Like ghcr.io: no referrers API, the referrers tag instead.
+		http.NotFound(w, req)
+		return
+	}
 	i := strings.LastIndex(req.URL.Path, "/")
 	d := req.URL.Path[i+1:]
 	r.mu.Lock()
+	if td, ok := r.tags[d]; ok && strings.Contains(req.URL.Path, "/manifests/") {
+		d = td
+	}
 	body, ok := r.blobs[d]
 	mt := r.types[d]
 	r.mu.Unlock()
@@ -217,4 +226,53 @@ func (r *Registry) serve(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", mt)
 	}
 	_, _ = w.Write(body)
+}
+
+// Tag points tag at digest.
+func (r *Registry) Tag(tag, digest string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.tags[tag] = digest
+}
+
+// AttachBundle attaches a Sigstore bundle to subject the way cosign v3 does
+// on a registry without the referrers API: a manifest whose one layer is
+// the bundle, listed in the index tagged sha256-<hex>.
+func (r *Registry) AttachBundle(t *testing.T, subject string, bundle []byte) {
+	t.Helper()
+	const bundleType = "application/vnd.dev.sigstore.bundle.v0.3+json"
+	empty := []byte("{}")
+	m := r.mustJSON(t, map[string]any{
+		"schemaVersion": 2,
+		"mediaType":     "application/vnd.oci.image.manifest.v1+json",
+		"artifactType":  bundleType,
+		"config":        map[string]any{"mediaType": "application/vnd.oci.empty.v1+json", "digest": r.put(empty, ""), "size": len(empty)},
+		"layers":        []map[string]any{{"mediaType": bundleType, "digest": r.put(bundle, ""), "size": len(bundle)}},
+		"subject":       map[string]any{"mediaType": "application/vnd.oci.image.index.v1+json", "digest": subject, "size": r.size(subject)},
+	})
+	md := r.put(m, "application/vnd.oci.image.manifest.v1+json")
+
+	tag := strings.Replace(subject, ":", "-", 1)
+	var index struct {
+		SchemaVersion int              `json:"schemaVersion"`
+		MediaType     string           `json:"mediaType"`
+		Manifests     []map[string]any `json:"manifests"`
+	}
+	r.mu.Lock()
+	if d, ok := r.tags[tag]; ok {
+		_ = json.Unmarshal(r.blobs[d], &index)
+	}
+	r.mu.Unlock()
+	index.SchemaVersion, index.MediaType = 2, "application/vnd.oci.image.index.v1+json"
+	index.Manifests = append(index.Manifests, map[string]any{
+		"mediaType": "application/vnd.oci.image.manifest.v1+json", "artifactType": "application/vnd.oci.empty.v1+json",
+		"digest": md, "size": len(m),
+	})
+	r.Tag(tag, r.put(r.mustJSON(t, index), "application/vnd.oci.image.index.v1+json"))
+}
+
+func (r *Registry) size(digest string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.blobs[digest])
 }
