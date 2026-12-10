@@ -167,6 +167,11 @@ export GNOROOT=/path/to/gno     # Linux only
 scripts/devnet-live.sh setup     # binaries, registry, signed release images, test CA and policy
 scripts/devnet-live.sh run A     # A voted halt, B pause, C halt params unreadable,
                                  # D supervisor killed mid-switch, E wrong signature
+scripts/devnet-live.sh run H     # heal: F voted halt (heal holds back), G network stall
+                                 # (alert, no restart), H node stuck behind its peer
+                                 # (restart), I RPC hung (alert only), J crash loop
+                                 # (budget, then crash-loop stop), K supervisor killed
+                                 # mid-restart
 scripts/devnet-live.sh rm-registry
 ```
 

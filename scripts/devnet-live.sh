@@ -21,6 +21,27 @@
 #                    gnoland dies with it; a restarted supervisor completes it
 #                 E  NEW signed by a wrong identity: halt-not-ready, no switch at
 #                    H; then signed correctly: the switch happens
+#               Heal (milestone 3), F on the chain above, G..K on a two-node chain:
+#               A, the only validator, runs OLD natively; N, a full node whose
+#               trusted peer is A (persistent_peers, through a TCP proxy that
+#               can hold N's bytes to A), runs under the supervisor with
+#               --role sentry --heal --stuck-after 1m:
+#                 F  scenario A with --heal --halt-confirm-after 3m: the node sits
+#                    at H for minutes with no peer; heal must not act, then the
+#                    switch happens
+#                 G  network-wide stall: A makes no empty block; N sees A at its
+#                    own height: alert network-stall, no restart; a tx resumes it
+#                 H  N stuck with A ahead: the proxy holds N's bytes to A, A's
+#                    keep flowing; N stops committing: heal-restart, then N
+#                    catches up once the proxy lets go
+#                 I  N's gnoland stopped (SIGSTOP): its RPC hangs, the halt state
+#                    is unknown: alert halt-unknown (rpc-hung), no restart
+#                 J  N's gnoland SIGKILLed at every start: 3 restarts (the budget),
+#                    then the sticky stop crash-loop (exit 3), kept across a
+#                    restart of the supervisor, lifted by gnosupervisor resume
+#                 K  as H, the supervisor SIGKILLed right after heal-restart: no
+#                    gnoland survives, the restart stays counted, a new supervisor
+#                    runs N
 #   status      supervisor state file, node A height and version
 #   down        stop the supervisor and node A this script started
 #   rm-registry remove the registry container and the release images
@@ -29,6 +50,7 @@
 # pins), LIVE_DIR (default: gnosupervisor-live-<uid> in $TMPDIR), REGISTRY_PORT
 # (5047), REGISTRY_NAME (container name, gnosupervisor-live-registry),
 # OLD_VERSION (v9.0.0), NEW_VERSION (v9.1.0), A_RPC/A_P2P (46657/46656),
+# N_RPC/N_P2P (46667/46666), PROXY_PORT (46676),
 # SUPERVISOR_BIN (another gnosupervisor binary to run, default the one setup builds),
 # HALT_OFFSET (25). Linux only; needs docker (registry and image builds only:
 # the supervisor itself pulls over the registry HTTP API), curl and jq.
@@ -59,6 +81,7 @@ OLD="${OLD_VERSION:-v9.0.0}"
 NEW="${NEW_VERSION:-v9.1.0}"
 CHAIN_ID=dev # r/gov/dao/init/v0 only works on chain "dev"
 A_RPC="${A_RPC:-46657}" A_P2P="${A_P2P:-46656}"
+N_RPC="${N_RPC:-46667}" N_P2P="${N_P2P:-46666}" PROXY_PORT="${PROXY_PORT:-46676}"
 HALT_OFFSET="${HALT_OFFSET:-25}"
 REGISTRY_PORT="${REGISTRY_PORT:-5047}"
 REGISTRY_NAME="${REGISTRY_NAME:-gnosupervisor-live-registry}"
@@ -74,6 +97,9 @@ A_DIR="$RUN/nodeA" GENESIS="$RUN/genesis.json" KEYS="$RUN/gnokey-home" LOGS="$RU
 SUPLOG="$LOGS/supervisor.log"
 SOCK="$RUN/rpc.sock" # scenario C
 SUP_ARGS=()          # extra supervisor flags for the next sup_start
+N_DIR="$RUN/nodeN"   # scenarios G..K: the supervised full node
+SUP_DIR="$A_DIR"     # the data dir the supervisor runs (N_DIR in G..K)
+FREEZE="$RUN/proxy.freeze" # while it exists, the proxy holds N's bytes to A
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -282,7 +308,7 @@ write_ledger() {
 sup_start() {
 	echo "-- supervisor start ${SUP_ARGS[*]:-} ----" >>"$SUPLOG"
 	"$SUPERVISOR" run --ledger "$RUN/upgrades.json" --genesis "$GENESIS" \
-		--data-dir "$A_DIR" --cache-dir "$RUN/cache" --registry "$REG" \
+		--data-dir "$SUP_DIR" --cache-dir "$RUN/cache" --registry "$REG" \
 		--release-policy "$CA/policy.json" --poll-interval 1s --halt-confirm-after 10s \
 		"${SUP_ARGS[@]}" -- --chainid "$CHAIN_ID" --skip-genesis-sig-verification --log-level info \
 		>>"$SUPLOG" 2>&1 &
@@ -354,7 +380,7 @@ halted_at() {
 	[ "$last" = "$1" ]
 }
 
-state() { "$SUPERVISOR" status --data-dir "$A_DIR" 2>&1 || true; }
+state() { "$SUPERVISOR" status --data-dir "$SUP_DIR" 2>&1 || true; }
 
 pass() { log "PASS scenario $SCENARIO: $*"; }
 fail() { show_log; log "FAIL scenario $SCENARIO: $*"; exit 1; }
@@ -497,9 +523,203 @@ scenario_E() {
 	pass "refused the wrong identity, switched once correctly signed"
 }
 
+# ---------------------------------------------------------------- heal (F..K)
+HEAL_ARGS=(--heal --stuck-after 1m)
+
+scenario_F() {
+	sign "$NEW" --replace
+	SUP_ARGS=("${HEAL_ARGS[@]}" --halt-confirm-after 3m)
+	start_supervised_and_halt "$NEW"
+	wait_log 'heal does not act|alert=halt-unknown' $((HALT_OFFSET * 3 + 240)) || fail "heal never looked at the node at the halt"
+	grep -E 'heal does not act|alert=halt-unknown' "$SUPLOG" | head -1 | cut -c1-400 >&2
+	wait_log 'alert=switch-done' 600 || fail "no switch-done"
+	grep -qE 'alert=heal-restart' "$SUPLOG" && fail "heal restarted the node at the voted halt"
+	check_switched
+	pass "heal held back at H=$H, switched to $NEW"
+}
+
+n_status() { curl -fsS --max-time 2 "http://127.0.0.1:$N_RPC/status" 2>/dev/null; }
+n_height() { n_status | jq -r '.result.sync_info.latest_block_height' 2>/dev/null || true; }
+n_catching_up() { n_status | jq -r '.result.sync_info.catching_up' 2>/dev/null || true; }
+
+a_start() { # A, native, on the chain chain_up made
+	"$BIN/gnoland-$OLD" start --data-dir "$A_DIR" --genesis "$GENESIS" --chainid "$CHAIN_ID" \
+		--gnoroot-dir "$GNOROOT" --skip-genesis-sig-verification --log-level info \
+		>>"$LOGS/nodeA-native.log" 2>&1 &
+	echo $! >"$RUN/nodeA.pid"
+	wait_height 1 120 || die "node A does not answer"
+}
+
+proxy_start() { # N reaches A's p2p port through it
+	python3 -I "$SCRIPTS/devnet-proxy.py" "$PROXY_PORT" "127.0.0.1:$A_P2P" "$FREEZE" >>"$LOGS/proxy.log" 2>&1 &
+	echo $! >"$RUN/proxy.pid"
+	for _ in $(seq 50); do port_free "$PROXY_PORT" || return 0; sleep 0.1; done
+	die "the proxy does not listen"
+}
+
+# n_up: chain, A native, N under the supervisor, synced with A. Extra
+# supervisor flags in $@.
+n_up() {
+	for p in "$N_RPC" "$N_P2P" "$PROXY_PORT"; do port_free "$p" || die "port $p busy"; done
+	chain_up
+	[ -z "${A_CONFIG:-}" ] || {
+		stop_native
+		"$BIN/gnoland-$OLD" config set --config-path "$A_DIR/config/config.toml" $A_CONFIG >/dev/null
+		a_start
+	}
+	write_ledger
+	proxy_start
+	local g="$BIN/gnoland-$OLD" c=(--config-path "$N_DIR/config/config.toml") aid
+	aid=$("$g" secrets get node_id.id --data-dir "$A_DIR/secrets" | tr -d '"')
+	mkdir -p "$N_DIR"
+	"$g" config init "${c[@]}" >/dev/null
+	"$g" secrets init --data-dir "$N_DIR/secrets" >/dev/null
+	"$g" config set "${c[@]}" rpc.laddr "tcp://127.0.0.1:$N_RPC" >/dev/null
+	"$g" config set "${c[@]}" p2p.laddr "tcp://127.0.0.1:$N_P2P" >/dev/null
+	"$g" config set "${c[@]}" p2p.pex false >/dev/null
+	"$g" config set "${c[@]}" p2p.persistent_peers "$aid@127.0.0.1:$PROXY_PORT" >/dev/null
+	"$g" config set "${c[@]}" consensus.timeout_commit 1s >/dev/null
+	SUP_DIR="$N_DIR"
+	SUP_ARGS=(--role sentry "${HEAL_ARGS[@]}" "$@")
+	sup_start
+	local i
+	for ((i = 0; i < 180; i++)); do
+		[ "$(n_catching_up)" = false ] && [ -n "$(n_height)" ] && [ "$(n_height)" -ge $(($(height) - 1)) ] && break
+		sleep 1
+	done
+	[ "$i" -lt 180 ] || fail "N did not sync with A (N $(n_height), A $(height))"
+	log "N synced at $(n_height) (A $(height)), trusted peer A=$aid through the proxy"
+}
+
+n_child() { # the gnoland the supervisor runs
+	local c
+	for c in $(pgrep -P "$SUP_PID" 2>/dev/null); do proc_is "$c" "$RUN/cache/" && echo "$c" && return; done
+}
+
+no_restart_for() { # no_restart_for SECONDS
+	local i
+	for ((i = 0; i < $1; i++)); do
+		grep -qE 'alert=heal-restart' "$SUPLOG" && fail "heal restarted N"
+		sleep 1
+	done
+}
+
+n_back() { # N commits again, at A's height
+	local i
+	for ((i = 0; i < 240; i++)); do
+		[ -n "$(n_height)" ] && [ "$(n_height)" -ge $(($(height) - 1)) ] && return 0
+		sleep 1
+	done
+	fail "N is not back at A's height (N $(n_height), A $(height))"
+}
+
+scenario_G() {
+	A_CONFIG="consensus.create_empty_blocks false" n_up
+	local h
+	wait_log 'alert=network-stall' 180 || fail "no network-stall"
+	grep -E 'alert=network-stall' "$SUPLOG" | head -1 | cut -c1-400 >&2
+	h=$(n_height)
+	no_restart_for 60
+	[ "$(n_height)" = "$h" ] || fail "the chain moved ($h -> $(n_height)): no stall"
+	tx send -send 1ugnot -to "$TEST1_ADDR" test1 >"$LOGS/tx-resume.log" 2>&1 || true
+	for _ in $(seq 60); do [ "$(n_height)" -gt "$h" ] && break; sleep 1; done
+	[ "$(n_height)" -gt "$h" ] || fail "no block after a tx (N $(n_height))"
+	grep -qE 'alert=heal-restart' "$SUPLOG" && fail "heal restarted N"
+	pass "network-stall alerted at $h, no restart; a tx moved the chain to $(n_height)"
+}
+
+# freeze_until_restart: hold N's bytes to A until heal restarts N.
+freeze_until_restart() {
+	local h
+	h=$(n_height)
+	touch "$FREEZE"
+	log "proxy holds N->A from N height $h (A $(height))"
+	wait_log 'alert=heal-restart' 400 || fail "no heal-restart (N $(n_height), A $(height))"
+	FROZEN_AT=$h
+}
+
+scenario_H() {
+	n_up
+	freeze_until_restart
+	grep -E 'alert=heal-restart|heal does not act|alert=node-stuck' "$SUPLOG" | head -3 | cut -c1-400 >&2
+	rm -f "$FREEZE"
+	n_back
+	state | sed 's/^/    /' >&2
+	state | jq -e '.heal.restarts | length == 1' >/dev/null || fail "the state file does not record one restart"
+	state | jq -e '.heal_budget_left == 2' >/dev/null || fail "heal_budget_left is not 2"
+	pass "N stuck at $FROZEN_AT with A ahead: $(grep -m1 'alert=heal-restart' "$SUPLOG" | grep -oE 'condition=[a-z-]+') restart, back at $(n_height)"
+}
+
+scenario_I() {
+	n_up
+	local child
+	child=$(n_child)
+	[ -n "$child" ] || fail "no gnoland child"
+	kill -STOP "$child"
+	log "SIGSTOP gnoland $child at N height $(n_height)"
+	wait_log 'alert=halt-unknown' 180 || { kill -CONT "$child"; fail "no halt-unknown"; }
+	grep -E 'alert=halt-unknown' "$SUPLOG" | head -1 | cut -c1-400 >&2
+	grep -E 'alert=halt-unknown' "$SUPLOG" | head -1 | grep -q 'condition=rpc-hung' || { kill -CONT "$child"; fail "not rpc-hung"; }
+	no_restart_for 60
+	kill -CONT "$child"
+	log "SIGCONT gnoland $child"
+	n_back
+	[ "$(n_child)" = "$child" ] || fail "N's gnoland was replaced"
+	pass "rpc-hung alerted, the same gnoland $child runs on at $(n_height)"
+}
+
+scenario_J() {
+	n_up --max-restarts-per-hour 3
+	# Kill N's gnoland 3 s after each start, until the supervisor exits.
+	(
+		set +e
+		while kill -0 "$SUP_PID" 2>/dev/null; do
+			c=$(n_child)
+			[ -n "$c" ] && sleep 3 && kill -KILL "$c" 2>/dev/null && echo "killed $c" >>"$LOGS/killer.log"
+			sleep 0.2
+		done
+	) &
+	echo $! >"$RUN/killer.pid"
+	sup_exit 300
+	stop_pid killer bash
+	log "supervisor exit code $SUP_CODE; kills: $(wc -l <"$LOGS/killer.log")"
+	grep -E 'alert=crash-loop' "$SUPLOG" | head -1 | cut -c1-400 >&2
+	[ "$SUP_CODE" = 3 ] || fail "exit code $SUP_CODE, not 3"
+	state | jq -e '.stopped.reason == "crash-loop" and (.heal.restarts | length == 3)' >/dev/null ||
+		{ state >&2; fail "state is not crash-loop with 3 restarts"; }
+	local starts
+	starts=$(grep -c 'starting gnoland' "$SUPLOG")
+	sup_start
+	sup_exit 30
+	[ "$SUP_CODE" = 3 ] || fail "a restarted supervisor exited $SUP_CODE, not 3"
+	[ "$(grep -c 'starting gnoland' "$SUPLOG")" = "$starts" ] || fail "a stopped supervisor started gnoland"
+	"$SUPERVISOR" resume --data-dir "$N_DIR" >&2
+	sup_start
+	n_back
+	pass "3 restarts then crash-loop (exit 3), kept across a restart, lifted by resume; N at $(n_height)"
+}
+
+scenario_K() {
+	n_up
+	local child
+	child=$(n_child)
+	freeze_until_restart
+	kill -KILL "$SUP_PID"
+	log "SIGKILLed the supervisor $SUP_PID at heal-restart; gnoland was $child"
+	local i
+	for ((i = 0; i < 30; i++)); do [ -z "$(pgrep -f "$RUN/cache/" || true)" ] && break; sleep 1; done
+	[ -z "$(pgrep -f "$RUN/cache/" || true)" ] || fail "a gnoland of N survived the supervisor"
+	rm -f "$FREEZE"
+	state | jq -e '.heal.restarts | length == 1' >/dev/null || { state >&2; fail "the restart was not kept"; }
+	sup_start
+	n_back
+	state | jq -e '.heal_budget_left == 2' >/dev/null || { state >&2; fail "heal_budget_left is not 2"; }
+	pass "no gnoland survived the kill, the restart stayed counted, a new supervisor runs N at $(n_height)"
+}
+
 cmd_run() {
 	SCENARIO=${1:-}
-	case "$SCENARIO" in A | B | C | D | E) ;; *) die "scenario: A, B, C, D or E" ;; esac
+	case "$SCENARIO" in [A-K]) ;; *) die "scenario: one of A..K" ;; esac
 	need_gnoroot
 	local t0=$SECONDS
 	"scenario_$SCENARIO"
@@ -510,12 +730,16 @@ cmd_run() {
 
 cmd_status() {
 	echo "A height=$(height) version=$(node_version) H=$(cat "$RUN/halt_height" 2>/dev/null)"
+	[ -d "$N_DIR" ] && echo "N height=$(n_height)" && SUP_DIR="$N_DIR"
 	state
 }
 
 cmd_down() {
 	sup_stop
 	stop_native
+	stop_pid killer bash
+	stop_pid proxy python3
+	rm -f "$FREEZE"
 	# A gnoland the supervisor started and left behind (it should not).
 	local d p
 	for d in /proc/[0-9]*; do
@@ -537,5 +761,5 @@ run) shift; cmd_run "$@" ;;
 status) cmd_status ;;
 down) cmd_down ;;
 rm-registry) cmd_rm_registry ;;
-*) sed -n '2,38p' "$0"; exit 1 ;;
+*) sed -n '2,/^set -euo/p' "$0" | sed '$d'; exit 1 ;;
 esac
