@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/samouraiworld/gno-node-supervisor/internal/metrics"
 	"github.com/samouraiworld/gno-node-supervisor/internal/oci"
 	"github.com/samouraiworld/gno-node-supervisor/internal/release"
+	"github.com/samouraiworld/gno-node-supervisor/internal/snapshot"
 	"github.com/samouraiworld/gno-node-supervisor/internal/supervisor"
 )
 
@@ -48,6 +50,16 @@ type runCfg struct {
 	missedBlocks    int
 	downtimeAlert   time.Duration
 	metricsAddr     string
+
+	snapshotSource  string
+	snapshotRestore bool
+	restoreAfter    time.Duration
+	maxRestoresDay  int
+	restoreConfirm  time.Duration
+	minFreeAfter    byteSize
+	maxRegression   int64
+	backupsKeep     int
+	expandRatio     float64
 }
 
 func (c *runCfg) RegisterFlags(fs *flag.FlagSet) {
@@ -75,6 +87,18 @@ func (c *runCfg) RegisterFlags(fs *flag.FlagSet) {
 	fs.Int64Var(&c.maxPlausibleGap, "max-plausible-gap", 10000, "a trusted peer claiming to be further ahead than this many blocks is ignored")
 	fs.IntVar(&c.missedBlocks, "missed-blocks-alert", 20, "validator: consecutive blocks without its signature before an alert")
 	fs.DurationVar(&c.downtimeAlert, "downtime-alert-after", 5*time.Minute, "validator: how long gnoland may be down before an alert")
+	c.minFreeAfter = 10 << 30
+	fs.StringVar(&c.snapshotSource, "snapshot-source", snapshot.DefaultSource,
+		"where snapshots come from: an https:// URL or an absolute directory publishing index.json and <file>.sha256 (empty: no restore)")
+	fs.BoolVar(&c.snapshotRestore, "snapshot-restore", false,
+		"with --heal on a sentry: restore a snapshot when the node is still behind-stuck --restore-after a restart (a validator: operator only, gnosupervisor restore)")
+	fs.DurationVar(&c.restoreAfter, "restore-after", 20*time.Minute, "how long a node must still be behind-stuck after a restart, at the same height, before a restore")
+	fs.IntVar(&c.maxRestoresDay, "max-restores-per-day", 1, "automatic restores allowed in any 24 hours, kept in the state file")
+	fs.DurationVar(&c.restoreConfirm, "restore-confirm-after", 20*time.Minute, "how long a restored node has to catch up before the restore is rolled back")
+	fs.Var(&c.minFreeAfter, "min-free-after-restore", "free space a restore keeps on the volumes of the data directory and db/, e.g. 10GiB")
+	fs.Int64Var(&c.maxRegression, "max-restore-regression", 2000, "a snapshot this many blocks below the node's committed height, or more, is refused")
+	fs.IntVar(&c.backupsKeep, "backups-keep", 1, "moved-aside db/ and WAL directories kept once a restore is confirmed")
+	fs.Float64Var(&c.expandRatio, "snapshot-expand-ratio", 3, "estimated unpacked size of a snapshot, as a multiple of its archive's size (only the archive's size is published)")
 	fs.StringVar(&c.metricsAddr, "metrics-addr", "", "serve Prometheus metrics on this address, e.g. 127.0.0.1:9464 (default: off)")
 }
 
@@ -149,6 +173,30 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 	if c.heal && c.maxPlausibleGap < 2 {
 		return errors.New("--max-plausible-gap must be at least 2 with --heal")
 	}
+	if c.snapshotRestore {
+		switch {
+		case !c.heal:
+			return errors.New("--snapshot-restore needs --heal")
+		case c.role == supervisor.RoleValidator:
+			return errors.New("--snapshot-restore: a validator is never restored automatically; its operator runs gnosupervisor restore")
+		case c.role == supervisor.RoleSnapshotter:
+			return errors.New("--snapshot-restore: a snapshotter makes snapshots; it is not restored from one")
+		case c.snapshotSource == "":
+			return errors.New("--snapshot-restore needs --snapshot-source")
+		}
+	}
+	switch {
+	case c.maxRestoresDay < 1:
+		return errors.New("--max-restores-per-day must be at least 1")
+	case c.restoreAfter < time.Minute || c.restoreConfirm < time.Minute:
+		return errors.New("--restore-after and --restore-confirm-after must be at least 1m")
+	case c.maxRegression < 1:
+		return errors.New("--max-restore-regression must be at least 1")
+	case c.backupsKeep < 0:
+		return errors.New("--backups-keep must be 0 or more")
+	case c.expandRatio < 1:
+		return errors.New("--snapshot-expand-ratio must be at least 1")
+	}
 	if c.stuckAfter < time.Minute {
 		return errors.New("--stuck-after must be at least 1m")
 	}
@@ -196,6 +244,30 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 	if err := node.CheckChain(plan.ChainID()); err != nil {
 		return err
 	}
+	restore := supervisor.RestoreConfig{
+		Auto:          c.snapshotRestore,
+		After:         c.restoreAfter,
+		MaxPerDay:     c.maxRestoresDay,
+		ConfirmAfter:  c.restoreConfirm,
+		MinFree:       uint64(c.minFreeAfter),
+		MaxRegression: c.maxRegression,
+		BackupsKeep:   c.backupsKeep,
+		ExpandRatio:   c.expandRatio,
+	}
+	if c.snapshotSource != "" {
+		src, err := snapshot.ParseSource(c.snapshotSource)
+		if err != nil {
+			return fmt.Errorf("--snapshot-source: %w", err)
+		}
+		switch err := supervisor.CheckRestorePaths(dataDir, node); {
+		case err != nil && c.snapshotRestore:
+			return err
+		case err != nil:
+			log.Warn("no snapshot restore on this node", "err", err)
+		default:
+			restore.Source, restore.DB = src, node
+		}
+	}
 
 	client := oci.NewClient()
 	client.BaseURL = c.registry
@@ -222,7 +294,7 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		log.Warn("no trusted peer (persistent_peers, private_peer_ids, --trusted-peers): a stuck node cannot be told from a stalled network")
 	}
 	log.Info("heal", "enabled", c.heal, "role", c.role, "trusted_peers", len(trusted), "stuck_after", c.stuckAfter,
-		"max_restarts_per_hour", c.maxRestartsHour)
+		"max_restarts_per_hour", c.maxRestartsHour, "snapshot_source", c.snapshotSource, "snapshot_restore", c.snapshotRestore)
 
 	var alerts supervisor.Alerter
 	url := os.Getenv(alert.EnvWebhookURL)
@@ -303,6 +375,7 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 			MissedBlocksAlert:  c.missedBlocks,
 			DowntimeAlertAfter: c.downtimeAlert,
 		},
+		Restore:  restore,
 		Probe:    probe,
 		Alerts:   alerts,
 		Metrics:  m,
@@ -346,4 +419,30 @@ func newVerifier(path, chainID, cacheDir string, log *slog.Logger) (*release.Ver
 		log.Info("release policy", args...)
 	}
 	return &release.Verifier{Policy: p, TUFCache: filepath.Join(cacheDir, "tuf")}, nil
+}
+
+// byteSize is a flag value in bytes, given with an optional unit (KiB, MiB,
+// GiB, TiB).
+type byteSize uint64
+
+func (b *byteSize) String() string { return strconv.FormatUint(uint64(*b), 10) }
+
+func (b *byteSize) Set(v string) error {
+	units := []struct {
+		suffix string
+		shift  uint
+	}{{"TiB", 40}, {"GiB", 30}, {"MiB", 20}, {"KiB", 10}, {"B", 0}, {"", 0}}
+	for _, u := range units {
+		num, ok := strings.CutSuffix(v, u.suffix)
+		if !ok {
+			continue
+		}
+		n, err := strconv.ParseUint(strings.TrimSpace(num), 10, 64)
+		if err != nil || n > (1<<64-1)>>u.shift {
+			return fmt.Errorf("%q: want a number of bytes, e.g. 10GiB", v)
+		}
+		*b = byteSize(n << u.shift)
+		return nil
+	}
+	return fmt.Errorf("%q: want a number of bytes, e.g. 10GiB", v)
 }

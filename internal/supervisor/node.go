@@ -19,6 +19,7 @@ import (
 	"github.com/gnolang/gno/tm2/pkg/amino"
 	"github.com/gnolang/gno/tm2/pkg/bft/config"
 	sm "github.com/gnolang/gno/tm2/pkg/bft/state"
+	"github.com/gnolang/gno/tm2/pkg/bft/types"
 	"github.com/gnolang/gno/tm2/pkg/db/pebbledb"
 )
 
@@ -108,9 +109,11 @@ func (n *Node) CheckChain(chainID string) error {
 
 // loadState returns the consensus state record, or a zero State for a node
 // that has not started yet.
-func (n *Node) loadState() (sm.State, error) {
+func (n *Node) loadState() (sm.State, error) { return loadStateAt(n.cfg.DBDir()) }
+
+// loadStateAt reads the consensus state record of the db directory dir.
+func loadStateAt(dir string) (sm.State, error) {
 	var st sm.State
-	dir := n.cfg.DBDir()
 	if _, err := os.Stat(filepath.Join(dir, "state.db")); errors.Is(err, os.ErrNotExist) {
 		return st, nil
 	}
@@ -134,8 +137,59 @@ func (n *Node) loadState() (sm.State, error) {
 	return st, nil
 }
 
-// LiveHeight returns a reader of the running node's latest block height over
-// its RPC (/status), or nil if the RPC does not listen on TCP.
+// DBDir is the node's db directory.
+func (n *Node) DBDir() string { return n.cfg.DBDir() }
+
+// WALDir is the directory of the node's consensus WAL, moved aside with db/
+// by a restore (spec 4.3 step 6).
+func (n *Node) WALDir() string { return filepath.Dir(n.cfg.Consensus.WalFile()) }
+
+// DBHeight reads, offline, the committed height and the chain of the db
+// directory dir (a node's db/, or a snapshot unpacked beside it).
+func (n *Node) DBHeight(dir string) (int64, string, error) {
+	st, err := loadStateAt(dir)
+	return st.LastBlockHeight, st.ChainID, err
+}
+
+// BlockMeta reads, offline, the hash and the validator set hash of block h
+// in the block store of the db directory dir; ok is false when the block
+// store does not hold block h.
+func (n *Node) BlockMeta(dir string, h int64) (BlockMeta, bool, error) {
+	if _, err := os.Stat(filepath.Join(dir, "blockstore.db")); errors.Is(err, os.ErrNotExist) {
+		return BlockMeta{}, false, nil
+	}
+	db, err := pebbledb.NewPebbleDBWithOpts("blockstore", dir, &pebble.Options{ReadOnly: true})
+	if err != nil {
+		return BlockMeta{}, false, fmt.Errorf("open block store: %w", err)
+	}
+	defer db.Close()
+	buf, err := db.Get(blockMetaKey(h))
+	if err != nil {
+		return BlockMeta{}, false, fmt.Errorf("read block meta %d: %w", h, err)
+	}
+	if len(buf) == 0 {
+		return BlockMeta{}, false, nil
+	}
+	var m types.BlockMeta
+	if err := amino.Unmarshal(buf, &m); err != nil {
+		return BlockMeta{}, false, fmt.Errorf("decode block meta %d: %w", h, err)
+	}
+	if m.Header.Height != h {
+		return BlockMeta{}, false, fmt.Errorf("block meta %d holds height %d", h, m.Header.Height)
+	}
+	return BlockMeta{Hash: fmt.Sprintf("%X", m.BlockID.Hash), ValidatorsHash: fmt.Sprintf("%X", m.Header.ValidatorsHash)}, true, nil
+}
+
+// blockMetaKey is tm2's key of a block's meta in the block store
+// (tm2/pkg/bft/store/store.go, calcBlockMetaKey). TestBlockMeta writes the
+// block store through store.SaveBlock, so a change there fails the test.
+func blockMetaKey(h int64) []byte { return []byte(fmt.Sprintf("H:%v", h)) }
+
+// BlockMeta is what a restore compares between the old db and the snapshot.
+type BlockMeta struct {
+	Hash, ValidatorsHash string
+}
+
 func (n *Node) LiveHeight() LiveHeight {
 	base := n.rpcBase()
 	if base == "" {

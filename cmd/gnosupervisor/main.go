@@ -33,7 +33,7 @@ func main() {
 		commands.NewEmptyConfig(),
 		commands.HelpExec,
 	)
-	cmd.AddSubCommands(newRunCmd(io), newStatusCmd(io), newSwitchCmd(io), newResumeCmd(io), newInitCmd(io))
+	cmd.AddSubCommands(newRunCmd(io), newStatusCmd(io), newSwitchCmd(io), newResumeCmd(io), newInitCmd(io), newRestoreCmd(io))
 	err := cmd.ParseAndRun(ctx, os.Args[1:])
 	switch {
 	case err == nil:

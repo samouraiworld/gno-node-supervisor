@@ -48,6 +48,9 @@ type live struct {
 
 	// down tracks whether gnoland runs (validator-down, metrics).
 	down *downtime
+
+	// confirm follows a restored node until it caught up, under mu.
+	confirming confirmation
 }
 
 func prepKey(p Pending) string { return fmt.Sprintf("%d/%s", p.Height, p.Floor) }

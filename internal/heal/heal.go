@@ -217,6 +217,27 @@ func (d *Detector) Classify(s Sample) Condition {
 	return Unclear
 }
 
+// TrustedMax is the highest working height a trusted peer reports in s,
+// within MaxPlausibleGap of ours; 0 when no trusted peer gives one. A
+// snapshot above it is refused (spec 4.3 step 2.4).
+func (d *Detector) TrustedMax(s Sample) int64 {
+	if s.Err != nil {
+		return 0
+	}
+	our := max(s.Working, s.Height+1)
+	var top int64
+	for _, p := range s.Peers {
+		if !d.p.Trusted[p.ID] || p.Unreadable || p.Working <= 0 {
+			continue
+		}
+		if d.p.MaxPlausibleGap > 0 && p.Working-our > d.p.MaxPlausibleGap {
+			continue
+		}
+		top = max(top, p.Working)
+	}
+	return top
+}
+
 // HaltView is what the supervisor knows of the chain's halts when the heal
 // watcher considers a restart.
 type HaltView struct {

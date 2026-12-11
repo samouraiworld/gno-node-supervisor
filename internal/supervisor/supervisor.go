@@ -109,8 +109,9 @@ type Config struct {
 
 	// Heal restarts a node at the chain's tip that is stuck (spec 4),
 	// through Probe. Nil Probe disables the health watch.
-	Heal  HealConfig
-	Probe Probe
+	Heal    HealConfig
+	Restore RestoreConfig
+	Probe   Probe
 	// Alerts receives every alert, beside the log line. Nil: log only.
 	Alerts Alerter
 	// Metrics, nil when not served.
@@ -147,6 +148,9 @@ func Run(ctx context.Context, c Config) error {
 	l.ctx = ctx
 
 	if err := l.startHeal(); err != nil {
+		return err
+	}
+	if err := l.resumeRestore(); err != nil {
 		return err
 	}
 	if c.Role == RoleValidator && c.Heal.DowntimeAlertAfter > 0 {
@@ -289,6 +293,23 @@ func Run(ctx context.Context, c Config) error {
 		if ev.failed != "" {
 			return l.stop(StopSwitchFailed, height, ev.failed)
 		}
+		if ev.restore != nil {
+			// The node is stopped, its exit confirmed: the swap, or a refusal
+			// that leaves its data as it was. Either way it starts again from
+			// the data directory.
+			if err := l.swapRestore(ev.restore); err != nil {
+				return err
+			}
+			failures = 0
+			continue
+		}
+		if ev.rollback != "" {
+			if err := l.rollbackRestore(ev.rollback); err != nil {
+				return err
+			}
+			failures = 0
+			continue
+		}
 
 		after, err := c.Node.CommittedHeight()
 		if err != nil {
@@ -355,6 +376,15 @@ func Run(ctx context.Context, c Config) error {
 				return err
 			}
 			return unknownHaltError("gnoland "+leg.Version, after)
+		}
+		if r := l.restoring(); r != nil && r.Step == RestoreConfirm {
+			// The restored node failed before it caught up: put the old db
+			// back rather than retry the snapshot.
+			if err := l.rollbackRestore(fmt.Sprintf("gnoland %s exited with code %d at height %d on the snapshot", leg.Version, code, after)); err != nil {
+				return err
+			}
+			failures = 0
+			continue
 		}
 		if after > height {
 			failures = 0 // it made progress before failing
@@ -548,6 +578,11 @@ type childEvent struct {
 	heal   string // stuck: heal recorded a restart (the condition); stopped
 	// healHeight is the committed height heal decided the restart at.
 	healHeight int64
+	// restore: a snapshot is unpacked and checked beside db/; stopped for
+	// the swap.
+	restore *restorePlan
+	// rollback: the restored node did not catch up in time; stopped.
+	rollback string
 }
 
 // runChild runs gnoland start on the data directory until it exits, or

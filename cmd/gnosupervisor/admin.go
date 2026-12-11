@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -158,6 +159,10 @@ first: this command takes the data directory lock.`,
 					io.Printf("cleared %d restarts from the heal budget\n", len(st.Heal.Restarts))
 					st.Heal.Restarts = nil
 				}
+				if st.Heal != nil && len(st.Heal.Restores) > 0 {
+					io.Printf("cleared %d restores from the restore budget\n", len(st.Heal.Restores))
+					st.Heal.Restores = nil
+				}
 				return nil
 			})
 		},
@@ -284,4 +289,101 @@ func execInit(ctx context.Context, c *initCfg, io commands.IO) error {
 		io.Printf("recorded: %s (%s) runs from block %d on\n", version, digest, h+1)
 		return nil
 	})
+}
+
+type restoreCfg struct {
+	dataDirCfg
+	forceStall bool
+	wait       time.Duration
+	poll       time.Duration
+}
+
+func (c *restoreCfg) RegisterFlags(fs *flag.FlagSet) {
+	c.dataDirCfg.RegisterFlags(fs)
+	fs.BoolVar(&c.forceStall, "force-network-stall", false, "restore even when the trusted peers are at the node's height (a network stall)")
+	fs.DurationVar(&c.wait, "wait", 3*time.Hour, "how long to follow the restore before giving up (the restore goes on)")
+	fs.DurationVar(&c.poll, "poll", 5*time.Second, "how often the state file is read")
+}
+
+func newRestoreCmd(io commands.IO) *commands.Command {
+	cfg := &restoreCfg{}
+	return commands.NewCommand(
+		commands.Metadata{
+			Name:       "restore",
+			ShortUsage: "restore [--data-dir <dir>] [--force-network-stall]",
+			ShortHelp:  "ask the running supervisor to restore the node from a snapshot, and follow it",
+			LongHelp: `Asks the supervisor running on the data directory to restore its node from the
+latest snapshot of its --snapshot-source. This is how a validator is restored:
+heal never restores one by itself, it alerts heal-restore-proposed.
+
+The supervisor runs the same steps and checks as heal's restore: the halt
+guard; no restore of a node that commits blocks; a network stall refused unless
+--force-network-stall; the snapshot's sha256, free space, height (not above the
+trusted peers, not below a crossed halt, not too far below the node) and
+continuity with the node's db; then the swap, and the catch-up within
+--restore-confirm-after, or a rollback. secrets/ and config/ are never touched;
+the old db/ and WAL are kept beside db/. The supervisor must be running.`,
+		},
+		cfg,
+		func(ctx context.Context, _ []string) error { return execRestore(ctx, cfg, io) },
+	)
+}
+
+func execRestore(ctx context.Context, cfg *restoreCfg, io commands.IO) error {
+	dataDir := cfg.dataDir
+	switch lock, err := supervisor.Lock(dataDir); {
+	case err == nil:
+		lock.Close()
+		return errors.New("no supervisor runs on " + dataDir + ": start gnosupervisor run first; the restore needs the running node's view of its peers")
+	case !errors.Is(err, supervisor.ErrLocked):
+		return err
+	}
+	st, err := supervisor.LoadState(dataDir)
+	if err != nil {
+		return err
+	}
+	if r := st.Restoring; r != nil {
+		return fmt.Errorf("a restore of %s is in progress (step %s)", r.Snapshot, r.Step)
+	}
+	req := supervisor.RestoreRequest{ForceNetworkStall: cfg.forceStall, At: time.Now().UTC()}
+	if err := supervisor.WriteRestoreRequest(dataDir, req); err != nil {
+		return err
+	}
+	io.Printf("restore requested; following the state file of %s\n", dataDir)
+	deadline := time.Now().Add(cfg.wait)
+	pickup := time.Now().Add(2 * time.Minute)
+	lastStep := ""
+	t := time.NewTicker(cfg.poll)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+		st, err := supervisor.LoadState(dataDir)
+		if err != nil {
+			return err
+		}
+		if r := st.Restoring; r != nil && r.Step != lastStep {
+			lastStep = r.Step
+			io.Printf("%s  step %s: %s (height %d)\n", time.Now().UTC().Format(time.RFC3339), r.Step, r.Snapshot, r.Height)
+		}
+		if res := st.LastRestore; st.Restoring == nil && res != nil && !res.At.Before(req.At) {
+			io.Printf("restore %s: %s\n", res.Result, res.Detail)
+			if res.Result != supervisor.RestoreDone {
+				return fmt.Errorf("restore %s", res.Result)
+			}
+			return nil
+		}
+		if !pickup.IsZero() && time.Now().After(pickup) {
+			pickup = time.Time{}
+			if _, err := os.Stat(filepath.Join(dataDir, supervisor.RestoreRequestFile)); err == nil {
+				io.ErrPrintln("the supervisor has not picked up the request yet: it reads it while it watches the node's health (RPC on TCP)")
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the restore did not end within %s; it goes on: follow it with gnosupervisor status", cfg.wait)
+		}
+	}
 }

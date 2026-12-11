@@ -247,6 +247,7 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 	rep := newRepeater(&c)
 	sig := &signatures{}
 	var lastHeight int64 // the last height the node reported, for alerts
+	samples := 0
 	t := time.NewTicker(c.PollInterval)
 	defer t.Stop()
 	for {
@@ -278,6 +279,32 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 		cond := o.Cond
 		if h.Enabled {
 			c.Metrics.BudgetLeft(h.budget().Left(l.restartTimes(), time.Now()))
+		}
+		if c.Restore.enabled() {
+			c.Metrics.RestoreBudgetLeft(c.restoreBudget().Left(l.restoreTimes(), time.Now()))
+		}
+		if s.Err == nil {
+			samples++
+		}
+		if s.Err != nil || samples < 2 {
+			// gnosupervisor restore's request waits for a node whose RPC
+			// answers, seen twice: the first sample tells nothing of its
+			// progress.
+		} else if req, err := c.readRestoreRequest(); err != nil {
+			c.Log.Error("restore: unreadable request from gnosupervisor restore", "err", err)
+		} else if req != nil {
+			c.Log.Info("restore: gnosupervisor restore asks for a restore", "force_network_stall", req.ForceNetworkStall)
+			if c.operatorRestore(ctx, l, det, o, s, *req, events) {
+				return
+			}
+			continue
+		}
+		if r := l.restoring(); r != nil {
+			// The restored node runs: nothing but the confirmation acts.
+			if r.Step == RestoreConfirm && c.watchConfirm(ctx, l, s, events) {
+				return
+			}
+			continue
 		}
 		if cond == heal.Healthy {
 			c.Metrics.Condition(string(cond), false)
@@ -326,6 +353,28 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 		if ex := l.healExhausted(); ex != nil {
 			rep.alert(HealExhausted, append(args, "detail", ex.Detail)...)
 			continue
+		}
+		if cond == heal.BehindStuck && c.Restore.enabled() && (c.Role == RoleValidator || c.Role == RoleSentry && c.Restore.Auto) {
+			// The ladder's second rung (spec 4.3): still behind-stuck, at the
+			// same height, After a restart. No more restarts meanwhile.
+			if at, ok := l.restartAt(string(cond), s.Height); ok {
+				if time.Since(at) < c.Restore.After {
+					continue
+				}
+				peersMax := det.TrustedMax(s)
+				if c.Role == RoleValidator {
+					c.proposeRestore(ctx, rep, s, peersMax, args)
+					continue
+				}
+				if fresh := c.Probe.Sample(ctx); fresh.Err != nil || fresh.Height != s.Height {
+					det.Observe(fresh)
+					continue
+				}
+				if c.runRestore(ctx, l, s, string(cond), false, peersMax, events) {
+					return
+				}
+				continue
+			}
 		}
 		if o.Held < h.budget().HoldFor(h.StuckAfter, l.restartTimes(), time.Now()) {
 			continue // backoff after earlier restarts
@@ -449,11 +498,14 @@ func (c Config) watchDown(ctx context.Context, d *downtime) {
 	}
 }
 
-// sendEvent reports ev unless the watch ended meanwhile.
-func sendEvent(ctx context.Context, events chan<- childEvent, ev childEvent) {
+// sendEvent reports ev unless the watch ended meanwhile; it reports whether
+// ev was sent.
+func sendEvent(ctx context.Context, events chan<- childEvent, ev childEvent) bool {
 	select {
 	case events <- ev:
+		return true
 	case <-ctx.Done():
+		return false
 	}
 }
 
