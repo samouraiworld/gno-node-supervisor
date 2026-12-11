@@ -89,7 +89,7 @@ func (c Config) operatorRestore(ctx context.Context, l *live, det *heal.Detector
 	// The request is claimed before anything is done with it: a request
 	// withdrawn meanwhile is dropped unanswered.
 	claim := func() bool {
-		ok, err := c.claimRestoreRequest()
+		ok, err := c.claimRestoreRequest(req.At)
 		if err != nil {
 			c.Log.Error("restore: could not claim the request", "err", err)
 		}

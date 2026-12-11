@@ -146,10 +146,6 @@ func CheckRestorePaths(dataDir string, db NodeDB) error {
 		if err := checkPrivateDir(parent); err != nil {
 			return fmt.Errorf("restore: the directory holding %s: %w", p, err)
 		}
-		// A mount point cannot be renamed (EBUSY): the swap would fail.
-		if same, err := snapshot.SameVolume(r, filepath.Dir(r)); err == nil && !same {
-			return fmt.Errorf("restore: the %s directory %s is a mount point: it cannot be moved aside", name, p)
-		}
 		moved[name] = r
 		moved[name+" backup"] = r + ".bak-"
 	}
@@ -328,22 +324,25 @@ func (l *live) endRestore(result, detail string) error {
 	if r != nil {
 		res.Snapshot, res.Height, res.Operator = r.Snapshot, r.Height, r.Operator
 	}
-	// The end is saved first: a crash before the leftovers are gone leaves
-	// only leftovers (the next restore removes them), never a recorded
-	// swap step without its <db>.new, which reads as committed.
-	if err := l.update(func(st *State) bool {
+	// In step swap, <db>.new goes only once the end is saved: a recorded
+	// swap without its <db>.new reads as committed. Elsewhere the leftovers
+	// go first, freeing their space even if the save fails.
+	inSwap := r != nil && r.Step == RestoreSwap
+	keepNew := r != nil && r.Step == RestoreConfirm
+	errs := []error{os.RemoveAll(c.stagingDir())}
+	if !inSwap && !keepNew {
+		errs = append(errs, os.RemoveAll(c.newDBDir()))
+	}
+	saveErr := l.update(func(st *State) bool {
 		st.Restoring = nil
 		st.LastRestore = &res
 		l.confirming = confirmation{}
 		return true
-	}); err != nil {
-		return err
-	}
-	var errs []error
-	if r == nil || r.Step != RestoreConfirm {
+	})
+	errs = append(errs, saveErr)
+	if inSwap && saveErr == nil {
 		errs = append(errs, os.RemoveAll(c.newDBDir()))
 	}
-	errs = append(errs, os.RemoveAll(c.stagingDir()))
 	c.Metrics.RestoreStep("")
 	c.Metrics.RestoreEnded(result)
 	args := []any{"snapshot", res.Snapshot, "snapshot_height", res.Height, "operator", res.Operator, "detail", detail}
@@ -545,8 +544,16 @@ func (l *live) swapRestore(p *restorePlan) error {
 		if uerr := l.resumeSwap(); uerr != nil {
 			return errors.Join(err, uerr)
 		}
-		// Undone: the node starts again on its own db.
-		c.Log.Error("restore: the swap failed and was undone", "err", err)
+		if r := l.restoring(); r == nil || r.Step != RestoreConfirm {
+			// Undone: the node starts again on its own db.
+			c.Log.Error("restore: the swap failed and was undone", "err", err)
+			return nil
+		}
+		// Failed after its commit point (syncing the last rename): the
+		// node starts on the snapshot like any committed swap.
+		c.Log.Error("restore: the swap's last sync failed after its commit point", "err", err)
+		c.alert("heal-restore-swapped", "snapshot", p.entry.Name(), "snapshot_height", p.height, "prev_height", prev,
+			"backup", db.DBDir()+suffix, "note", "the node starts on the snapshot; waiting for it to catch up")
 		return nil
 	}
 	if err := l.restoreStep(RestoreConfirm, func(r *Restore) { r.SwappedAt = time.Now().UTC() }); err != nil {
@@ -791,10 +798,16 @@ const backupTime = "20060102T150405Z"
 // the restore goes on).
 func (l *live) resumeRestore() error {
 	r := l.restoring()
+	c := l.c
 	if r == nil {
+		if c.Restore.DB != nil {
+			// What a restore ended just before a crash could not remove.
+			if err := errors.Join(os.RemoveAll(c.newDBDir()), os.RemoveAll(c.stagingDir())); err != nil {
+				c.Log.Warn("restore: could not remove a past restore's leftovers", "err", err)
+			}
+		}
 		return nil
 	}
-	c := l.c
 	preSwap := r.Step == RestoreDownload || r.Step == RestoreExtract || r.Step == RestoreCheck
 	if !c.Restore.enabled() && preSwap && c.Restore.DB != nil {
 		return l.endRestore(RestoreFailed, "the supervisor stopped in step "+r.Step+", before the swap: the node's db is untouched")
@@ -829,25 +842,44 @@ func (c *Config) readRestoreRequest() (*RestoreRequest, error) {
 	}
 	var req RestoreRequest
 	if err := json.Unmarshal(b, &req); err != nil {
-		_, _ = c.claimRestoreRequest() // unreadable: not read again every poll
+		_ = os.Remove(p) // unreadable: not read again every poll
 		return nil, fmt.Errorf("%s: %w", RestoreRequestFile, err)
 	}
 	return &req, nil
 }
 
-// claimRestoreRequest takes the request file away with one rename: either
-// the supervisor claims it or gnosupervisor restore withdraws it, never
-// both. It reports whether the supervisor got it.
-func (c *Config) claimRestoreRequest() (bool, error) {
-	p := filepath.Join(c.DataDir, RestoreRequestFile)
-	claimed := filepath.Join(c.DataDir, "."+RestoreRequestFile+".claimed")
-	if err := os.Rename(p, claimed); err != nil {
+// claimRestoreRequest takes the request made at at away from the CLI:
+// either the supervisor claims it or gnosupervisor restore withdraws it,
+// never both. It reports whether the supervisor got it.
+func (c *Config) claimRestoreRequest(at time.Time) (bool, error) {
+	return takeRestoreRequest(c.DataDir, "."+RestoreRequestFile+".claimed", at)
+}
+
+// takeRestoreRequest moves the request file aside with one rename, so only
+// one taker gets it, and keeps it only if it is the request made at at:
+// another request is put back unless a newer one replaced it meanwhile.
+func takeRestoreRequest(dataDir, aside string, at time.Time) (bool, error) {
+	p := filepath.Join(dataDir, RestoreRequestFile)
+	aside = filepath.Join(dataDir, aside)
+	if err := os.Rename(p, aside); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
 		return false, err
 	}
-	return true, os.Remove(claimed)
+	defer os.Remove(aside)
+	b, err := os.ReadFile(aside)
+	if err != nil {
+		return false, err
+	}
+	var req RestoreRequest
+	if json.Unmarshal(b, &req) == nil && req.At.Equal(at) {
+		return true, nil
+	}
+	if err := os.Link(aside, p); err != nil && !errors.Is(err, os.ErrExist) {
+		return false, err
+	}
+	return false, nil
 }
 
 // WriteRestoreRequest is gnosupervisor restore's side: the request, written
@@ -885,20 +917,5 @@ func WriteRestoreRequest(dataDir string, req RestoreRequest) error {
 // when the supervisor claimed it first (it may run) or another request
 // replaced it. A request waiting for a trusted peer is not claimed yet.
 func WithdrawRestoreRequest(dataDir string, at time.Time) (bool, error) {
-	p := filepath.Join(dataDir, RestoreRequestFile)
-	b, err := os.ReadFile(p)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	var req RestoreRequest
-	if err := json.Unmarshal(b, &req); err != nil || !req.At.Equal(at) {
-		return false, nil //nolint:nilerr // another request: not ours to remove
-	}
-	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, err
-	}
-	return true, nil
+	return takeRestoreRequest(dataDir, "."+RestoreRequestFile+".withdrawn", at)
 }

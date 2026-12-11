@@ -81,7 +81,7 @@ The continuity check runs once the node is stopped (the spec lists it before the
 ## Limits
 
 - The snapshot's origin is not authenticated: integrity only (sha256 from the same server). Signed manifests are required before validators could ever be restored automatically. An operator restore of a validator trusts the source as much as the operator does: the height and continuity checks limit, not prevent, a forged snapshot, and continuity cannot be checked when the old db is unreadable (often the reason for the restore).
-- A `db/` or WAL directory that is a mount point cannot be moved aside: such a node gets no restore.
+- A `db/` or WAL directory that is a mount point cannot be renamed: the swap fails, is undone, and the node starts again on its own db (`heal-restore-failed`).
 - The confirmation's first caught-up height is kept in memory: a supervisor restarted during the confirmation waits for one more block, within the same deadline.
 - Only a `db/` directory under a separate path from `secrets/` and `config/` is restored: a data directory whose `db_dir` or `wal_file` would make the move take something else along (the data directory itself, an ancestor of `secrets/`) gets no restore, and `--snapshot-restore` refuses to start on it.
 - A restore needs the trusted peers' heights: a node with no trusted peer connected, or with a hung RPC, is never restored.
