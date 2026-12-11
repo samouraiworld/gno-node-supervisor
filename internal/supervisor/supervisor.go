@@ -109,8 +109,9 @@ type Config struct {
 
 	// Heal restarts a node at the chain's tip that is stuck (spec 4),
 	// through Probe. Nil Probe disables the health watch.
-	Heal  HealConfig
-	Probe Probe
+	Heal    HealConfig
+	Restore RestoreConfig
+	Probe   Probe
 	// Alerts receives every alert, beside the log line. Nil: log only.
 	Alerts Alerter
 	// Metrics, nil when not served.
@@ -149,6 +150,9 @@ func Run(ctx context.Context, c Config) error {
 	if err := l.startHeal(); err != nil {
 		return err
 	}
+	if err := l.resumeRestore(); err != nil {
+		return err
+	}
 	if c.Role == RoleValidator && c.Heal.DowntimeAlertAfter > 0 {
 		prefetch.Go(func() { c.watchDown(ctx, l.down) })
 	}
@@ -158,6 +162,13 @@ func Run(ctx context.Context, c Config) error {
 	// panicked: the halt the node exited at with code 2 (any panic) before.
 	var probed, panicked int64
 	for {
+		if r := l.restoring(); r != nil && (r.Step == RestoreDownload || r.Step == RestoreExtract || r.Step == RestoreCheck) {
+			// No watcher runs now: a restore it left before the swap (its
+			// child exited meanwhile) is dropped, the node untouched.
+			if err := l.endRestore(RestoreFailed, "gnoland stopped before the swap: the node's db is untouched"); err != nil {
+				return err
+			}
+		}
 		height, err := c.Node.CommittedHeight()
 		if err != nil {
 			return err
@@ -289,6 +300,23 @@ func Run(ctx context.Context, c Config) error {
 		if ev.failed != "" {
 			return l.stop(StopSwitchFailed, height, ev.failed)
 		}
+		if ev.restore != nil {
+			// The node is stopped, its exit confirmed: the swap, or a refusal
+			// that leaves its data as it was. Either way it starts again from
+			// the data directory.
+			if err := l.swapRestore(ev.restore); err != nil {
+				return err
+			}
+			failures = 0
+			continue
+		}
+		if ev.rollback != "" {
+			if err := l.rollbackRestore(ev.rollback); err != nil {
+				return err
+			}
+			failures = 0
+			continue
+		}
 
 		after, err := c.Node.CommittedHeight()
 		if err != nil {
@@ -343,6 +371,15 @@ func Run(ctx context.Context, c Config) error {
 			continue
 		}
 
+		if r := l.restoring(); r != nil && r.Step == RestoreConfirm {
+			// The restored node failed before it caught up: put the old db
+			// back rather than retry the snapshot, whatever the exit code.
+			if err := l.rollbackRestore(fmt.Sprintf("gnoland %s exited with code %d at height %d on the snapshot", leg.Version, code, after)); err != nil {
+				return err
+			}
+			failures = 0
+			continue
+		}
 		if code == 2 && c.unknownHalt(leg, height, after) {
 			// Code 2 is an unrecovered panic, and a governance halt is one: a
 			// halt neither the ledger nor the chain's params (as last read)
@@ -548,6 +585,11 @@ type childEvent struct {
 	heal   string // stuck: heal recorded a restart (the condition); stopped
 	// healHeight is the committed height heal decided the restart at.
 	healHeight int64
+	// restore: a snapshot is unpacked and checked beside db/; stopped for
+	// the swap.
+	restore *restorePlan
+	// rollback: the restored node did not catch up in time; stopped.
+	rollback string
 }
 
 // runChild runs gnoland start on the data directory until it exits, or
@@ -657,7 +699,9 @@ func (c Config) runChild(ctx context.Context, l *live, leg Leg, art Artifact) (i
 		// recorded already, so it is heal's, not a crash.
 		select {
 		case e := <-events:
-			if e.heal != "" {
+			// A heal restart, or a restore handed over for the swap (or
+			// its rollback): the decision is recorded, the child is gone.
+			if e.heal != "" || e.restore != nil || e.rollback != "" {
 				ev = e
 			}
 		default:

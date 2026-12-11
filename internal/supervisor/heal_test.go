@@ -27,6 +27,8 @@ type fakeProbe struct {
 	peers  func(h int64) []heal.Peer
 	signed func(h int64) (bool, bool)
 	power  int64
+	// catching, when set, reports catching_up (block sync).
+	catching func() bool
 }
 
 func (p *fakeProbe) Sample(context.Context) heal.Sample {
@@ -43,6 +45,9 @@ func (p *fakeProbe) Sample(context.Context) heal.Sample {
 	s.VotingPower = p.power
 	if p.peers != nil {
 		s.Peers = p.peers(s.Height)
+	}
+	if p.catching != nil {
+		s.CatchingUp = p.catching()
 	}
 	return s
 }

@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -48,6 +49,9 @@ type live struct {
 
 	// down tracks whether gnoland runs (validator-down, metrics).
 	down *downtime
+
+	// confirm follows a restored node until it caught up, under mu.
+	confirming confirmation
 }
 
 func prepKey(p Pending) string { return fmt.Sprintf("%d/%s", p.Height, p.Floor) }
@@ -72,13 +76,26 @@ func (l *live) save() error {
 }
 
 // update changes the state under the lock and saves it.
+// A state that could not be saved is not kept in memory either: the
+// supervisor never acts on a decision its state file does not hold.
 func (l *live) update(f func(st *State) bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	before, err := json.Marshal(l.st)
+	if err != nil {
+		return err
+	}
 	if !f(l.st) {
 		return nil
 	}
-	return l.save()
+	if err := l.save(); err != nil {
+		var prev State
+		if uerr := json.Unmarshal(before, &prev); uerr == nil {
+			*l.st = prev
+		}
+		return err
+	}
+	return nil
 }
 
 func (l *live) pending() *Pending {
@@ -359,7 +376,8 @@ func (l *live) resolveLeg(height int64) (Leg, error) {
 		// A switch is recorded only once the node has committed its halt:
 		// the data directory went back (restored, or damaged). Running the
 		// ledger's release here could cross that halt again to another
-		// digest; restores are milestone 4's.
+		// digest. The supervisor's own restore refuses such a snapshot
+		// (swapRefusal).
 		return Leg{}, fmt.Errorf("the node's committed height %d is below the switch at %d the state file records: "+
 			"the data directory went back; stopping", height, last.Height)
 	}

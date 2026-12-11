@@ -55,6 +55,9 @@ type fakeChain struct {
 	// polls, so it sees heights only when they last.
 	SlowFrom int64 `json:"slow_from"`
 	BlockMs  int   `json:"block_ms"`
+	// SnapshotTip is the tip of a node started on a restored snapshot (its
+	// db holds a "snapshot" file).
+	SnapshotTip int64 `json:"snapshot_tip"`
 }
 
 type fakeHalt struct {
@@ -94,6 +97,9 @@ func fakeGnoland(args []string) int {
 		return 66
 	}
 	version := string(vb)
+	if _, err := os.Stat(filepath.Join(*dataDir, "db", "snapshot")); err == nil && chain.SnapshotTip > 0 {
+		chain.Tip = chain.SnapshotTip
+	}
 	h := readHeight(*dataDir)
 	logRun(*dataDir, fmt.Sprintf("start %s %d", version, h))
 	// What /status reports, while the process runs.
@@ -183,7 +189,7 @@ func runs(chain fakeChain, b int64, version string) bool {
 }
 
 func readHeight(dataDir string) int64 {
-	b, err := os.ReadFile(filepath.Join(dataDir, "height"))
+	b, err := os.ReadFile(filepath.Join(dataDir, "db", "height"))
 	if err != nil {
 		return 0
 	}
@@ -194,7 +200,8 @@ func readHeight(dataDir string) int64 {
 // writeHeight replaces the height file atomically: the supervisor reads it
 // concurrently, as it reads a running node's RPC.
 func writeHeight(dataDir string, h int64) {
-	p := filepath.Join(dataDir, "height")
+	os.MkdirAll(filepath.Join(dataDir, "db"), 0o700)
+	p := filepath.Join(dataDir, "db", "height")
 	os.WriteFile(p+".tmp", []byte(strconv.FormatInt(h, 10)), 0o644)
 	os.Rename(p+".tmp", p)
 }

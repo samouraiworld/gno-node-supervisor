@@ -36,6 +36,47 @@ type State struct {
 	// Heal is the restart budget and a heal stop. It is kept here so that
 	// a supervisor that crash-loops does not reset it (spec 4.5).
 	Heal *HealState `json:"heal,omitempty"`
+	// Restoring is a snapshot restore in progress (spec 4.3 step 2): a
+	// restarted supervisor finishes it or undoes it from here.
+	Restoring *Restore `json:"restoring,omitempty"`
+	// LastRestore is how the last restore ended, for gnosupervisor restore
+	// and status.
+	LastRestore *RestoreResult `json:"last_restore,omitempty"`
+}
+
+// Restore steps, in order. Before RestoreSwap the node's data is untouched;
+// the rename of the unpacked snapshot over db/ is the commit point, after
+// which a restore is confirmed or rolled back, never dropped.
+const (
+	RestoreDownload = "download" // fetching and verifying the snapshot
+	RestoreExtract  = "extract"  // unpacking it beside db/
+	RestoreCheck    = "check"    // offline checks, the node still runs
+	RestoreSwap     = "swap"     // the node stopped: db/ and the WAL moved aside, the snapshot moved in
+	RestoreConfirm  = "confirm"  // the node runs on the snapshot: waiting for it to catch up
+	RestoreRollback = "rollback" // the snapshot did not catch up: putting the old db back
+)
+
+// Restore is a snapshot restore in progress.
+type Restore struct {
+	Step string `json:"step"`
+	// Snapshot is the file restored, Height the height the source announced
+	// for it, SHA256 its checksum.
+	Snapshot string `json:"snapshot"`
+	Height   int64  `json:"height"`
+	SHA256   string `json:"sha256"`
+	// Operator: asked for by gnosupervisor restore, not by heal.
+	Operator bool `json:"operator,omitempty"`
+	// Condition is the heal condition the restore was started for.
+	Condition string `json:"condition,omitempty"`
+	// PrevHeight is the node's committed height when the restore started.
+	PrevHeight int64 `json:"prev_height"`
+	// Backup is the suffix of the directories db/ and the WAL were moved
+	// to (".bak-<time>"), set before they are moved.
+	Backup string `json:"backup,omitempty"`
+	// WALMoved: the node had a WAL directory, moved aside with db/.
+	WALMoved  bool      `json:"wal_moved,omitempty"`
+	StartedAt time.Time `json:"started_at"`
+	SwappedAt time.Time `json:"swapped_at,omitzero"`
 }
 
 // HealState is what heal keeps across restarts of the supervisor.
@@ -51,6 +92,9 @@ type HealState struct {
 	// allow: heal stops acting (the node is left running, live halts are
 	// still followed) until gnosupervisor resume.
 	Exhausted *Stop `json:"exhausted,omitempty"`
+	// Restores are the automatic snapshot restores started inside the
+	// restore budget's window (max_restores_per_day).
+	Restores []time.Time `json:"restores,omitempty"`
 }
 
 // Restart is one restart counted against the budget.
