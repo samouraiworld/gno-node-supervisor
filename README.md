@@ -175,6 +175,14 @@ scripts/devnet-live.sh run H     # heal: F voted halt (heal holds back), G netwo
                                  # (restart), I RPC hung (alert only), J crash loop
                                  # (budget, then crash-loop stop), K supervisor killed
                                  # mid-restart
+scripts/devnet-live.sh run L     # restore, from a local snapshot server (needs zstd):
+                                 # L sentry stuck behind A, restart then restore,
+                                 # M wrong sha256 (refused, then heal-exhausted),
+                                 # N too little free space (refused), O supervisor
+                                 # killed mid-download, then right after the swap,
+                                 # P validator: proposal only, then gnosupervisor
+                                 # restore, Q gnosupervisor restore refused while a
+                                 # voted halt is pending
 scripts/devnet-live.sh rm-registry
 ```
 

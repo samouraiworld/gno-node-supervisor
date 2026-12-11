@@ -13,6 +13,9 @@
 //	testsign ledger --out upgrades.json --genesis genesis.json --chain-id dev
 //	                --version vX.Y.Z --image-digest sha256:... [--binary path]
 //	    write a one-entry (genesis) ledger that passes Ledger.Validate
+//	testsign dbheight --data-dir D
+//	    print the committed height of the stopped node on D, read offline
+//	    the way gnosupervisor reads it (a snapshot's index announces it)
 package main
 
 import (
@@ -36,6 +39,7 @@ import (
 
 	"github.com/samouraiworld/gno-node-supervisor/internal/release"
 	"github.com/samouraiworld/gno-node-supervisor/internal/release/releasetest"
+	"github.com/samouraiworld/gno-node-supervisor/internal/supervisor"
 )
 
 const (
@@ -62,6 +66,8 @@ func main() {
 		err = cmdSign(os.Args[2:])
 	case "ledger":
 		err = cmdLedger(os.Args[2:])
+	case "dbheight":
+		err = cmdDBHeight(os.Args[2:])
 	default:
 		usage()
 	}
@@ -72,7 +78,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: testsign ca|sign|ledger [flags] (see the package comment)")
+	fmt.Fprintln(os.Stderr, "usage: testsign ca|sign|ledger|dbheight [flags] (see the package comment)")
 	os.Exit(2)
 }
 
@@ -418,5 +424,21 @@ func cmdLedger(args []string) error {
 		return err
 	}
 	fmt.Println(*out)
+	return nil
+}
+
+func cmdDBHeight(args []string) error {
+	fs := flag.NewFlagSet("dbheight", flag.ExitOnError)
+	dataDir := fs.String("data-dir", "", "the node's data directory (its node must be stopped)")
+	_ = fs.Parse(args)
+	n, err := supervisor.OpenNode(*dataDir)
+	if err != nil {
+		return err
+	}
+	h, _, err := n.DBHeight(n.DBDir())
+	if err != nil {
+		return err
+	}
+	fmt.Println(h)
 	return nil
 }
