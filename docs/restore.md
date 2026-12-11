@@ -25,7 +25,7 @@ The supervisor takes the highest snapshot the index lists for the node's chain. 
 **Automatically** (sentry, `--heal --snapshot-restore`), all of these must hold:
 
 - the node is `behind-stuck`: idle, not catching up, most connected trusted peers two or more blocks ahead;
-- heal already restarted it for `behind-stuck` at this same height, and it is still stuck `--restore-after` (20 min) later. No further restart is made meanwhile;
+- heal already restarted it for `behind-stuck` at this same height, and it is still stuck `--restore-after` (20 min) later: `behind-stuck` again, or `sync-stuck` with most trusted peers two or more blocks ahead (a node restarted behind its peers enters block sync; Lours, 2026-12-11). No further restart is made meanwhile;
 - the halt guard allows it: no halt pending or voted ahead, no switch in progress or just made, halt params readable. A `network-stall` is never restored;
 - the restore budget allows it: `--max-restores-per-day` (1) in any 24 hours, kept in the state file. A restore due beyond it stops heal (`heal-exhausted`).
 

@@ -17,7 +17,7 @@ Once the node has committed no block for `--stuck-after` (10 minutes by default)
 
 | Condition | When | What heal does |
 | --- | --- | --- |
-| `behind-stuck` | not catching up, and most of the connected trusted peers work two or more blocks ahead | restart; still stuck `--restore-after` later at the same height: restore on a sentry with `--snapshot-restore`, alert `heal-restore-proposed` on a validator ([`restore.md`](restore.md)) |
+| `behind-stuck` | not catching up, and most of the connected trusted peers work two or more blocks ahead | restart; still stuck `--restore-after` later at the same height (or in block sync with most trusted peers ahead): restore on a sentry with `--snapshot-restore`, alert `heal-restore-proposed` on a validator ([`restore.md`](restore.md)) |
 | `sync-stuck` | catching up (block sync), no progress, and a trusted peer connected (with none, block sync never reports caught up: that is `no-peers`) | restart |
 | `no-peers` | no trusted peer connected: no evidence either way | restart, except on a validator (alert `node-stuck`) |
 | `network-stall` | most trusted peers work on our height (± 1): the network is stalled, not the node | alert `network-stall`, never restart |

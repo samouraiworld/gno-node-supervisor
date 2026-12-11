@@ -197,6 +197,21 @@ func TestRestoreSentry(t *testing.T) {
 	untouched()
 }
 
+// A node restarted behind its peers enters block sync: still stuck there,
+// at the same height, with most trusted peers ahead, it is restored too
+// (Lours, 2026-12-11).
+func TestRestoreAfterRestartIntoBlockSync(t *testing.T) {
+	h, p, al, untouched := newRestoreHarness(t, goodSnapshot(t))
+	p.catching = func() bool { return h.startsAt(t, "start v1.2.0 90") >= 2 && readHeight(h.dataDir) == 90 }
+	require.NoError(t, h.runUntil(t, lastRestore(t, h)))
+	st := h.state(t)
+	assert.Equal(t, RestoreDone, st.LastRestore.Result, h.logs.String())
+	started := al.named("heal-restore-started")
+	require.Len(t, started, 1)
+	assert.Contains(t, started[0].Detail, "condition=sync-stuck")
+	untouched()
+}
+
 // A validator is never restored by heal: after the restart, it proposes
 // the restore and waits for its operator.
 func TestRestoreValidatorOnlyProposes(t *testing.T) {

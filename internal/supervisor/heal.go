@@ -354,10 +354,14 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 			rep.alert(HealExhausted, append(args, "detail", ex.Detail)...)
 			continue
 		}
-		if cond == heal.BehindStuck && c.Restore.enabled() && (c.Role == RoleValidator || c.Role == RoleSentry && c.Restore.Auto) {
-			// The ladder's second rung (spec 4.3): still behind-stuck, at the
-			// same height, After a restart. No more restarts meanwhile.
-			if at, ok := l.restartAt(string(cond), s.Height); ok {
+		stillBehind := cond == heal.BehindStuck || cond == heal.SyncStuck && det.MostAhead(s)
+		if stillBehind && c.Restore.enabled() && (c.Role == RoleValidator || c.Role == RoleSentry && c.Restore.Auto) {
+			// The ladder's second rung (spec 4.3): still stuck, at the same
+			// height, After a restart made for behind-stuck. A node restarted
+			// behind its peers enters block sync: stuck there with most
+			// trusted peers ahead counts too (Lours, 2026-12-11). No more
+			// restarts meanwhile.
+			if at, ok := l.restartAt(string(heal.BehindStuck), s.Height); ok {
 				if time.Since(at) < c.Restore.After {
 					continue
 				}

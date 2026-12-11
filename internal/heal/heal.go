@@ -167,13 +167,37 @@ func (d *Detector) Classify(s Sample) Condition {
 	if s.Err != nil {
 		return RPCHung
 	}
+	n, ahead, level := d.count(s)
+	switch {
+	case s.CatchingUp && n > 0:
+		// Block sync makes no progress although a trusted peer is
+		// connected. With none, tm2's block sync never reports caught up:
+		// that is no-peers.
+		return SyncStuck
+	case n == 0 && s.Stateless > 0:
+		// Connected peers whose consensus state is not known yet (their
+		// IDs are not reported then): not alone, but no evidence either.
+		return Unclear
+	case n == 0:
+		return NoPeers
+	case 2*ahead > n:
+		return BehindStuck
+	case 2*level > n:
+		return NetworkStall
+	}
+	return Unclear
+}
+
+// count returns, among the trusted peers that give evidence, how many
+// there are, how many work two or more blocks ahead of the node, and how
+// many at its height (± 1).
+func (d *Detector) count(s Sample) (n, ahead, level int) {
 	// Block sync leaves the consensus height where block sync started:
 	// compare with the height it has reached.
 	our := s.Working
 	if s.CatchingUp && s.Height+1 > our {
 		our = s.Height + 1
 	}
-	n, ahead, level := 0, 0, 0
 	for _, p := range s.Peers {
 		if !d.p.Trusted[p.ID] {
 			continue
@@ -197,24 +221,18 @@ func (d *Detector) Classify(s Sample) Condition {
 			level++
 		}
 	}
-	switch {
-	case s.CatchingUp && n > 0:
-		// Block sync makes no progress although a trusted peer is
-		// connected. With none, tm2's block sync never reports caught up:
-		// that is no-peers.
-		return SyncStuck
-	case n == 0 && s.Stateless > 0:
-		// Connected peers whose consensus state is not known yet (their
-		// IDs are not reported then): not alone, but no evidence either.
-		return Unclear
-	case n == 0:
-		return NoPeers
-	case 2*ahead > n:
-		return BehindStuck
-	case 2*level > n:
-		return NetworkStall
+	return n, ahead, level
+}
+
+// MostAhead reports whether most of the trusted peers that give evidence
+// work two or more blocks ahead of the node: behind-stuck's evidence, also
+// asked of a node in block sync (sync-stuck) before a restore.
+func (d *Detector) MostAhead(s Sample) bool {
+	if s.Err != nil {
+		return false
 	}
-	return Unclear
+	n, ahead, _ := d.count(s)
+	return n > 0 && 2*ahead > n
 }
 
 // TrustedMax is the highest working height a trusted peer reports in s,
