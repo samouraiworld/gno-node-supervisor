@@ -63,6 +63,10 @@ func (c Config) watchConfirm(ctx context.Context, l *live, s heal.Sample, events
 	return false
 }
 
+// requestPeerWait is how long gnosupervisor restore's request waits for a
+// trusted peer to report its height.
+const requestPeerWait = 10 * time.Minute
+
 // operatorRestore acts on gnosupervisor restore's request: the same checks
 // as heal's restore, on every role, but no budget, and a network stall is
 // refused unless the operator forced it (spec 4.3).
@@ -92,7 +96,16 @@ func (c Config) operatorRestore(ctx context.Context, l *live, det *heal.Detector
 	}
 	peersMax := det.TrustedMax(s)
 	if peersMax == 0 {
-		return refuse("no trusted peer reports its height: the snapshot's height cannot be checked")
+		// Often brief (a trusted peer reconnecting): the request waits for
+		// one, up to requestPeerWait, then is refused.
+		if time.Since(req.At) < requestPeerWait {
+			if err := WriteRestoreRequest(c.DataDir, req); err != nil {
+				return refuse("no trusted peer reports its height, and the request could not be kept: " + err.Error())
+			}
+			c.Log.Info("restore: waiting for a trusted peer to report its height", "requested_at", req.At)
+			return false
+		}
+		return refuse("no trusted peer reported its height for " + requestPeerWait.String() + ": the snapshot's height cannot be checked")
 	}
 	return c.runRestore(ctx, l, s, string(o.Cond), true, peersMax, events)
 }

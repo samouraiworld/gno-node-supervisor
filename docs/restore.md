@@ -35,7 +35,7 @@ The supervisor takes the highest snapshot the index lists for the node's chain. 
 gnosupervisor restore --data-dir <dir> [--force-network-stall]
 ```
 
-The command needs the supervisor running: it writes a request file (`gnosupervisor.restore`) in the data directory, the supervisor picks it up at its next poll and runs the same steps and checks, and the command follows the state file until the restore ends (exit 0 only when it is done). The supervisor refuses the request when the halt guard holds, when the node commits blocks, when no trusted peer reports its height, or in a `network-stall` unless `--force-network-stall` is given: a node restored during a stall waits like the others, and a validator's signer then refuses the round it lost. An operator's restore is not counted against the budget.
+The command needs the supervisor running: it writes a request file (`gnosupervisor.restore`) in the data directory, the supervisor picks it up at its next poll and runs the same steps and checks, and the command follows the state file until the restore ends (exit 0 only when it is done). The supervisor refuses the request when the halt guard holds, when the node commits blocks, when no trusted peer reports its height for 10 minutes (the request waits for one until then), or in a `network-stall` unless `--force-network-stall` is given: a node restored during a stall waits like the others, and a validator's signer then refuses the round it lost. An operator's restore is not counted against the budget.
 
 ## Steps
 

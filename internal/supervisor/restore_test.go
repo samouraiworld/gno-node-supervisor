@@ -376,6 +376,29 @@ func TestRestoreOperatorRefusals(t *testing.T) {
 		assert.FileExists(t, filepath.Join(h.dataDir, "db", "snapshot"))
 		untouched()
 	})
+	t.Run("no trusted peer yet: the request waits", func(t *testing.T) {
+		h, p, _, untouched := newRestoreHarness(t, goodSnapshot(t))
+		h.cfg.Role = RoleValidator
+		p.peers = nil
+		require.NoError(t, WriteRestoreRequest(h.dataDir, RestoreRequest{At: time.Now()}))
+		time.AfterFunc(500*time.Millisecond, func() {
+			p.mu.Lock()
+			p.peers = ahead(5)
+			p.mu.Unlock()
+		})
+		require.NoError(t, h.runUntil(t, lastRestore(t, h)))
+		assert.Equal(t, RestoreDone, h.state(t).LastRestore.Result, h.logs.String())
+		untouched()
+	})
+	t.Run("no trusted peer for too long", func(t *testing.T) {
+		h, p, _, untouched := newRestoreHarness(t, goodSnapshot(t))
+		h.cfg.Role = RoleValidator
+		p.peers = nil
+		require.NoError(t, WriteRestoreRequest(h.dataDir, RestoreRequest{At: time.Now().Add(-time.Hour)}))
+		require.NoError(t, h.runUntil(t, lastRestore(t, h)))
+		refusedWith(t, h, "no trusted peer reported its height")
+		untouched()
+	})
 	t.Run("healthy node", func(t *testing.T) {
 		h, _, _, untouched := newRestoreHarness(t, goodSnapshot(t))
 		chain := testChain
