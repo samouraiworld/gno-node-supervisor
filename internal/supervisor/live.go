@@ -45,6 +45,9 @@ type live struct {
 	// restartedAt is the halt the running release was restarted past (its
 	// floor met already), under mu: it is not scheduled again.
 	restartedAt int64
+
+	// down tracks whether gnoland runs (validator-down, metrics).
+	down *downtime
 }
 
 func prepKey(p Pending) string { return fmt.Sprintf("%d/%s", p.Height, p.Floor) }
@@ -56,7 +59,17 @@ func (l *live) preparing(p Pending) bool {
 	return l.prepKey == prepKey(p)
 }
 
-func (l *live) save() error { return l.st.Save(l.c.DataDir) }
+func (l *live) save() error {
+	if err := l.st.Save(l.c.DataDir); err != nil {
+		return err
+	}
+	if p := l.st.Pending; p != nil {
+		l.c.Metrics.Pending(p.Height, p.Version)
+	} else {
+		l.c.Metrics.Pending(0, "")
+	}
+	return nil
+}
 
 // update changes the state under the lock and saves it.
 func (l *live) update(f func(st *State) bool) error {
@@ -78,8 +91,13 @@ func (l *live) pending() *Pending {
 	return &p
 }
 
+// alert logs an alert and sends it to the webhook, if any.
 func (c *Config) alert(name string, args ...any) {
 	c.Log.Warn("alert: "+name, append([]any{"alert", name}, args...)...)
+	c.Metrics.Alert(name)
+	if c.Alerts != nil {
+		c.Alerts.Send(c.alertEvent(name, args))
+	}
 }
 
 // meetsFloor is gnoland's startup rule (node_params.go meetsMinVersion) for

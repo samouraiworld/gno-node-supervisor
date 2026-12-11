@@ -4,21 +4,23 @@
 
 Built on [gno.land](https://gno.land).
 
-## Status: milestone 2
+## Status: milestone 3
 
-Design and scope: [`docs/adr-upgrade-supervisor.md`](docs/adr-upgrade-supervisor.md) (milestone 1, ported from [gnolang/gno#6530](https://github.com/gnolang/gno/pull/6530)) and the live halt below.
+Design and scope: [`docs/adr-upgrade-supervisor.md`](docs/adr-upgrade-supervisor.md) (milestone 1, ported from [gnolang/gno#6530](https://github.com/gnolang/gno/pull/6530)), the live halt below, and [`docs/heal.md`](docs/heal.md) (heal, alerts, metrics).
 
 What it does:
 
 - **historical replay**: a node syncing from genesis switches release at every past halt the ledger records;
 - **live halt switch**: at the chain's tip, a halt GovDAO votes is prepared ahead (the release its version floor names is resolved, its signature verified, its image pulled) and the node is switched to it when it reaches the halt;
 - `--prepare-only`: the same preparation, but the node is stopped at the halt and the operator switches;
+- **heal** (`--heal`, off by default): restarts a node stuck at the tip (behind its trusted peers, stuck in block sync, or with no trusted peer), within a restart budget kept in the state file; never at a halt, never while the halt state is unknown, never during a network stall ([`docs/heal.md`](docs/heal.md));
+- alerts as log lines and, with `GNOSUPERVISOR_WEBHOOK_URL`, as JSON posted to a webhook; Prometheus metrics with `--metrics-addr`;
 - runs as a systemd service or as the main process of a container (no Docker socket);
 - pulls each release by image digest and verifies every byte against that digest; a release chosen by a vote must carry a signature of gnolang's release workflow for its own tag.
 
 What it does not do yet:
 
-- no autoheal (restart of a stuck node, snapshot restore), no operator approval gate (`require_approval`), no metrics: alerts are log lines (`alert=<name>`);
+- no snapshot restore (milestone 4), no operator approval gate (`require_approval`);
 - live halts are detected from the node's height and the chain's halt params over the node's RPC (the handoff of gnolang/gno#6528 is not used);
 - no published, signed image of the supervisor itself.
 
@@ -53,6 +55,7 @@ gnosupervisor run \
 - `--prepare-only`: at a live halt, prepare and verify the release, stop the node, and wait for `gnosupervisor switch`.
 - `--poll-interval` (5 s), `--halt-confirm-after` (60 s): how often the node is polled, and how long it must sit at a scheduled halt before the halt is confirmed.
 - `--platform` (default: the host's), `--registry` (a registry base URL replacing `https://<host>` of every image reference: a mirror), `--stop-timeout`, `--max-restarts`, `--log-format text|json`.
+- `--heal`, `--role validator|sentry|snapshotter` (required with `--heal`), `--node-name`, `--trusted-peers`, `--stuck-after` (10 min), `--max-restarts-per-hour` (3), `--max-plausible-gap` (10000), `--missed-blocks-alert` (20), `--downtime-alert-after` (5 min), `--metrics-addr`: heal, alerts and metrics, see [`docs/heal.md`](docs/heal.md). The webhook URL is read from `GNOSUPERVISOR_WEBHOOK_URL` only, and never logged.
 
 The supervisor takes a lock on the data directory, forwards `SIGINT`/`SIGTERM` to gnoland, and kills it after `--stop-timeout`. Logs go to stderr; gnoland's output is passed through.
 
@@ -75,7 +78,7 @@ When gnoland exits, the supervisor reads the committed height again:
 - past the end, it stops;
 - at a live halt the chain scheduled, it switches (see Live halts);
 - after code 2 anywhere else, it stops: that is a halt neither the ledger nor the chain's params (as last read) explain, which may be an upgrade missing from your copy of the ledger. The stop is recorded in `gnosupervisor.halt` in the data directory, so running again refuses too. Update the ledger, or, if it was a pause, run again with `--continue-after-halt <H>`;
-- any other exit restarts the same release with a backoff, up to `--max-restarts` times in a row without progress.
+- any other exit restarts the same release with a backoff, up to `--max-restarts` times in a row without progress. With `--heal`, these restarts also count against the restart budget, and running out of either stops the supervisor for good (`alert=crash-loop`, exit code 3) until `gnosupervisor resume`.
 
 A node that has left block sync before a halt stays up there instead of exiting. The supervisor polls the node's RPC (`rpc.laddr`, which must listen on TCP for this) and stops a node idle at its range's end for 2 minutes. A node at a halt the ledger does not record and that was not scheduled with a version floor (read from the chain's halt params at every new height) is left up, and the stop is recorded in `gnosupervisor.halt` as above. On any range, a node that commits no block for 10 minutes is logged as an error.
 
@@ -117,9 +120,9 @@ A devnet signs with a test identity: a `trusted_root` of its own and `"transpare
 
 A stop the operator lifts makes `gnosupervisor run` exit with code 3, at once and at every restart. These commands take the data directory lock, so they refuse to run beside a supervisor:
 
-- `gnosupervisor status --data-dir <dir>` prints the state file;
+- `gnosupervisor status --data-dir <dir>` prints the state file, with the heal budget left (`heal_budget_left`);
 - `gnosupervisor switch --data-dir <dir>` approves the switch a `--prepare-only` supervisor stopped at, or a halt it could not confirm (`halt-state-unknown`); the next `run` switches;
-- `gnosupervisor resume --data-dir <dir>` lifts another stop (a failed switch);
+- `gnosupervisor resume --data-dir <dir>` lifts another stop (a failed switch, a crash loop) or a heal that spent its budget (`heal-exhausted`), and clears the restarts counted in the budget;
 - `gnosupervisor init --ledger <upgrades.json> --version vX.Y.Z@sha256:<digest>` records the release of a node that crossed a halt the ledger does not record yet, without this supervisor; its signature must pass the release policy, and it must be a release tag above the ledger's last release (no pre-release on gnoland-1). A node past such a halt without that record runs the ledger's last release, which gnoland refuses to start.
 
 ## Artifacts
@@ -164,6 +167,11 @@ export GNOROOT=/path/to/gno     # Linux only
 scripts/devnet-live.sh setup     # binaries, registry, signed release images, test CA and policy
 scripts/devnet-live.sh run A     # A voted halt, B pause, C halt params unreadable,
                                  # D supervisor killed mid-switch, E wrong signature
+scripts/devnet-live.sh run H     # heal: F voted halt (heal holds back), G network stall
+                                 # (alert, no restart), H node stuck behind its peer
+                                 # (restart), I RPC hung (alert only), J crash loop
+                                 # (budget, then crash-loop stop), K supervisor killed
+                                 # mid-restart
 scripts/devnet-live.sh rm-registry
 ```
 

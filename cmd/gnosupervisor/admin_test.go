@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -66,4 +69,45 @@ func TestInitFlags(t *testing.T) {
 		err := newInitCmd(commands.NewTestIO()).ParseAndRun(context.Background(), want)
 		assert.ErrorContains(t, err, args)
 	}
+}
+
+func TestResumeLiftsHealAndStatusShowsTheBudget(t *testing.T) {
+	dir := t.TempDir()
+	tio := commands.NewTestIO()
+	out := &strings.Builder{}
+	tio.SetOut(commands.WriteNopCloser(out))
+	run := func(cmd func(commands.IO) *commands.Command) error {
+		return cmd(tio).ParseAndRun(context.Background(), []string{"--data-dir", dir})
+	}
+	now := time.Now().UTC()
+	st := &supervisor.State{Heal: &supervisor.HealState{
+		MaxRestarts: 3, WindowSeconds: 3600,
+		Restarts: []supervisor.Restart{
+			{At: now.Add(-2 * time.Hour), Reason: "crash", Height: 80},
+			{At: now.Add(-time.Minute), Reason: "behind-stuck", Height: 90},
+		},
+		Exhausted: &supervisor.Stop{Reason: supervisor.HealExhausted, Height: 90},
+	}}
+	require.NoError(t, st.Save(dir))
+
+	require.NoError(t, run(newStatusCmd))
+	var got map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &got))
+	assert.EqualValues(t, 2, got["heal_budget_left"])
+	assert.Contains(t, got, "heal")
+
+	require.NoError(t, run(newResumeCmd))
+	after, err := supervisor.LoadState(dir)
+	require.NoError(t, err)
+	assert.Nil(t, after.Heal.Exhausted)
+	assert.Empty(t, after.Heal.Restarts)
+	require.ErrorContains(t, run(newResumeCmd), "not stopped")
+
+	// A crash-loop stop is lifted the same way.
+	after.Stopped = &supervisor.Stop{Reason: supervisor.StopCrashLoop, Height: 90}
+	require.NoError(t, after.Save(dir))
+	require.NoError(t, run(newResumeCmd))
+	after, err = supervisor.LoadState(dir)
+	require.NoError(t, err)
+	assert.Nil(t, after.Stopped)
 }

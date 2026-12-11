@@ -262,6 +262,11 @@ func (n *Node) NodeVersion() func(ctx context.Context) (string, error) {
 }
 
 func getJSON(ctx context.Context, client *http.Client, url string, v any) error {
+	return getJSONLimit(ctx, client, url, v, 1<<20)
+}
+
+// getJSONLimit reads at most limit bytes of the response.
+func getJSONLimit(ctx context.Context, client *http.Client, url string, v any, limit int64) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
@@ -274,7 +279,7 @@ func getJSON(ctx context.Context, client *http.Client, url string, v any) error 
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("GET %s: %s", url, resp.Status)
 	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(v)
+	return json.NewDecoder(io.LimitReader(resp.Body, limit)).Decode(v)
 }
 
 func rpcHeight(ctx context.Context, client *http.Client, url string) (int64, error) {

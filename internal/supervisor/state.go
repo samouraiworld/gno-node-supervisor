@@ -33,6 +33,43 @@ type State struct {
 	// Stopped is a stop only the operator lifts (gnosupervisor resume, or
 	// gnosupervisor switch in prepare-only mode). It survives restarts.
 	Stopped *Stop `json:"stopped,omitempty"`
+	// Heal is the restart budget and a heal stop. It is kept here so that
+	// a supervisor that crash-loops does not reset it (spec 4.5).
+	Heal *HealState `json:"heal,omitempty"`
+}
+
+// HealState is what heal keeps across restarts of the supervisor.
+type HealState struct {
+	// MaxRestarts and Window are the budget the last run was given, so
+	// that gnosupervisor status can tell what is left.
+	MaxRestarts   int   `json:"max_restarts,omitempty"`
+	WindowSeconds int64 `json:"window_seconds,omitempty"`
+	// Restarts are the restarts made, by heal or after a crash, inside the
+	// budget's window.
+	Restarts []Restart `json:"restarts,omitempty"`
+	// Exhausted is set when heal wanted a restart the budget did not
+	// allow: heal stops acting (the node is left running, live halts are
+	// still followed) until gnosupervisor resume.
+	Exhausted *Stop `json:"exhausted,omitempty"`
+}
+
+// Restart is one restart counted against the budget.
+type Restart struct {
+	At     time.Time `json:"at"`
+	Reason string    `json:"reason"`
+	Height int64     `json:"height"`
+}
+
+// RestartTimes returns the times of the restarts recorded.
+func (h *HealState) RestartTimes() []time.Time {
+	if h == nil {
+		return nil
+	}
+	at := make([]time.Time, len(h.Restarts))
+	for i, r := range h.Restarts {
+		at[i] = r.At
+	}
+	return at
 }
 
 // Switch is a live halt crossed, or being crossed.
@@ -75,6 +112,11 @@ const (
 	StopHaltNotReady    = "halt-not-ready"     // at the halt without a verified release
 	StopHaltUnknown     = "halt-state-unknown" // stopped at the halt, which could not be confirmed
 	StopSwitchFailed    = "switch-failed"
+	// StopCrashLoop: with heal on, gnoland kept exiting beyond the restart
+	// budget.
+	StopCrashLoop = "crash-loop"
+	// HealExhausted is the reason of HealState.Exhausted.
+	HealExhausted = "heal-exhausted"
 )
 
 // Stop is a sticky stop.

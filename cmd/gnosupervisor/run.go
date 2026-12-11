@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/gnolang/gno/tm2/pkg/commands"
+	"github.com/samouraiworld/gno-node-supervisor/internal/alert"
+	"github.com/samouraiworld/gno-node-supervisor/internal/metrics"
 	"github.com/samouraiworld/gno-node-supervisor/internal/oci"
 	"github.com/samouraiworld/gno-node-supervisor/internal/release"
 	"github.com/samouraiworld/gno-node-supervisor/internal/supervisor"
@@ -35,6 +37,17 @@ type runCfg struct {
 	prepareOnly  bool
 	pollInterval time.Duration
 	haltConfirm  time.Duration
+
+	heal            bool
+	role            string
+	nodeName        string
+	trustedPeers    string
+	stuckAfter      time.Duration
+	maxRestartsHour int
+	maxPlausibleGap int64
+	missedBlocks    int
+	downtimeAlert   time.Duration
+	metricsAddr     string
 }
 
 func (c *runCfg) RegisterFlags(fs *flag.FlagSet) {
@@ -52,6 +65,17 @@ func (c *runCfg) RegisterFlags(fs *flag.FlagSet) {
 	fs.BoolVar(&c.prepareOnly, "prepare-only", false, "at a live halt, prepare and verify the release but do not switch: stop the node and wait for gnosupervisor switch")
 	fs.DurationVar(&c.pollInterval, "poll-interval", 5*time.Second, "how often the running node's height and the chain's halt params are read")
 	fs.DurationVar(&c.haltConfirm, "halt-confirm-after", time.Minute, "how long the node must sit at a scheduled halt height before the halt is confirmed")
+
+	fs.BoolVar(&c.heal, "heal", false, "restart a node at the chain's tip that is stuck, within a restart budget; off: detect and alert only")
+	fs.StringVar(&c.role, "role", "", "the node's role: validator, sentry or snapshotter; required with --heal (a validator is never restarted without trusted peers, and is alerted when down or not signing)")
+	fs.StringVar(&c.nodeName, "node-name", "", "the node's name in alerts (default: the host name)")
+	fs.StringVar(&c.trustedPeers, "trusted-peers", "", "comma-separated peer IDs whose heights count, beside the node's persistent_peers and private_peer_ids")
+	fs.DurationVar(&c.stuckAfter, "stuck-after", 10*time.Minute, "how long a node must commit no block, in the same condition, before heal acts or alerts")
+	fs.IntVar(&c.maxRestartsHour, "max-restarts-per-hour", 3, "with --heal: restarts (by heal or after a crash) allowed in any hour, kept in the state file")
+	fs.Int64Var(&c.maxPlausibleGap, "max-plausible-gap", 10000, "a trusted peer claiming to be further ahead than this many blocks is ignored")
+	fs.IntVar(&c.missedBlocks, "missed-blocks-alert", 20, "validator: consecutive blocks without its signature before an alert")
+	fs.DurationVar(&c.downtimeAlert, "downtime-alert-after", 5*time.Minute, "validator: how long gnoland may be down before an alert")
+	fs.StringVar(&c.metricsAddr, "metrics-addr", "", "serve Prometheus metrics on this address, e.g. 127.0.0.1:9464 (default: off)")
 }
 
 var platformRE = regexp.MustCompile(`^[a-z0-9]+/[a-z0-9]+$`)
@@ -77,6 +101,13 @@ resolved to a digest, accepted only with a signature of the release policy's
 identity for that tag, and pulled. When the node sits at the halt, it is
 switched to that release. The state file in the data directory records it.
 
+With --heal, a node at the tip that commits no block is restarted when its
+trusted peers are ahead, it is stuck in block sync, or no trusted peer is
+connected; never at a halt, never while the halt params cannot be read, never
+while the trusted peers are at its height (a network stall). Restarts are
+counted in the state file: at most --max-restarts-per-hour. Alerts are log
+lines, and JSON posted to GNOSUPERVISOR_WEBHOOK_URL when set.
+
 Arguments after -- are passed to gnoland start, except --data-dir, --genesis
 and --gnoroot-dir, which the supervisor sets.`,
 		},
@@ -101,6 +132,28 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 				return fmt.Errorf("--%s is set by the supervisor; use the supervisor's own flag", owned)
 			}
 		}
+	}
+
+	switch c.role {
+	case supervisor.RoleValidator, supervisor.RoleSentry, supervisor.RoleSnapshotter:
+	case "":
+		if c.heal {
+			return errors.New("--heal needs --role validator, sentry or snapshotter: the validator rules depend on it")
+		}
+	default:
+		return fmt.Errorf("--role %q: want validator, sentry or snapshotter", c.role)
+	}
+	if c.heal && c.maxRestartsHour < 1 {
+		return errors.New("--max-restarts-per-hour must be at least 1 with --heal")
+	}
+	if c.heal && c.maxPlausibleGap < 2 {
+		return errors.New("--max-plausible-gap must be at least 2 with --heal")
+	}
+	if c.stuckAfter < time.Minute {
+		return errors.New("--stuck-after must be at least 1m")
+	}
+	if c.nodeName == "" {
+		c.nodeName, _ = os.Hostname()
 	}
 
 	var handler slog.Handler
@@ -157,6 +210,52 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 	}
 	src := &release.Source{Verifier: verifier, Client: client}
 
+	probe := node.Probe()
+	trusted := node.TrustedPeerIDs([]string{c.trustedPeers})
+	switch {
+	case probe == nil:
+		log.Warn("the node's RPC does not listen on TCP: no health watch, no heal")
+	case len(trusted) == 0 && c.heal && c.role == supervisor.RoleValidator:
+		return errors.New("--heal on a validator needs trusted peers (persistent_peers, private_peer_ids or --trusted-peers): " +
+			"without them a stuck validator cannot be told from a stalled network")
+	case len(trusted) == 0:
+		log.Warn("no trusted peer (persistent_peers, private_peer_ids, --trusted-peers): a stuck node cannot be told from a stalled network")
+	}
+	log.Info("heal", "enabled", c.heal, "role", c.role, "trusted_peers", len(trusted), "stuck_after", c.stuckAfter,
+		"max_restarts_per_hour", c.maxRestartsHour)
+
+	var alerts supervisor.Alerter
+	url := os.Getenv(alert.EnvWebhookURL)
+	// Not passed on to gnoland, whose environment is the supervisor's.
+	if err := os.Unsetenv(alert.EnvWebhookURL); err != nil {
+		return err
+	}
+	if url != "" {
+		wh, err := alert.NewWebhook(url, log)
+		if err != nil {
+			return err
+		}
+		wh.Start()
+		defer wh.Close(15 * time.Second)
+		alerts = wh
+		log.Info("alerts are sent to the webhook in " + alert.EnvWebhookURL)
+	}
+	var m *metrics.Metrics
+	if c.metricsAddr != "" {
+		m = metrics.New()
+		mctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		errc := make(chan error, 1)
+		go func() { errc <- m.Serve(mctx, c.metricsAddr, log) }()
+		select {
+		case err := <-errc:
+			if err != nil {
+				return fmt.Errorf("--metrics-addr: %w", err)
+			}
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+
 	return supervisor.Run(ctx, supervisor.Config{
 		Plan: plan,
 		Node: node,
@@ -192,6 +291,24 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		StuckAfter:        2 * time.Minute,
 		StallAfter:        10 * time.Minute,
 		ContinueAfterHalt: c.continueAt,
+
+		Heal: supervisor.HealConfig{
+			Enabled:            c.heal,
+			StuckAfter:         c.stuckAfter,
+			MaxRestarts:        c.maxRestartsHour,
+			Window:             time.Hour,
+			MaxPlausibleGap:    c.maxPlausibleGap,
+			Trusted:            trusted,
+			AlertRepeat:        30 * time.Minute,
+			MissedBlocksAlert:  c.missedBlocks,
+			DowntimeAlertAfter: c.downtimeAlert,
+		},
+		Probe:    probe,
+		Alerts:   alerts,
+		Metrics:  m,
+		NodeName: c.nodeName,
+		Role:     c.role,
+		ChainID:  plan.ChainID(),
 
 		Stdout: io.Out(),
 		Stderr: io.Err(),
