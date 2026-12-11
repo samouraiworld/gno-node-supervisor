@@ -30,9 +30,10 @@ func (l *live) confirmTick(r *Restore, det *heal.Detector, s heal.Sample, now ti
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	cf := &l.confirming
-	// Caught up: out of block sync, and no longer behind most trusted peers
-	// (tm2 leaves block sync at once when no peer has reported its height).
-	if s.Err == nil && !s.CatchingUp && !det.MostAhead(s) {
+	// Caught up: out of block sync, at least one trusted peer reporting its
+	// height, and not behind most of them (tm2 leaves block sync at once when
+	// no peer has reported its height: no trusted peer, no evidence).
+	if s.Err == nil && !s.CatchingUp && det.TrustedMax(s) > 0 && !det.MostAhead(s) {
 		switch {
 		case cf.caught == 0:
 			cf.caught = s.Height
@@ -85,8 +86,19 @@ const (
 // refused unless the operator forced it (spec 4.3).
 func (c Config) operatorRestore(ctx context.Context, l *live, det *heal.Detector, o heal.Observation, s heal.Sample,
 	req RestoreRequest, events chan<- childEvent) requestOutcome {
+	// The request is claimed before anything is done with it: a request
+	// withdrawn meanwhile is dropped unanswered.
+	claim := func() bool {
+		ok, err := c.claimRestoreRequest()
+		if err != nil {
+			c.Log.Error("restore: could not claim the request", "err", err)
+		}
+		return ok
+	}
 	refuse := func(why string) requestOutcome {
-		l.refuseRestore(true, why)
+		if claim() {
+			l.refuseRestore(true, why)
+		}
 		return requestDone
 	}
 	switch {
@@ -114,13 +126,13 @@ func (c Config) operatorRestore(ctx context.Context, l *live, det *heal.Detector
 		// Often brief (a trusted peer reconnecting): the request waits for
 		// one, up to requestPeerWait, then is refused.
 		if time.Since(req.At) < requestPeerWait {
-			if err := c.requeueRestoreRequest(req); err != nil {
-				return refuse("no trusted peer reports its height, and the request could not be kept: " + err.Error())
-			}
 			c.Log.Info("restore: waiting for a trusted peer to report its height", "requested_at", req.At)
 			return requestWaiting
 		}
 		return refuse("no trusted peer reported its height for " + requestPeerWait.String() + ": the snapshot's height cannot be checked")
+	}
+	if !claim() {
+		return requestDone
 	}
 	if c.runRestore(ctx, l, s, string(o.Cond), true, peersMax, events) {
 		return requestStopped

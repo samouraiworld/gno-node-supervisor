@@ -380,6 +380,8 @@ func execRestore(ctx context.Context, cfg *restoreCfg, io commands.IO) error {
 			io.ErrPrintfln("could not withdraw the request: %v", err)
 		case gone:
 			io.ErrPrintln("the supervisor had not taken the request: withdrawn")
+		default:
+			io.ErrPrintln("the supervisor took the request (or another replaced it): a restore may still run; follow it with gnosupervisor status")
 		}
 	}
 	deadline := time.Now().Add(cfg.wait)
@@ -403,7 +405,8 @@ func execRestore(ctx context.Context, cfg *restoreCfg, io commands.IO) error {
 			lastStep = r.Step
 			io.Printf("%s  step %s: %s (height %d)\n", time.Now().UTC().Format(time.RFC3339), r.Step, r.Snapshot, r.Height)
 		}
-		if res := st.LastRestore; st.Restoring == nil && res != nil && !res.At.Before(req.At) {
+		// An automatic restore's result is not the answer to this request.
+		if res := st.LastRestore; st.Restoring == nil && res != nil && res.Operator && !res.At.Before(req.At) {
 			io.Printf("restore %s: %s\n", res.Result, res.Detail)
 			if res.Result != supervisor.RestoreDone {
 				return fmt.Errorf("restore %s", res.Result)

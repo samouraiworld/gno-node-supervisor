@@ -502,7 +502,7 @@ func (h *harness) update(t *testing.T, f func(*State)) error {
 // the swap the snapshot is dropped and the old db starts; a swap cut short
 // is undone; a committed swap goes on to its confirmation.
 func TestRestoreResume(t *testing.T) {
-	setup := func(t *testing.T, step string, prepare func(h *harness)) *harness {
+	setup := func(t *testing.T, step string, prepare func(h *harness)) (*harness, *fakeProbe) {
 		t.Helper()
 		h, p, _, untouched := newRestoreHarness(t, goodSnapshot(t))
 		t.Cleanup(untouched)
@@ -517,7 +517,7 @@ func TestRestoreResume(t *testing.T) {
 		if prepare != nil {
 			prepare(h)
 		}
-		return h
+		return h, p
 	}
 	started := func(t *testing.T, h *harness, line string) func() bool {
 		t.Helper()
@@ -525,7 +525,7 @@ func TestRestoreResume(t *testing.T) {
 	}
 	for _, step := range []string{RestoreDownload, RestoreExtract, RestoreCheck} {
 		t.Run("crash in "+step, func(t *testing.T) {
-			h := setup(t, step, nil)
+			h, _ := setup(t, step, nil)
 			require.NoError(t, h.runUntil(t, started(t, h, "start v1.2.0 90")))
 			st := h.state(t)
 			assert.Nil(t, st.Restoring)
@@ -535,7 +535,7 @@ func TestRestoreResume(t *testing.T) {
 		})
 	}
 	t.Run("crash in the swap, before its commit point", func(t *testing.T) {
-		h := setup(t, RestoreSwap, func(h *harness) {
+		h, _ := setup(t, RestoreSwap, func(h *harness) {
 			db := fakeDB(h.dataDir)
 			require.NoError(t, os.Rename(db.DBDir(), db.DBDir()+".bak-x"))
 			require.NoError(t, os.Rename(db.WALDir(), db.WALDir()+".bak-x"))
@@ -550,12 +550,13 @@ func TestRestoreResume(t *testing.T) {
 		assert.Empty(t, backups(t, h))
 	})
 	t.Run("crash after the commit point", func(t *testing.T) {
-		h := setup(t, RestoreSwap, func(h *harness) {
+		h, p := setup(t, RestoreSwap, func(h *harness) {
 			db := fakeDB(h.dataDir)
 			require.NoError(t, os.Rename(db.DBDir(), db.DBDir()+".bak-x"))
 			require.NoError(t, os.Rename(db.WALDir(), db.WALDir()+".bak-x"))
 			require.NoError(t, os.Rename(filepath.Join(h.dataDir, "db.new"), db.DBDir()))
 		})
+		p.peers = tipPeers // the confirmation needs a trusted peer's height
 		require.NoError(t, h.runUntil(t, lastRestore(t, h)))
 		st := h.state(t)
 		assert.Equal(t, RestoreDone, st.LastRestore.Result, h.logs.String())
@@ -569,7 +570,7 @@ func TestRestoreResume(t *testing.T) {
 	}
 	t.Run("confirm resumed past its deadline", func(t *testing.T) {
 		// The deadline runs from the swap, not from this start.
-		h := setup(t, RestoreConfirm, func(h *harness) {
+		h, _ := setup(t, RestoreConfirm, func(h *harness) {
 			swapped(h)
 			db := fakeDB(h.dataDir)
 			require.NoError(t, os.Rename(db.WALDir(), db.WALDir()+".bak-x"))
@@ -583,9 +584,21 @@ func TestRestoreResume(t *testing.T) {
 		assert.Equal(t, int64(90), readHeight(h.dataDir))
 		assert.FileExists(t, filepath.Join(fakeDB(h.dataDir).WALDir(), "wal"))
 	})
+	t.Run("no trusted peer: no confirmation", func(t *testing.T) {
+		// catching_up=false alone is no evidence: tm2 leaves block sync
+		// when no peer reported its height.
+		h, _ := setup(t, RestoreConfirm, func(h *harness) {
+			swapped(h)
+			h.cfg.Restore.ConfirmAfter = time.Second
+			require.NoError(t, h.update(t, func(st *State) { st.Restoring.SwappedAt = time.Now() }))
+		})
+		require.NoError(t, h.runUntil(t, lastRestore(t, h)))
+		assert.Equal(t, RestoreRolledBack, h.state(t).LastRestore.Result, h.logs.String())
+		assert.Equal(t, int64(90), readHeight(h.dataDir))
+	})
 	t.Run("rollback of a node that had no WAL", func(t *testing.T) {
 		// The WAL the snapshot's run wrote goes: it belongs to the snapshot.
-		h := setup(t, RestoreRollback, func(h *harness) {
+		h, _ := setup(t, RestoreRollback, func(h *harness) {
 			swapped(h)
 			wal := fakeDB(h.dataDir).WALDir()
 			require.NoError(t, os.WriteFile(filepath.Join(wal, "wal"), []byte("snapshot wal"), 0o600))
@@ -651,6 +664,9 @@ func TestCheckRestorePaths(t *testing.T) {
 	// store -> secrets: a path that reads as safe but resolves into secrets/.
 	require.NoError(t, os.Symlink(filepath.Join(data, "secrets"), filepath.Join(data, "store")))
 	require.NoError(t, CheckRestorePaths(data, ok))
+	fresh := ok
+	fresh.wal = filepath.Join(data, "wal2", "cs.wal") // no WAL directory yet
+	require.NoError(t, CheckRestorePaths(data, fresh), "a fresh node")
 	for name, bad := range map[string]pathsDB{
 		"db is the data dir":     {db: data, wal: ok.wal},
 		"wal is the data dir":    {db: ok.db, wal: data},
@@ -677,3 +693,29 @@ func (p pathsDB) KeepPaths() []string                            { return p.keep
 func (p pathsDB) WALDir() string                                 { return p.wal }
 func (pathsDB) DBHeight(string) (int64, string, error)           { return 0, "", nil }
 func (pathsDB) BlockMeta(string, int64) (BlockMeta, bool, error) { return BlockMeta{}, false, nil }
+
+// The request file goes to whichever side takes it first: the supervisor
+// claiming it, or gnosupervisor restore withdrawing it.
+func TestRestoreRequestClaim(t *testing.T) {
+	data := t.TempDir()
+	c := &Config{DataDir: data}
+	at := time.Now().UTC()
+	require.NoError(t, WriteRestoreRequest(data, RestoreRequest{At: at}))
+	req, err := c.readRestoreRequest()
+	require.NoError(t, err)
+	require.NotNil(t, req, "reading leaves the request in place")
+	got, err := c.claimRestoreRequest()
+	require.NoError(t, err)
+	assert.True(t, got)
+	gone, err := WithdrawRestoreRequest(data, at)
+	require.NoError(t, err)
+	assert.False(t, gone, "claimed: not withdrawn")
+
+	require.NoError(t, WriteRestoreRequest(data, RestoreRequest{At: at}))
+	gone, err = WithdrawRestoreRequest(data, at)
+	require.NoError(t, err)
+	assert.True(t, gone)
+	got, err = c.claimRestoreRequest()
+	require.NoError(t, err)
+	assert.False(t, got, "withdrawn: not claimed")
+}

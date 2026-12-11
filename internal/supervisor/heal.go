@@ -248,6 +248,11 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 	sig := &signatures{}
 	var lastHeight int64 // the last height the node reported, for alerts
 	samples := 0
+	// An automatic restore that did not stop the child (refused, failed)
+	// is tried again at the same height only After later.
+	var retryHeight int64
+	var retryAt time.Time
+	var lastRequest time.Time // the operator request last logged
 	t := time.NewTicker(c.PollInterval)
 	defer t.Stop()
 	for {
@@ -293,7 +298,10 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 		} else if req, err := c.readRestoreRequest(); err != nil {
 			c.Log.Error("restore: unreadable request from gnosupervisor restore", "err", err)
 		} else if req != nil {
-			c.Log.Info("restore: gnosupervisor restore asks for a restore", "force_network_stall", req.ForceNetworkStall)
+			if !req.At.Equal(lastRequest) {
+				lastRequest = req.At
+				c.Log.Info("restore: gnosupervisor restore asks for a restore", "force_network_stall", req.ForceNetworkStall)
+			}
 			switch c.operatorRestore(ctx, l, det, o, s, *req, events) {
 			case requestStopped:
 				return
@@ -372,6 +380,9 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 					c.proposeRestore(ctx, rep, s, peersMax, args)
 					continue
 				}
+				if s.Height == retryHeight && time.Now().Before(retryAt) {
+					continue
+				}
 				if fresh := c.Probe.Sample(ctx); fresh.Err != nil || fresh.Height != s.Height {
 					det.Observe(fresh)
 					continue
@@ -379,6 +390,7 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 				if c.runRestore(ctx, l, s, string(cond), false, peersMax, events) {
 					return
 				}
+				retryHeight, retryAt = s.Height, time.Now().Add(c.Restore.After)
 				continue
 			}
 		}

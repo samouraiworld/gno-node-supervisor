@@ -29,13 +29,15 @@ The supervisor takes the highest snapshot the index lists for the node's chain. 
 - the halt guard allows it: no halt pending or voted ahead, no switch in progress or just made, halt params readable. A `network-stall` is never restored;
 - the restore budget allows it: `--max-restores-per-day` (1) in any 24 hours, kept in the state file. A restore due beyond it stops heal (`heal-exhausted`).
 
+A restore refused before its download (no snapshot, too little space, a snapshot above the trusted peers) spends no budget; it is tried again at the same height only `--restore-after` later.
+
 **On a validator**, heal stops at `heal-restore-proposed` (the snapshot, its height, the trusted peers' height) and never restarts it again for that condition. The operator decides, on the host:
 
 ```
 gnosupervisor restore --data-dir <dir> [--force-network-stall]
 ```
 
-The command needs the supervisor running: it writes a request file (`gnosupervisor.restore`) in the data directory, the supervisor picks it up at its next poll and runs the same steps and checks, and the command follows the state file until the restore ends (exit 0 only when it is done). The supervisor refuses the request when the halt guard holds, when the node commits blocks, when no trusted peer reports its height for 10 minutes (the request waits for one until then), or in a `network-stall` unless `--force-network-stall` is given: a node restored during a stall waits like the others, and a validator's signer then refuses the round it lost. A request older than 30 minutes when the supervisor reads it is refused: run the command again. A command that leaves without a result (interrupted, or past `--wait`) withdraws its request if the supervisor has not taken it yet. An operator's restore is not counted against the budget.
+The command needs the supervisor running: it writes a request file (`gnosupervisor.restore`) in the data directory, the supervisor picks it up at its next poll and runs the same steps and checks, and the command follows the state file until the restore ends (exit 0 only when it is done). The supervisor refuses the request when the halt guard holds, when the node commits blocks, when no trusted peer reports its height for 10 minutes (the request waits for one until then), or in a `network-stall` unless `--force-network-stall` is given: a node restored during a stall waits like the others, and a validator's signer then refuses the round it lost. A request older than 30 minutes when the supervisor reads it is refused: run the command again. The supervisor claims the request file with one rename before it acts on it, and the command withdraws it the same way when it leaves without a result (interrupted, or past `--wait`): only one side gets it, and the command says which. A request waiting for a trusted peer is not claimed yet, so it can still be withdrawn. The command reports only an operator restore's result, never an automatic one's. An operator's restore is not counted against the budget.
 
 ## Steps
 
@@ -45,7 +47,7 @@ The state file records `restoring {step, snapshot, ...}` before each step, so a 
 2. **extract**: unpacked into `<db>.new` beside `db/`, then the archive is removed. Only directories and regular files under `db/` are accepted (no link, device, absolute path or `..`). The unpacked size and the number of entries (1,000,000) are capped, and the extraction stops when the free space would drop below `--min-free-after-restore`. Files and directories are synced.
 3. **check** (the node runs): the snapshot's committed height S and chain are read offline from `<db>.new`. S must be the height the index announced, must not be above the highest height a trusted peer has committed (its working height minus one), and the release for S is resolved and prepared (its startup gates checked) before the node is touched. The node is sampled once more: a block committed or a halt recorded during the download ends the restore.
 4. **swap** (the node stopped, its exit confirmed): checked against the old db, read offline: S must not be below the last halt the node had crossed, nor `--max-restore-regression` (2000) blocks or more below its committed height; and the snapshot must hold its own block S and the block at min(old height, S), whose hash and validator set hash must match the old db's (continuity). An old db that cannot be read, or lacks that block, is logged and does not block the restore. Then `db/` and the WAL directory are renamed to `<dir>.bak-<UTC time>`, and `<db>.new` to `db/`; each rename is synced. That last rename is the commit point.
-5. **confirm**: the node starts on the snapshot. Within `--restore-confirm-after` (20 min) of the swap it must report `catching_up=false` while most trusted peers are not two or more blocks ahead of it, then commit one more block. The deadline runs from the swap: a supervisor restarted meanwhile does not extend it. The restore is then done, and backups beyond `--backups-keep` (1) are removed.
+5. **confirm**: the node starts on the snapshot. Within `--restore-confirm-after` (20 min) of the swap it must report `catching_up=false` while at least one trusted peer reports its height and most trusted peers are not two or more blocks ahead of it, then commit one more block. The deadline runs from the swap: a supervisor restarted meanwhile does not extend it. The restore is then done, and backups beyond `--backups-keep` (1) are removed.
 
 The continuity check runs once the node is stopped (the spec lists it before the stop): the old db can only be read consistently while gnoland does not write it. A failed check still leaves the node's data untouched.
 
@@ -78,7 +80,9 @@ The continuity check runs once the node is stopped (the spec lists it before the
 
 ## Limits
 
-- The snapshot's origin is not authenticated: integrity only (sha256 from the same server). Signed manifests are required before validators could ever be restored automatically.
+- The snapshot's origin is not authenticated: integrity only (sha256 from the same server). Signed manifests are required before validators could ever be restored automatically. An operator restore of a validator trusts the source as much as the operator does: the height and continuity checks limit, not prevent, a forged snapshot, and continuity cannot be checked when the old db is unreadable (often the reason for the restore).
+- A `db/` or WAL directory that is a mount point cannot be moved aside: such a node gets no restore.
+- The confirmation's first caught-up height is kept in memory: a supervisor restarted during the confirmation waits for one more block, within the same deadline.
 - Only a `db/` directory under a separate path from `secrets/` and `config/` is restored: a data directory whose `db_dir` or `wal_file` would make the move take something else along (the data directory itself, an ancestor of `secrets/`) gets no restore, and `--snapshot-restore` refuses to start on it.
 - A restore needs the trusted peers' heights: a node with no trusted peer connected, or with a hung RPC, is never restored.
 - The free-space estimate is a ratio of the archive's size; the extraction's own floor check is the guard that holds.

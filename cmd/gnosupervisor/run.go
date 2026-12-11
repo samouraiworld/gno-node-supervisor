@@ -254,18 +254,24 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		BackupsKeep:   c.backupsKeep,
 		ExpandRatio:   c.expandRatio,
 	}
+	pathsErr := supervisor.CheckRestorePaths(dataDir, node)
+	if pathsErr == nil {
+		// Set even with restores off: a restore a previous run left before
+		// its swap is dropped with it.
+		restore.DB = node
+	}
 	if c.snapshotSource != "" {
 		src, err := snapshot.ParseSource(c.snapshotSource)
 		if err != nil {
 			return fmt.Errorf("--snapshot-source: %w", err)
 		}
-		switch err := supervisor.CheckRestorePaths(dataDir, node); {
-		case err != nil && c.snapshotRestore:
-			return err
-		case err != nil:
-			log.Warn("no snapshot restore on this node", "err", err)
+		switch {
+		case pathsErr != nil && c.snapshotRestore:
+			return pathsErr
+		case pathsErr != nil:
+			log.Warn("no snapshot restore on this node", "err", pathsErr)
 		default:
-			restore.Source, restore.DB = src, node
+			restore.Source = src
 		}
 	}
 

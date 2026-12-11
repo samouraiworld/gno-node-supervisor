@@ -139,7 +139,7 @@ func TestRestoreCmd(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 			if _, err := os.Stat(filepath.Join(dir, supervisor.RestoreRequestFile)); err == nil {
 				os.Remove(filepath.Join(dir, supervisor.RestoreRequestFile))
-				st.LastRestore = &supervisor.RestoreResult{Result: supervisor.RestoreRefused, Detail: "halt guard", At: time.Now().Add(time.Second)}
+				st.LastRestore = &supervisor.RestoreResult{Result: supervisor.RestoreRefused, Detail: "halt guard", Operator: true, At: time.Now().Add(time.Second)}
 				st.Save(dir)
 				return
 			}
