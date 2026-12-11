@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -110,4 +112,53 @@ func TestResumeLiftsHealAndStatusShowsTheBudget(t *testing.T) {
 	after, err = supervisor.LoadState(dir)
 	require.NoError(t, err)
 	assert.Nil(t, after.Stopped)
+}
+
+// gnosupervisor restore asks a running supervisor: with none running it
+// refuses, and it never starts a restore beside one in progress.
+func TestRestoreCmd(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) error {
+		return newRestoreCmd(commands.NewTestIO()).ParseAndRun(context.Background(), append([]string{"--data-dir", dir}, args...))
+	}
+	require.ErrorContains(t, run(), "no supervisor runs")
+	assert.NoFileExists(t, filepath.Join(dir, supervisor.RestoreRequestFile))
+
+	lock, err := supervisor.Lock(dir)
+	require.NoError(t, err)
+	defer lock.Close()
+	st := &supervisor.State{Restoring: &supervisor.Restore{Step: supervisor.RestoreExtract, Snapshot: "s.tar.zst"}}
+	require.NoError(t, st.Save(dir))
+	require.ErrorContains(t, run(), "in progress")
+
+	// The supervisor answers: the command reports the result.
+	st.Restoring = nil
+	require.NoError(t, st.Save(dir))
+	go func() {
+		for range 200 {
+			time.Sleep(10 * time.Millisecond)
+			if _, err := os.Stat(filepath.Join(dir, supervisor.RestoreRequestFile)); err == nil {
+				os.Remove(filepath.Join(dir, supervisor.RestoreRequestFile))
+				st.LastRestore = &supervisor.RestoreResult{Result: supervisor.RestoreRefused, Detail: "halt guard", At: time.Now().Add(time.Second)}
+				st.Save(dir)
+				return
+			}
+		}
+	}()
+	require.ErrorContains(t, run("--poll", "10ms"), "restore refused")
+}
+
+// resume clears the restore budget with the restarts.
+func TestResumeClearsRestores(t *testing.T) {
+	dir := t.TempDir()
+	st := &supervisor.State{Heal: &supervisor.HealState{
+		Exhausted: &supervisor.Stop{Reason: supervisor.HealExhausted, Height: 9},
+		Restores:  []time.Time{time.Now()},
+	}}
+	require.NoError(t, st.Save(dir))
+	require.NoError(t, newResumeCmd(commands.NewTestIO()).ParseAndRun(context.Background(), []string{"--data-dir", dir}))
+	got, err := supervisor.LoadState(dir)
+	require.NoError(t, err)
+	assert.Nil(t, got.Heal.Exhausted)
+	assert.Empty(t, got.Heal.Restores)
 }

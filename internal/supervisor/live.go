@@ -362,7 +362,8 @@ func (l *live) resolveLeg(height int64) (Leg, error) {
 		// A switch is recorded only once the node has committed its halt:
 		// the data directory went back (restored, or damaged). Running the
 		// ledger's release here could cross that halt again to another
-		// digest; restores are milestone 4's.
+		// digest. The supervisor's own restore refuses such a snapshot
+		// (swapRefusal).
 		return Leg{}, fmt.Errorf("the node's committed height %d is below the switch at %d the state file records: "+
 			"the data directory went back; stopping", height, last.Height)
 	}

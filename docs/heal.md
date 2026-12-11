@@ -1,6 +1,6 @@
-# Heal (milestone 3)
+# Heal (milestones 3 and 4)
 
-Heal restarts a gnoland node that is stuck at the chain's tip. It watches the node through the node's own RPC, never through an outside one. It never acts at a halt, or when it cannot tell whether the chain is halted. A restart budget, kept in the state file, bounds what it does. Restoring a snapshot is milestone 4: heal only restarts the node, and no heal code removes or replaces node data.
+Heal restarts a gnoland node that is stuck at the chain's tip. It watches the node through the node's own RPC, never through an outside one. It never acts at a halt, or when it cannot tell whether the chain is halted. A restart budget, kept in the state file, bounds what it does. A restart comes first; on a sentry that opted in, a snapshot restore comes next ([`restore.md`](restore.md)); a validator is restored by its operator only.
 
 Heal is **off** unless `gnosupervisor run --heal` is given. Without the flag the supervisor still classifies the node, raises the alerts and serves the metrics below. It restarts nothing, and the restarts after a crash keep the milestone 2 rule.
 
@@ -17,7 +17,7 @@ Once the node has committed no block for `--stuck-after` (10 minutes by default)
 
 | Condition | When | What heal does |
 | --- | --- | --- |
-| `behind-stuck` | not catching up, and most of the connected trusted peers work two or more blocks ahead | restart |
+| `behind-stuck` | not catching up, and most of the connected trusted peers work two or more blocks ahead | restart; still stuck `--restore-after` later at the same height: restore on a sentry with `--snapshot-restore`, alert `heal-restore-proposed` on a validator ([`restore.md`](restore.md)) |
 | `sync-stuck` | catching up (block sync), no progress, and a trusted peer connected (with none, block sync never reports caught up: that is `no-peers`) | restart |
 | `no-peers` | no trusted peer connected: no evidence either way | restart, except on a validator (alert `node-stuck`) |
 | `network-stall` | most trusted peers work on our height (± 1): the network is stalled, not the node | alert `network-stall`, never restart |
@@ -64,7 +64,8 @@ Heal raises the following alerts. A lasting condition is raised again every 30 m
 | Event | Meaning |
 | --- | --- |
 | `heal-restart` | heal recorded a restart and stops the node to start it again |
-| `heal-exhausted` | heal wanted a restart the budget does not allow; heal stops |
+| `heal-exhausted` | heal wanted a restart (or a restore) the budget does not allow, or a restore was rolled back; heal stops |
+| `heal-restore-*` | the snapshot restore's steps: see [`restore.md`](restore.md) |
 | `crash-loop` | gnoland kept exiting beyond the budget; the supervisor stops (exit 3) |
 | `network-stall` | the trusted peers are at our height: the network is stalled |
 | `node-stuck` | stuck, but heal does not restart: heal is off, or the evidence is unclear |
@@ -89,10 +90,11 @@ The signature check reads the validator address from `/status`, never from a key
 | `gnosupervisor_heal_condition{condition}`, `gnosupervisor_heal_blocked` | the heal class, and whether the halt guard holds heal back |
 | `gnosupervisor_heal_restarts_total{reason}`, `gnosupervisor_heal_budget_left` | restarts by reason (a condition, or `crash`), restarts left |
 | `gnosupervisor_alerts_total{event}`, `gnosupervisor_validator_missed_blocks` | alerts, consecutive missed signatures |
+| `gnosupervisor_restore_step{step}`, `gnosupervisor_restores_total{result}`, `gnosupervisor_restore_budget_left` | the snapshot restore ([`restore.md`](restore.md)) |
 
 ## Replacing the Ansible autoheal, node by node
 
-The Ansible autoheal role of gno-validator-tools restarts a stuck node and restores a snapshot. It does not recognise a voted halt. Heal replaces its restart part, and the snapshot restore comes in milestone 4. Only one healer may act on a node at a time (design spec 6.1):
+The Ansible autoheal role of gno-validator-tools restarts a stuck node and restores a snapshot. It does not recognise a voted halt. Heal replaces its restart part, and its snapshot restore ([`restore.md`](restore.md)). Only one healer may act on a node at a time (design spec 6.1):
 
 1. Run the supervisor on the node first without `--heal`: it raises `node-stuck`, `network-stall` and `halt-unknown` where it would act, while the Ansible timer still heals.
 2. To switch the node over, disable that node's Ansible autoheal timer, then start the supervisor with `--heal`, and with `--role validator` on a validator. Set `persistent_peers` or `--trusted-peers` to the peers you trust: with none, every stall is `no-peers` and leads to a restart.

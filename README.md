@@ -4,9 +4,9 @@
 
 Built on [gno.land](https://gno.land).
 
-## Status: milestone 3
+## Status: milestone 4
 
-Design and scope: [`docs/adr-upgrade-supervisor.md`](docs/adr-upgrade-supervisor.md) (milestone 1, ported from [gnolang/gno#6530](https://github.com/gnolang/gno/pull/6530)), the live halt below, and [`docs/heal.md`](docs/heal.md) (heal, alerts, metrics).
+Design and scope: [`docs/adr-upgrade-supervisor.md`](docs/adr-upgrade-supervisor.md) (milestone 1, ported from [gnolang/gno#6530](https://github.com/gnolang/gno/pull/6530)), the live halt below, [`docs/heal.md`](docs/heal.md) (heal, alerts, metrics) and [`docs/restore.md`](docs/restore.md) (snapshot restore).
 
 What it does:
 
@@ -14,13 +14,14 @@ What it does:
 - **live halt switch**: at the chain's tip, a halt GovDAO votes is prepared ahead (the release its version floor names is resolved, its signature verified, its image pulled) and the node is switched to it when it reaches the halt;
 - `--prepare-only`: the same preparation, but the node is stopped at the halt and the operator switches;
 - **heal** (`--heal`, off by default): restarts a node stuck at the tip (behind its trusted peers, stuck in block sync, or with no trusted peer), within a restart budget kept in the state file; never at a halt, never while the halt state is unknown, never during a network stall ([`docs/heal.md`](docs/heal.md));
+- **snapshot restore**: a sentry still behind its trusted peers after a restart is restored from a snapshot whose sha256 is checked (`--snapshot-restore`, off by default); a validator only when its operator runs `gnosupervisor restore`; the old db is kept aside until the restored node has caught up, and rolled back if it does not; `secrets/` is never touched ([`docs/restore.md`](docs/restore.md));
 - alerts as log lines and, with `GNOSUPERVISOR_WEBHOOK_URL`, as JSON posted to a webhook; Prometheus metrics with `--metrics-addr`;
 - runs as a systemd service or as the main process of a container (no Docker socket);
 - pulls each release by image digest and verifies every byte against that digest; a release chosen by a vote must carry a signature of gnolang's release workflow for its own tag.
 
 What it does not do yet:
 
-- no snapshot restore (milestone 4), no operator approval gate (`require_approval`);
+- no operator approval gate (`require_approval`); snapshot sources are not authenticated (sha256 integrity only);
 - live halts are detected from the node's height and the chain's halt params over the node's RPC (the handoff of gnolang/gno#6528 is not used);
 - no published, signed image of the supervisor itself.
 
@@ -56,6 +57,7 @@ gnosupervisor run \
 - `--poll-interval` (5 s), `--halt-confirm-after` (60 s): how often the node is polled, and how long it must sit at a scheduled halt before the halt is confirmed.
 - `--platform` (default: the host's), `--registry` (a registry base URL replacing `https://<host>` of every image reference: a mirror), `--stop-timeout`, `--max-restarts`, `--log-format text|json`.
 - `--heal`, `--role validator|sentry|snapshotter` (required with `--heal`), `--node-name`, `--trusted-peers`, `--stuck-after` (10 min), `--max-restarts-per-hour` (3), `--max-plausible-gap` (10000), `--missed-blocks-alert` (20), `--downtime-alert-after` (5 min), `--metrics-addr`: heal, alerts and metrics, see [`docs/heal.md`](docs/heal.md). The webhook URL is read from `GNOSUPERVISOR_WEBHOOK_URL` only, and never logged.
+- `--snapshot-source` (`https://snapshots.gno.land`; an `https://` URL or an absolute directory; empty: no restore), `--snapshot-restore` (off; sentry with `--heal` only), `--restore-after` (20 min), `--max-restores-per-day` (1), `--restore-confirm-after` (20 min), `--min-free-after-restore` (10GiB), `--max-restore-regression` (2000 blocks), `--backups-keep` (1), `--snapshot-expand-ratio` (3): the snapshot restore, see [`docs/restore.md`](docs/restore.md).
 
 The supervisor takes a lock on the data directory, forwards `SIGINT`/`SIGTERM` to gnoland, and kills it after `--stop-timeout`. Logs go to stderr; gnoland's output is passed through.
 
@@ -116,13 +118,14 @@ A devnet signs with a test identity: a `trusted_root` of its own and `"transpare
 
 ### State file and operator commands
 
-`gnosupervisor.state` in the data directory (JSON, mode 0600, owned by the supervisor's user; the data directory must be owned by that user and writable by no one else) records the live switches made, the pending halt and its prepared release, a switch in progress, and a stop only the operator lifts. It is written atomically before every action. A node whose committed height is below a switch the state file records (a restored data directory) stops the supervisor. The release that runs block `h + 1` is the ledger's for the heights the ledger covers, and the state file's above the last halt the ledger records; a ledger and a state file that disagree on a halt both record stop the supervisor. A supervisor killed in the middle of a switch resumes it from the state file.
+`gnosupervisor.state` in the data directory (JSON, mode 0600, owned by the supervisor's user; the data directory must be owned by that user and writable by no one else) records the live switches made, the pending halt and its prepared release, a switch in progress, and a stop only the operator lifts. It is written atomically before every action. A node whose committed height is below a switch the state file records (a data directory restored outside the supervisor) stops the supervisor; the supervisor's own restore refuses such a snapshot. A restore in progress (`restoring`) is resumed or undone from it ([`docs/restore.md`](docs/restore.md)). The release that runs block `h + 1` is the ledger's for the heights the ledger covers, and the state file's above the last halt the ledger records; a ledger and a state file that disagree on a halt both record stop the supervisor. A supervisor killed in the middle of a switch resumes it from the state file.
 
-A stop the operator lifts makes `gnosupervisor run` exit with code 3, at once and at every restart. These commands take the data directory lock, so they refuse to run beside a supervisor:
+A stop the operator lifts makes `gnosupervisor run` exit with code 3, at once and at every restart. These commands take the data directory lock, so they refuse to run beside a supervisor (except `restore`, which needs one):
 
 - `gnosupervisor status --data-dir <dir>` prints the state file, with the heal budget left (`heal_budget_left`);
 - `gnosupervisor switch --data-dir <dir>` approves the switch a `--prepare-only` supervisor stopped at, or a halt it could not confirm (`halt-state-unknown`); the next `run` switches;
-- `gnosupervisor resume --data-dir <dir>` lifts another stop (a failed switch, a crash loop) or a heal that spent its budget (`heal-exhausted`), and clears the restarts counted in the budget;
+- `gnosupervisor resume --data-dir <dir>` lifts another stop (a failed switch, a crash loop) or a heal that spent its budget (`heal-exhausted`), and clears the restarts and restores counted in the budgets;
+- `gnosupervisor restore --data-dir <dir> [--force-network-stall]` asks the running supervisor to restore its node from the latest snapshot, with all the checks of heal's restore, and follows it to the end; this is the only way a validator is restored;
 - `gnosupervisor init --ledger <upgrades.json> --version vX.Y.Z@sha256:<digest>` records the release of a node that crossed a halt the ledger does not record yet, without this supervisor; its signature must pass the release policy, and it must be a release tag above the ledger's last release (no pre-release on gnoland-1). A node past such a halt without that record runs the ledger's last release, which gnoland refuses to start.
 
 ## Artifacts
