@@ -146,6 +146,37 @@ func TestRestoreCmd(t *testing.T) {
 		}
 	}()
 	require.ErrorContains(t, run("--poll", "10ms"), "restore refused")
+
+	// No answer within --wait: the command withdraws its own request.
+	require.NoError(t, (&supervisor.State{}).Save(dir))
+	require.ErrorContains(t, run("--poll", "10ms", "--wait", "50ms"), "did not end within")
+	assert.NoFileExists(t, filepath.Join(dir, supervisor.RestoreRequestFile))
+
+	// Another request is left alone.
+	other := supervisor.RestoreRequest{At: time.Now().Add(-time.Minute)}
+	require.NoError(t, supervisor.WriteRestoreRequest(dir, other))
+	gone, err := supervisor.WithdrawRestoreRequest(dir, time.Now())
+	require.NoError(t, err)
+	assert.False(t, gone)
+	assert.FileExists(t, filepath.Join(dir, supervisor.RestoreRequestFile))
+}
+
+// resume --drop-restore forgets a restore left in progress, and only that.
+func TestResumeDropRestore(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) error {
+		return newResumeCmd(commands.NewTestIO()).ParseAndRun(context.Background(), append([]string{"--data-dir", dir}, args...))
+	}
+	require.NoError(t, (&supervisor.State{}).Save(dir))
+	require.ErrorContains(t, run("--drop-restore"), "no restore is in progress")
+
+	st := &supervisor.State{Restoring: &supervisor.Restore{Step: supervisor.RestoreRollback, Snapshot: "s.tar.zst"}}
+	require.NoError(t, st.Save(dir))
+	require.ErrorContains(t, run(), "not stopped", "a plain resume leaves the restore")
+	require.NoError(t, run("--drop-restore"))
+	got, err := supervisor.LoadState(dir)
+	require.NoError(t, err)
+	assert.Nil(t, got.Restoring)
 }
 
 // resume clears the restore budget with the restarts.

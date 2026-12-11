@@ -138,15 +138,32 @@ func loadStateAt(dir string) (sm.State, error) {
 }
 
 // DBDir is the node's db directory.
-func (n *Node) DBDir() string { return n.cfg.DBDir() }
+func (n *Node) DBDir() string { return filepath.Clean(n.cfg.DBDir()) }
 
 // WALDir is the directory of the node's consensus WAL, moved aside with db/
 // by a restore (spec 4.3 step 6).
-func (n *Node) WALDir() string { return filepath.Dir(n.cfg.Consensus.WalFile()) }
+func (n *Node) WALDir() string { return filepath.Clean(filepath.Dir(n.cfg.Consensus.WalFile())) }
+
+// KeepPaths are the node's files a restore must never move, wherever its
+// config puts them: the p2p key, the signer's key and state, the config.
+func (n *Node) KeepPaths() []string {
+	keep := []string{n.cfg.NodeKeyFile(), configPath(n.DataDir)}
+	if pv := n.cfg.Consensus.PrivValidator; pv != nil {
+		keep = append(keep, pv.SignStatePath(), pv.LocalSignerPath())
+	}
+	return keep
+}
 
 // DBHeight reads, offline, the committed height and the chain of the db
 // directory dir (a node's db/, or a snapshot unpacked beside it).
-func (n *Node) DBHeight(dir string) (int64, string, error) {
+func (n *Node) DBHeight(dir string) (h int64, chain string, err error) {
+	// The db may be a snapshot from elsewhere: a panic in pebble on a
+	// crafted file is an error, not the supervisor's end.
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("read the state in %s: %v", dir, r)
+		}
+	}()
 	st, err := loadStateAt(dir)
 	return st.LastBlockHeight, st.ChainID, err
 }
@@ -154,7 +171,12 @@ func (n *Node) DBHeight(dir string) (int64, string, error) {
 // BlockMeta reads, offline, the hash and the validator set hash of block h
 // in the block store of the db directory dir; ok is false when the block
 // store does not hold block h.
-func (n *Node) BlockMeta(dir string, h int64) (BlockMeta, bool, error) {
+func (n *Node) BlockMeta(dir string, h int64) (meta BlockMeta, ok bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			meta, ok, err = BlockMeta{}, false, fmt.Errorf("read block meta %d in %s: %v", h, dir, r)
+		}
+	}()
 	if _, err := os.Stat(filepath.Join(dir, "blockstore.db")); errors.Is(err, os.ErrNotExist) {
 		return BlockMeta{}, false, nil
 	}

@@ -162,6 +162,13 @@ func Run(ctx context.Context, c Config) error {
 	// panicked: the halt the node exited at with code 2 (any panic) before.
 	var probed, panicked int64
 	for {
+		if r := l.restoring(); r != nil && (r.Step == RestoreDownload || r.Step == RestoreExtract || r.Step == RestoreCheck) {
+			// No watcher runs now: a restore it left before the swap (its
+			// child exited meanwhile) is dropped, the node untouched.
+			if err := l.endRestore(RestoreFailed, "gnoland stopped before the swap: the node's db is untouched"); err != nil {
+				return err
+			}
+		}
 		height, err := c.Node.CommittedHeight()
 		if err != nil {
 			return err
@@ -364,6 +371,15 @@ func Run(ctx context.Context, c Config) error {
 			continue
 		}
 
+		if r := l.restoring(); r != nil && r.Step == RestoreConfirm {
+			// The restored node failed before it caught up: put the old db
+			// back rather than retry the snapshot, whatever the exit code.
+			if err := l.rollbackRestore(fmt.Sprintf("gnoland %s exited with code %d at height %d on the snapshot", leg.Version, code, after)); err != nil {
+				return err
+			}
+			failures = 0
+			continue
+		}
 		if code == 2 && c.unknownHalt(leg, height, after) {
 			// Code 2 is an unrecovered panic, and a governance halt is one: a
 			// halt neither the ledger nor the chain's params (as last read)
@@ -376,15 +392,6 @@ func Run(ctx context.Context, c Config) error {
 				return err
 			}
 			return unknownHaltError("gnoland "+leg.Version, after)
-		}
-		if r := l.restoring(); r != nil && r.Step == RestoreConfirm {
-			// The restored node failed before it caught up: put the old db
-			// back rather than retry the snapshot.
-			if err := l.rollbackRestore(fmt.Sprintf("gnoland %s exited with code %d at height %d on the snapshot", leg.Version, code, after)); err != nil {
-				return err
-			}
-			failures = 0
-			continue
 		}
 		if after > height {
 			failures = 0 // it made progress before failing
@@ -692,7 +699,9 @@ func (c Config) runChild(ctx context.Context, l *live, leg Leg, art Artifact) (i
 		// recorded already, so it is heal's, not a crash.
 		select {
 		case e := <-events:
-			if e.heal != "" {
+			// A heal restart, or a restore handed over for the swap (or
+			// its rollback): the decision is recorded, the child is gone.
+			if e.heal != "" || e.restore != nil || e.rollback != "" {
 				ev = e
 			}
 		default:

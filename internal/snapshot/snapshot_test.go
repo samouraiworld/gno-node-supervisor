@@ -198,13 +198,13 @@ func TestExtract(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "a.tar.zst")
 	must(t, os.WriteFile(p, archive, 0o600))
 	dest := filepath.Join(t.TempDir(), "db.new")
-	must(t, Extract(p, dest, Limits{MaxBytes: 1 << 20}))
+	must(t, Extract(context.Background(), p, dest, Limits{MaxBytes: 1 << 20}))
 	b, err := os.ReadFile(filepath.Join(dest, "state.db", "000001.sst"))
 	must(t, err)
 	if string(b) != "state" {
 		t.Fatalf("content %q", b)
 	}
-	if err := Extract(p, dest, Limits{MaxBytes: 1 << 20}); err == nil {
+	if err := Extract(context.Background(), p, dest, Limits{MaxBytes: 1 << 20}); err == nil {
 		t.Fatal("extracted over an existing directory")
 	}
 }
@@ -215,20 +215,23 @@ func TestExtractRefusals(t *testing.T) {
 		lim     Limits
 		want    string
 	}{
-		"escape":       {[]tarEntry{{name: "db/../secrets/x", typ: tar.TypeReg, body: "x"}}, Limits{MaxBytes: 100}, "refused path"},
-		"outside db":   {[]tarEntry{{name: "secrets/priv_validator_key.json", typ: tar.TypeReg, body: "x"}}, Limits{MaxBytes: 100}, "outside db/"},
-		"absolute":     {[]tarEntry{{name: "/etc/passwd", typ: tar.TypeReg, body: "x"}}, Limits{MaxBytes: 100}, "refused path"},
-		"symlink":      {[]tarEntry{{name: "db/", typ: tar.TypeDir}, {name: "db/l", typ: tar.TypeSymlink, link: "/etc"}}, Limits{MaxBytes: 100}, "refused"},
-		"hardlink":     {[]tarEntry{{name: "db/", typ: tar.TypeDir}, {name: "db/l", typ: tar.TypeLink, link: "db/x"}}, Limits{MaxBytes: 100}, "refused"},
-		"bomb":         {goodEntries, Limits{MaxBytes: 6}, "more than"},
-		"no space":     {goodEntries, Limits{MaxBytes: 100, Free: func() (uint64, error) { return 10, nil }, MinFree: 8}, "not enough free space"},
-		"db is a file": {[]tarEntry{{name: "db", typ: tar.TypeReg, body: "x"}}, Limits{MaxBytes: 100}, "not a directory"},
+		"escape":           {[]tarEntry{{name: "db/../secrets/x", typ: tar.TypeReg, body: "x"}}, Limits{MaxBytes: 100}, "refused path"},
+		"outside db":       {[]tarEntry{{name: "secrets/priv_validator_key.json", typ: tar.TypeReg, body: "x"}}, Limits{MaxBytes: 100}, "outside db/"},
+		"absolute":         {[]tarEntry{{name: "/etc/passwd", typ: tar.TypeReg, body: "x"}}, Limits{MaxBytes: 100}, "refused path"},
+		"symlink":          {[]tarEntry{{name: "db/", typ: tar.TypeDir}, {name: "db/l", typ: tar.TypeSymlink, link: "/etc"}}, Limits{MaxBytes: 100}, "refused"},
+		"hardlink":         {[]tarEntry{{name: "db/", typ: tar.TypeDir}, {name: "db/l", typ: tar.TypeLink, link: "db/x"}}, Limits{MaxBytes: 100}, "refused"},
+		"bomb":             {goodEntries, Limits{MaxBytes: 6}, "more than"},
+		"no space":         {goodEntries, Limits{MaxBytes: 100, Free: func() (uint64, error) { return 10, nil }, MinFree: 8}, "not enough free space"},
+		"db is a file":     {[]tarEntry{{name: "db", typ: tar.TypeReg, body: "x"}}, Limits{MaxBytes: 100}, "not a directory"},
+		"too many entries": {goodEntries, Limits{MaxBytes: 100, MaxEntries: 3}, "more than 3 entries"},
+		"empty dirs eat space": {[]tarEntry{{name: "db/", typ: tar.TypeDir}, {name: "db/a/", typ: tar.TypeDir}},
+			Limits{MaxBytes: 100, Free: func() (uint64, error) { return 5000, nil }, MinFree: 2000}, "not enough free space"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			p := filepath.Join(t.TempDir(), "a.tar.zst")
 			must(t, os.WriteFile(p, makeArchive(t, tc.entries), 0o600))
-			err := Extract(p, filepath.Join(t.TempDir(), "db.new"), tc.lim)
+			err := Extract(context.Background(), p, filepath.Join(t.TempDir(), "db.new"), tc.lim)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
@@ -245,5 +248,32 @@ func TestNeed(t *testing.T) {
 	}
 	if got := Need(100, 1000, 3, 10); got != 100+1000+10 {
 		t.Fatalf("need = %d", got)
+	}
+}
+
+func TestExtractCancelled(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "a.tar.zst")
+	must(t, os.WriteFile(p, makeArchive(t, goodEntries), 0o600))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := Extract(ctx, p, filepath.Join(t.TempDir(), "db.new"), Limits{MaxBytes: 1 << 20}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// A redirect to plain HTTP is refused: the checksum would come from there.
+func TestRedirectToHTTPRefused(t *testing.T) {
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("{}")) }))
+	defer plain.Close()
+	tls := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://example.invalid/index.json", http.StatusFound)
+	}))
+	defer tls.Close()
+	src, err := ParseSource(tls.URL)
+	must(t, err)
+	tr := tls.Client().Transport
+	src.Client.Transport = tr
+	if _, err := src.Latest(context.Background(), "test-chain"); err == nil || !strings.Contains(err.Error(), "https only") {
+		t.Fatalf("err = %v", err)
 	}
 }

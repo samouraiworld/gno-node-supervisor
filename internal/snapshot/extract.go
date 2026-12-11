@@ -2,6 +2,7 @@ package snapshot
 
 import (
 	"archive/tar"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -26,7 +27,18 @@ type Limits struct {
 	// written. Nil Free disables the check.
 	Free    func() (uint64, error)
 	MinFree uint64
+	// MaxEntries caps the number of entries (default defaultMaxEntries):
+	// empty files and directories cost inodes and metadata, not bytes.
+	MaxEntries int
 }
+
+// defaultMaxEntries is far above a pruned node's db (tens of thousands of
+// files on gnoland-1, 2026-12).
+const defaultMaxEntries = 1_000_000
+
+// entryCost is what each entry is counted for in the free-space checks,
+// beside its size: a directory block or an inode.
+const entryCost = 4 << 10
 
 // checkEvery is how often, in bytes written, the free space is checked.
 const checkEvery = 64 << 20
@@ -41,7 +53,10 @@ const dbPrefix = "db"
 // archive's db/ becomes dest. Only directories and regular files are
 // accepted: no link, device or FIFO, no path that leaves db/. Files and
 // directories are synced. On error dest is left for the caller to remove.
-func Extract(archive, dest string, lim Limits) error {
+func Extract(ctx context.Context, archive, dest string, lim Limits) error {
+	if lim.MaxEntries == 0 {
+		lim.MaxEntries = defaultMaxEntries
+	}
 	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%s exists already", dest)
 	}
@@ -50,7 +65,11 @@ func Extract(archive, dest string, lim Limits) error {
 		return err
 	}
 	defer f.Close()
-	zr, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(1<<30))
+	// snapshots.gno.land's frames use a 2 MiB window (2026-12); 128 MiB
+	// leaves room for --long, and bounds what a crafted frame can make the
+	// supervisor allocate.
+	zr, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(128<<20),
+		zstd.WithDecoderMaxMemory(256<<20))
 	if err != nil {
 		return err
 	}
@@ -60,8 +79,12 @@ func Extract(archive, dest string, lim Limits) error {
 	}
 	tr := tar.NewReader(zr)
 	var total, sinceCheck int64
+	entries := 0
 	dirs := []string{dest}
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
@@ -73,6 +96,9 @@ func Extract(archive, dest string, lim Limits) error {
 		if err != nil {
 			return err
 		}
+		if entries++; entries > lim.MaxEntries {
+			return fmt.Errorf("snapshot has more than %d entries: refused", lim.MaxEntries)
+		}
 		if rel == "" {
 			if hdr.Typeflag != tar.TypeDir {
 				return fmt.Errorf("entry %q: db is not a directory", hdr.Name)
@@ -83,6 +109,17 @@ func Extract(archive, dest string, lim Limits) error {
 		if err := realParents(dest, target); err != nil {
 			return err
 		}
+		cost := int64(entryCost)
+		if hdr.Typeflag == tar.TypeReg && hdr.Size > 0 {
+			cost += hdr.Size
+		}
+		if sinceCheck+cost >= checkEvery || sinceCheck == 0 {
+			if err := lim.check(cost); err != nil {
+				return err
+			}
+			sinceCheck = 0
+		}
+		sinceCheck += cost
 		switch hdr.Typeflag {
 		case tar.TypeDir:
 			if err := os.Mkdir(target, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -97,13 +134,6 @@ func Extract(archive, dest string, lim Limits) error {
 				return fmt.Errorf("snapshot unpacks to more than %d bytes: refused", lim.MaxBytes)
 			}
 			total += hdr.Size
-			if sinceCheck+hdr.Size >= checkEvery || sinceCheck == 0 {
-				if err := lim.check(hdr.Size); err != nil {
-					return err
-				}
-				sinceCheck = 0
-			}
-			sinceCheck += hdr.Size
 			if err := writeFile(target, tr, hdr.Size); err != nil {
 				return fmt.Errorf("entry %q: %w", hdr.Name, err)
 			}

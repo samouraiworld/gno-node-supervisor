@@ -125,27 +125,50 @@ switches to the release resolved for the halt (still verified first).`,
 	)
 }
 
+type resumeCfg struct {
+	dataDirCfg
+	dropRestore bool
+}
+
+func (c *resumeCfg) RegisterFlags(fs *flag.FlagSet) {
+	c.dataDirCfg.RegisterFlags(fs)
+	fs.BoolVar(&c.dropRestore, "drop-restore", false, "forget a restore in progress, after repairing the node's db by hand")
+}
+
 func newResumeCmd(io commands.IO) *commands.Command {
-	cfg := &dataDirCfg{}
+	cfg := &resumeCfg{}
 	return commands.NewCommand(
 		commands.Metadata{
 			Name:       "resume",
-			ShortUsage: "resume [--data-dir <dir>]",
+			ShortUsage: "resume [--data-dir <dir>] [--drop-restore]",
 			ShortHelp:  "lift a stop the supervisor recorded (a failed switch, a crash loop, heal-exhausted)",
 			LongHelp: `Lifts a stop only the operator can lift: a failed switch, a crash loop
 (crash-loop), or a heal that spent its restart budget (heal-exhausted). It
 also clears the restarts counted against the budget. Stop the supervisor
-first: this command takes the data directory lock.`,
+first: this command takes the data directory lock.
+
+--drop-restore forgets a restore the supervisor could not finish or roll back
+(it resumes one at every start). Use it only after putting the node's db/ and
+WAL back by hand: the supervisor no longer touches them, nor the db.bak-*
+backups.`,
 		},
 		cfg,
 		func(_ context.Context, _ []string) error {
 			return editState(cfg.dataDir, func(st *supervisor.State) error {
 				exhausted := st.Heal != nil && st.Heal.Exhausted != nil
 				switch {
-				case st.Stopped == nil && !exhausted:
+				case cfg.dropRestore && st.Restoring == nil:
+					return errors.New("no restore is in progress")
+				case st.Stopped == nil && !exhausted && !cfg.dropRestore:
 					return errors.New("the supervisor is not stopped and heal is not exhausted")
 				case st.Stopped != nil && st.Stopped.Reason == supervisor.StopHaltReadyManual:
 					return errors.New("a prepared switch waits for approval: use gnosupervisor switch")
+				}
+				if cfg.dropRestore {
+					r := st.Restoring
+					io.Printf("dropped the restore of %s at step %s: check db/ and the WAL yourself; backups %s* stay\n",
+						r.Snapshot, r.Step, "db.bak-")
+					st.Restoring = nil
 				}
 				if st.Stopped != nil {
 					io.Printf("lifted the stop %q at %d\n", st.Stopped.Reason, st.Stopped.Height)
@@ -350,6 +373,15 @@ func execRestore(ctx context.Context, cfg *restoreCfg, io commands.IO) error {
 		return err
 	}
 	io.Printf("restore requested; following the state file of %s\n", dataDir)
+	// Leaving without a result withdraws the request if it is still waiting.
+	withdraw := func() {
+		switch gone, err := supervisor.WithdrawRestoreRequest(dataDir, req.At); {
+		case err != nil:
+			io.ErrPrintfln("could not withdraw the request: %v", err)
+		case gone:
+			io.ErrPrintln("the supervisor had not taken the request: withdrawn")
+		}
+	}
 	deadline := time.Now().Add(cfg.wait)
 	pickup := time.Now().Add(2 * time.Minute)
 	lastStep := ""
@@ -358,11 +390,13 @@ func execRestore(ctx context.Context, cfg *restoreCfg, io commands.IO) error {
 	for {
 		select {
 		case <-ctx.Done():
+			withdraw()
 			return ctx.Err()
 		case <-t.C:
 		}
 		st, err := supervisor.LoadState(dataDir)
 		if err != nil {
+			withdraw()
 			return err
 		}
 		if r := st.Restoring; r != nil && r.Step != lastStep {
@@ -383,7 +417,8 @@ func execRestore(ctx context.Context, cfg *restoreCfg, io commands.IO) error {
 			}
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("the restore did not end within %s; it goes on: follow it with gnosupervisor status", cfg.wait)
+			withdraw()
+			return fmt.Errorf("the restore did not end within %s; if it started, it goes on: follow it with gnosupervisor status", cfg.wait)
 		}
 	}
 }

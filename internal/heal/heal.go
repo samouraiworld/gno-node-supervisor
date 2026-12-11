@@ -235,9 +235,10 @@ func (d *Detector) MostAhead(s Sample) bool {
 	return n > 0 && 2*ahead > n
 }
 
-// TrustedMax is the highest working height a trusted peer reports in s,
-// within MaxPlausibleGap of ours; 0 when no trusted peer gives one. A
-// snapshot above it is refused (spec 4.3 step 2.4).
+// TrustedMax is the highest committed height a trusted peer reports in s
+// (its working height - 1), within MaxPlausibleGap of ours; 0 when no
+// trusted peer gives one. A snapshot above it holds a block no trusted peer
+// committed: it is refused (spec 4.3 step 2.4).
 func (d *Detector) TrustedMax(s Sample) int64 {
 	if s.Err != nil {
 		return 0
@@ -251,7 +252,7 @@ func (d *Detector) TrustedMax(s Sample) int64 {
 		if d.p.MaxPlausibleGap > 0 && p.Working-our > d.p.MaxPlausibleGap {
 			continue
 		}
-		top = max(top, p.Working)
+		top = max(top, p.Working-1)
 	}
 	return top
 }

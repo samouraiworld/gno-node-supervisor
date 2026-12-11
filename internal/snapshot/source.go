@@ -90,6 +90,9 @@ type Source struct {
 	StallTimeout time.Duration
 }
 
+// smallTimeout bounds the fetch of index.json and of a .sha256 file.
+const smallTimeout = 30 * time.Second
+
 // ParseSource checks a --snapshot-source value.
 func ParseSource(loc string) (*Source, error) {
 	if filepath.IsAbs(loc) {
@@ -110,7 +113,32 @@ func ParseSource(loc string) (*Source, error) {
 		return nil, fmt.Errorf("snapshot source %q: no credentials, query or fragment", loc)
 	}
 	u.Path = strings.TrimSuffix(u.Path, "/")
-	return &Source{Location: u.String()}, nil
+	return &Source{Location: u.String(), Client: newClient(u.Scheme == "http")}, nil
+}
+
+// newClient follows a redirect only to https (or, for a loopback test
+// source, to a loopback address): a redirect to plain HTTP would let anyone
+// on the path serve a matching index, checksum and snapshot.
+func newClient(loopbackHTTP bool) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ResponseHeaderTimeout: time.Minute,
+			TLSHandshakeTimeout:   30 * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			switch {
+			case req.URL.Scheme == "https":
+			case loopbackHTTP && req.URL.Scheme == "http" && isLoopback(req.URL.Hostname()):
+			default:
+				return fmt.Errorf("redirect to %s://%s refused: https only", req.URL.Scheme, req.URL.Host)
+			}
+			return nil
+		},
+	}
 }
 
 func isLoopback(host string) bool {
@@ -123,11 +151,7 @@ func (s *Source) client() *http.Client {
 	if s.Client != nil {
 		return s.Client
 	}
-	return &http.Client{Transport: &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		ResponseHeaderTimeout: time.Minute,
-		TLSHandshakeTimeout:   30 * time.Second,
-	}}
+	return newClient(false)
 }
 
 func (s *Source) stallTimeout() time.Duration {
@@ -171,6 +195,8 @@ func (s *Source) open(ctx context.Context, name string) (io.ReadCloser, int64, e
 }
 
 func (s *Source) readSmall(ctx context.Context, name string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, smallTimeout)
+	defer cancel()
 	rc, _, err := s.open(ctx, name)
 	if err != nil {
 		return nil, err

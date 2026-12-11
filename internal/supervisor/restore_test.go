@@ -7,6 +7,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -26,8 +28,9 @@ import (
 // "chain" (default testChainID) and "meta-<h>" ("hash/validators").
 type fakeDB string
 
-func (d fakeDB) DBDir() string  { return filepath.Join(string(d), "db") }
-func (d fakeDB) WALDir() string { return filepath.Join(string(d), "wal", "cs.wal") }
+func (d fakeDB) DBDir() string     { return filepath.Join(string(d), "db") }
+func (d fakeDB) WALDir() string    { return filepath.Join(string(d), "wal", "cs.wal") }
+func (fakeDB) KeepPaths() []string { return nil }
 
 func (fakeDB) DBHeight(dir string) (int64, string, error) {
 	b, err := os.ReadFile(filepath.Join(dir, "height"))
@@ -124,14 +127,14 @@ func secrets(t *testing.T, dataDir string) func() {
 }
 
 // newRestoreHarness is the heal harness of a sentry idle at 90 with trusted
-// peers 5 blocks ahead, its db holding block 90, restores on.
+// peers at the tip, its db holding block 90, restores on.
 func newRestoreHarness(t *testing.T, site string) (*harness, *fakeProbe, *fakeAlerts, func()) {
 	t.Helper()
 	chain := testChain
 	// The restored node catches up slowly enough to be seen moving.
 	chain.SnapshotTip, chain.SlowFrom, chain.BlockMs = 100, 96, 50
 	h, p, al := newHealHarness(t, chain)
-	p.peers = ahead(5)
+	p.peers = tipPeers
 	writeHeight(h.dataDir, 90)
 	require.NoError(t, os.WriteFile(filepath.Join(h.dataDir, "db", "meta-90"), []byte("H90/V1"), 0o600))
 	require.NoError(t, os.MkdirAll(fakeDB(h.dataDir).WALDir(), 0o700))
@@ -151,6 +154,13 @@ func newRestoreHarness(t *testing.T, site string) (*harness, *fakeProbe, *fakeAl
 		ExpandRatio:   3,
 	}
 	return h, p, al, check
+}
+
+// tipPeers: two trusted peers at the chain's tip (committed 95 while the
+// node is stuck at 90, then level with the restored node), one level with it.
+func tipPeers(h int64) []heal.Peer {
+	w := max(int64(96), h+1)
+	return []heal.Peer{{ID: "a", Working: w}, {ID: "b", Working: w}, {ID: "c", Working: h + 1}}
 }
 
 func lastRestore(t *testing.T, h *harness) func() bool {
@@ -314,9 +324,16 @@ func TestRestoreRefusals(t *testing.T) {
 		"continuity": {
 			site: func(t *testing.T) string {
 				t.Helper()
-				return snapSite(t, 95, map[string]string{"height": "95", "meta-90": "FORK/V9"}, nil)
+				return snapSite(t, 95, map[string]string{"height": "95", "meta-90": "FORK/V9", "meta-95": "H95/V1"}, nil)
 			},
 			want: "block 90 differs",
+		},
+		"snapshot without its own block": {
+			site: func(t *testing.T) string {
+				t.Helper()
+				return snapSite(t, 95, map[string]string{"height": "95", "meta-90": "H90/V1"}, nil)
+			},
+			want: "does not hold block 95",
 		},
 		"regression": {
 			site:  func(t *testing.T) string { t.Helper(); return snapSite(t, 85, map[string]string{"height": "85"}, nil) },
@@ -383,7 +400,7 @@ func TestRestoreOperatorRefusals(t *testing.T) {
 		require.NoError(t, WriteRestoreRequest(h.dataDir, RestoreRequest{At: time.Now()}))
 		time.AfterFunc(500*time.Millisecond, func() {
 			p.mu.Lock()
-			p.peers = ahead(5)
+			p.peers = tipPeers
 			p.mu.Unlock()
 		})
 		require.NoError(t, h.runUntil(t, lastRestore(t, h)))
@@ -394,7 +411,8 @@ func TestRestoreOperatorRefusals(t *testing.T) {
 		h, p, _, untouched := newRestoreHarness(t, goodSnapshot(t))
 		h.cfg.Role = RoleValidator
 		p.peers = nil
-		require.NoError(t, WriteRestoreRequest(h.dataDir, RestoreRequest{At: time.Now().Add(-time.Hour)}))
+		// Past the peer wait, within the request's max age.
+		require.NoError(t, WriteRestoreRequest(h.dataDir, RestoreRequest{At: time.Now().Add(-requestPeerWait - time.Minute)}))
 		require.NoError(t, h.runUntil(t, lastRestore(t, h)))
 		refusedWith(t, h, "no trusted peer reported its height")
 		untouched()
@@ -418,8 +436,7 @@ func TestRestoreOperatorRefusals(t *testing.T) {
 // The restored node does not catch up in time: the old db and WAL are put
 // back, and heal stops.
 func TestRestoreRollback(t *testing.T) {
-	site := snapSite(t, 95, map[string]string{"height": "95", "snapshot": "", "meta-90": "H90/V1"}, nil)
-	h, _, al, untouched := newRestoreHarness(t, site)
+	h, _, al, untouched := newRestoreHarness(t, goodSnapshot(t))
 	chain := testChain
 	chain.SnapshotTip = 95 // the restored node does not move
 	data, _ := json.Marshal(chain)
@@ -545,13 +562,81 @@ func TestRestoreResume(t *testing.T) {
 		assert.Equal(t, 1, h.startsAt(t, "start v1.2.0 95"))
 		assert.Len(t, backups(t, h), 1)
 	})
+	swapped := func(h *harness) {
+		db := fakeDB(h.dataDir)
+		require.NoError(t, os.Rename(db.DBDir(), db.DBDir()+".bak-x"))
+		require.NoError(t, os.Rename(filepath.Join(h.dataDir, "db.new"), db.DBDir()))
+	}
+	t.Run("confirm resumed past its deadline", func(t *testing.T) {
+		// The deadline runs from the swap, not from this start.
+		h := setup(t, RestoreConfirm, func(h *harness) {
+			swapped(h)
+			db := fakeDB(h.dataDir)
+			require.NoError(t, os.Rename(db.WALDir(), db.WALDir()+".bak-x"))
+			require.NoError(t, h.update(t, func(st *State) {
+				st.Restoring.WALMoved, st.Restoring.SwappedAt = true, time.Now().Add(-time.Hour)
+			}))
+		})
+		require.NoError(t, h.runUntil(t, lastRestore(t, h)))
+		st := h.state(t)
+		assert.Equal(t, RestoreRolledBack, st.LastRestore.Result, h.logs.String())
+		assert.Equal(t, int64(90), readHeight(h.dataDir))
+		assert.FileExists(t, filepath.Join(fakeDB(h.dataDir).WALDir(), "wal"))
+	})
+	t.Run("rollback of a node that had no WAL", func(t *testing.T) {
+		// The WAL the snapshot's run wrote goes: it belongs to the snapshot.
+		h := setup(t, RestoreRollback, func(h *harness) {
+			swapped(h)
+			wal := fakeDB(h.dataDir).WALDir()
+			require.NoError(t, os.WriteFile(filepath.Join(wal, "wal"), []byte("snapshot wal"), 0o600))
+		})
+		require.NoError(t, h.runUntil(t, lastRestore(t, h)))
+		st := h.state(t)
+		assert.Equal(t, RestoreRolledBack, st.LastRestore.Result, h.logs.String())
+		assert.Equal(t, int64(90), readHeight(h.dataDir))
+		assert.NoFileExists(t, filepath.Join(fakeDB(h.dataDir).WALDir(), "wal"))
+	})
+}
+
+// pruneBackups removes the oldest timestamped backups only: a directory an
+// operator named db.bak-something stays.
+func TestPruneBackups(t *testing.T) {
+	data := t.TempDir()
+	for _, d := range []string{"db.bak-20261201T000000Z", "db.bak-20261202T000000Z", "db.bak-manual", "wal"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(data, d), 0o700))
+	}
+	c := &Config{Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Restore: RestoreConfig{DB: fakeDB(data), BackupsKeep: 1}}
+	require.NoError(t, c.pruneBackups())
+	assert.NoDirExists(t, filepath.Join(data, "db.bak-20261201T000000Z"))
+	assert.DirExists(t, filepath.Join(data, "db.bak-20261202T000000Z"))
+	assert.DirExists(t, filepath.Join(data, "db.bak-manual"))
+}
+
+// A state change that cannot be saved is undone in memory too: the running
+// supervisor never acts on a state its next start would not see.
+func TestLiveUpdateRevert(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes to a read-only directory")
+	}
+	data := t.TempDir()
+	c := &Config{DataDir: data}
+	l := &live{c: c, st: &State{}}
+	require.NoError(t, os.Chmod(data, 0o500))
+	t.Cleanup(func() { os.Chmod(data, 0o700) })
+	err := l.update(func(st *State) bool {
+		st.Restoring = &Restore{Step: RestoreDownload}
+		return true
+	})
+	require.Error(t, err)
+	assert.Nil(t, l.st.Restoring)
 }
 
 // The detector's view of the trusted peers' heights.
 func TestTrustedMax(t *testing.T) {
 	d := heal.NewDetector(heal.Params{MaxPlausibleGap: 100, Trusted: map[string]bool{"a": true, "b": true}})
 	s := heal.Sample{Height: 90, Working: 91, Peers: []heal.Peer{{ID: "a", Working: 96}, {ID: "b", Working: 500}, {ID: "evil", Working: 120}}}
-	assert.Equal(t, int64(96), d.TrustedMax(s))
+	assert.Equal(t, int64(95), d.TrustedMax(s), "committed height: working - 1")
 	assert.Equal(t, int64(0), d.TrustedMax(heal.Sample{Height: 90}))
 }
 
@@ -559,22 +644,36 @@ func TestTrustedMax(t *testing.T) {
 // something else with them.
 func TestCheckRestorePaths(t *testing.T) {
 	data := t.TempDir()
-	ok := pathsDB{db: filepath.Join(data, "db"), wal: filepath.Join(data, "wal", "cs.wal")}
+	ok := pathsDB{db: filepath.Join(data, "db"), wal: filepath.Join(data, "wal", "cs.wal"),
+		keep: []string{filepath.Join(data, "secrets", "node_key.json")}}
+	require.NoError(t, os.MkdirAll(filepath.Join(data, "wal"), 0o700))
+	require.NoError(t, os.MkdirAll(filepath.Join(data, "secrets"), 0o700))
+	// store -> secrets: a path that reads as safe but resolves into secrets/.
+	require.NoError(t, os.Symlink(filepath.Join(data, "secrets"), filepath.Join(data, "store")))
 	require.NoError(t, CheckRestorePaths(data, ok))
 	for name, bad := range map[string]pathsDB{
-		"db is the data dir":  {db: data, wal: ok.wal},
-		"wal is the data dir": {db: ok.db, wal: data},
-		"db holds secrets":    {db: filepath.Dir(data), wal: ok.wal},
-		"wal under db":        {db: ok.db, wal: filepath.Join(ok.db, "wal")},
-		"relative":            {db: "db", wal: ok.wal},
+		"db is the data dir":     {db: data, wal: ok.wal},
+		"wal is the data dir":    {db: ok.db, wal: data},
+		"db holds secrets":       {db: filepath.Dir(data), wal: ok.wal},
+		"wal under db":           {db: ok.db, wal: filepath.Join(ok.db, "wal")},
+		"relative":               {db: "db", wal: ok.wal},
+		"db is the download dir": {db: filepath.Join(data, stagingDir), wal: ok.wal},
+		"wal under db.new":       {db: ok.db, wal: filepath.Join(data, "db.new", "wal")},
+		"sign state under db":    {db: ok.db, wal: ok.wal, keep: []string{filepath.Join(ok.db, "priv_validator_state.json")}},
+		"node key under wal":     {db: ok.db, wal: ok.wal, keep: []string{filepath.Join(ok.wal, "node_key.json")}},
+		"symlinked parent":       {db: filepath.Join(data, "store", "db"), wal: ok.wal},
 	} {
 		assert.Error(t, CheckRestorePaths(data, bad), name)
 	}
 }
 
-type pathsDB struct{ db, wal string }
+type pathsDB struct {
+	db, wal string
+	keep    []string
+}
 
 func (p pathsDB) DBDir() string                                  { return p.db }
+func (p pathsDB) KeepPaths() []string                            { return p.keep }
 func (p pathsDB) WALDir() string                                 { return p.wal }
 func (pathsDB) DBHeight(string) (int64, string, error)           { return 0, "", nil }
 func (pathsDB) BlockMeta(string, int64) (BlockMeta, bool, error) { return BlockMeta{}, false, nil }

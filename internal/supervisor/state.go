@@ -72,7 +72,9 @@ type Restore struct {
 	PrevHeight int64 `json:"prev_height"`
 	// Backup is the suffix of the directories db/ and the WAL were moved
 	// to (".bak-<time>"), set before they are moved.
-	Backup    string    `json:"backup,omitempty"`
+	Backup string `json:"backup,omitempty"`
+	// WALMoved: the node had a WAL directory, moved aside with db/.
+	WALMoved  bool      `json:"wal_moved,omitempty"`
 	StartedAt time.Time `json:"started_at"`
 	SwappedAt time.Time `json:"swapped_at,omitzero"`
 }

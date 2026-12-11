@@ -124,7 +124,7 @@ A stop the operator lifts makes `gnosupervisor run` exit with code 3, at once an
 
 - `gnosupervisor status --data-dir <dir>` prints the state file, with the heal budget left (`heal_budget_left`);
 - `gnosupervisor switch --data-dir <dir>` approves the switch a `--prepare-only` supervisor stopped at, or a halt it could not confirm (`halt-state-unknown`); the next `run` switches;
-- `gnosupervisor resume --data-dir <dir>` lifts another stop (a failed switch, a crash loop) or a heal that spent its budget (`heal-exhausted`), and clears the restarts and restores counted in the budgets;
+- `gnosupervisor resume --data-dir <dir>` lifts another stop (a failed switch, a crash loop) or a heal that spent its budget (`heal-exhausted`), and clears the restarts and restores counted in the budgets; `--drop-restore` forgets a restore it cannot finish, after the operator put `db/` and the WAL back by hand;
 - `gnosupervisor restore --data-dir <dir> [--force-network-stall]` asks the running supervisor to restore its node from the latest snapshot, with all the checks of heal's restore, and follows it to the end; this is the only way a validator is restored;
 - `gnosupervisor init --ledger <upgrades.json> --version vX.Y.Z@sha256:<digest>` records the release of a node that crossed a halt the ledger does not record yet, without this supervisor; its signature must pass the release policy, and it must be a release tag above the ledger's last release (no pre-release on gnoland-1). A node past such a halt without that record runs the ledger's last release, which gnoland refuses to start.
 

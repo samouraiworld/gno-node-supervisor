@@ -26,6 +26,8 @@ type Snapshots interface {
 type NodeDB interface {
 	DBDir() string
 	WALDir() string
+	// KeepPaths are the node's files a restore must never move.
+	KeepPaths() []string
 	DBHeight(dir string) (int64, string, error)
 	BlockMeta(dir string, h int64) (BlockMeta, bool, error)
 }
@@ -100,30 +102,93 @@ type RestoreResult struct {
 func (c *Config) newDBDir() string   { return c.Restore.DB.DBDir() + ".new" }
 func (c *Config) stagingDir() string { return filepath.Join(c.DataDir, stagingDir) }
 
-// CheckRestorePaths refuses db and WAL directories a restore could not move
-// aside without touching something else: the data directory itself, an
-// ancestor of it, or a directory that holds secrets/ or config/.
+// CheckRestorePaths refuses a node whose restore could move or remove
+// something else than its db and WAL: every path a restore renames or
+// removes (db/, the WAL directory, <db>.new, their backups, the download
+// directory) must stay clear of the data directory itself, secrets/,
+// config/, the node's key and signer files wherever its config puts them,
+// and the supervisor's own files, and of each other. Paths are compared
+// with their symlinks resolved, and the directories that hold db/ and the
+// WAL must be private, as the data directory is.
 func CheckRestorePaths(dataDir string, db NodeDB) error {
-	data, err := filepath.Abs(dataDir)
+	data, err := resolve(dataDir)
 	if err != nil {
 		return err
 	}
-	keep := []string{data, filepath.Join(data, "secrets"), filepath.Join(data, "config"), filepath.Join(data, StateFile)}
-	dbDir, walDir := filepath.Clean(db.DBDir()), filepath.Clean(db.WALDir())
-	for _, d := range []string{dbDir, walDir} {
-		if !filepath.IsAbs(d) || d == "/" {
-			return fmt.Errorf("restore: %s is not a directory a restore may move", d)
+	keep := []string{data, filepath.Join(data, "secrets"), filepath.Join(data, "config"),
+		filepath.Join(data, StateFile), filepath.Join(data, LockFile), filepath.Join(data, RestoreRequestFile),
+		filepath.Join(data, HaltMarkerFile)}
+	for _, k := range db.KeepPaths() {
+		r, err := resolve(k)
+		if err != nil {
+			return err
+		}
+		keep = append(keep, r)
+	}
+	moved := map[string]string{}
+	for name, p := range map[string]string{"db": db.DBDir(), "WAL": db.WALDir()} {
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("restore: the %s directory %s is not absolute", name, p)
+		}
+		r, err := resolve(p)
+		if err != nil {
+			return err
+		}
+		if r == "/" || filepath.Dir(r) == r {
+			return fmt.Errorf("restore: the %s directory %s cannot be moved", name, p)
+		}
+		if err := checkPrivateDir(filepath.Dir(r)); err != nil {
+			return fmt.Errorf("restore: the directory holding %s: %w", p, err)
+		}
+		moved[name] = r
+		moved[name+" backup"] = r + ".bak-"
+	}
+	moved["unpacked snapshot"] = moved["db"] + ".new"
+	moved["download"] = filepath.Join(data, stagingDir)
+	// Nothing is moved inside secrets/ or config/ either, even a directory
+	// a symlink placed there.
+	trees := []string{filepath.Join(data, "secrets"), filepath.Join(data, "config")}
+	for name, m := range moved {
+		for _, t := range trees {
+			if within(m, t) {
+				return fmt.Errorf("restore: the %s (%s) is inside %s", name, m, t)
+			}
 		}
 		for _, k := range keep {
-			if k == d || within(k, d) {
-				return fmt.Errorf("restore: moving %s aside would move %s", d, k)
+			if k == m || within(k, m) || strings.HasPrefix(k, m) && strings.HasSuffix(name, "backup") {
+				return fmt.Errorf("restore: moving or removing the %s (%s) would touch %s", name, m, k)
+			}
+		}
+		for other, o := range moved {
+			if other != name && (o == m || within(o, m)) {
+				return fmt.Errorf("restore: the %s (%s) and the %s (%s) overlap", name, m, other, o)
 			}
 		}
 	}
-	if dbDir == walDir || within(walDir, dbDir) || within(dbDir, walDir) {
-		return fmt.Errorf("restore: the WAL (%s) and db (%s) directories overlap", walDir, dbDir)
-	}
 	return nil
+}
+
+// resolve returns p with the symlinks of its existing part resolved: a path
+// that does not exist yet is resolved through its parents.
+func resolve(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	var rest []string
+	for cur := abs; ; cur = filepath.Dir(cur) {
+		r, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(rest) - 1; i >= 0; i-- {
+				r = filepath.Join(r, rest[i])
+			}
+			return r, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(cur) == cur {
+			return "", err
+		}
+		rest = append(rest, filepath.Base(cur))
+	}
 }
 
 // within reports whether p is strictly under dir.
@@ -297,27 +362,26 @@ type restorePlan struct {
 	height int64 // read offline from the unpacked snapshot
 }
 
-// prepareRestore runs the restore's steps that leave the node untouched
-// while it runs (spec 4.3 step 2.1-2.4): fetch and verify the snapshot,
-// unpack it beside db/, read its height offline and check it against the
-// trusted peers and the releases. The restore must have been begun.
-func (c Config) prepareRestore(ctx context.Context, l *live, e snapshot.Entry, peersMax int64) (*restorePlan, error) {
+// precheckRestore runs the checks that need no download, before the
+// restore is begun (and counted against the budget). It returns the
+// unpacked size estimate.
+func (c Config) precheckRestore(e snapshot.Entry, peersMax int64) (int64, error) {
 	rc := c.Restore
 	db := rc.DB
 	if e.Height > peersMax {
-		return nil, refusal("the snapshot's height %d is above the trusted peers' %d", e.Height, peersMax)
+		return 0, refusal("the snapshot's height %d is above the trusted peers' committed height %d", e.Height, peersMax)
 	}
 	// Free space (Lours, 2026-12-11): the archive, plus the larger of the
 	// current db and ExpandRatio times the archive, plus MinFree.
 	cur, err := snapshot.DirSize(db.DBDir())
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	unpacked := max(cur, int64(float64(e.Size)*rc.ExpandRatio))
 	parent := filepath.Dir(db.DBDir())
 	same, err := snapshot.SameVolume(c.DataDir, parent)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	checks := map[string]uint64{c.DataDir: uint64(e.Size) + rc.MinFree, parent: uint64(unpacked) + rc.MinFree}
 	if same {
@@ -326,13 +390,24 @@ func (c Config) prepareRestore(ctx context.Context, l *live, e snapshot.Entry, p
 	for dir, need := range checks {
 		free, err := snapshot.FreeBytes(dir)
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
 		if free < need {
-			return nil, refusal("%w on the volume of %s: %d bytes free, %d needed (snapshot %d bytes, unpacked estimate %d, %d kept free)",
+			return 0, refusal("%w on the volume of %s: %d bytes free, %d needed (snapshot %d bytes, unpacked estimate %d, %d kept free)",
 				snapshot.ErrNoSpace, dir, free, need, e.Size, unpacked, rc.MinFree)
 		}
 	}
+	return unpacked, nil
+}
+
+// prepareRestore runs the restore's steps that leave the node untouched
+// while it runs: fetch and verify the snapshot, unpack it beside db/, read
+// its height offline and check it. The restore must have been begun, after
+// precheckRestore.
+func (c Config) prepareRestore(ctx context.Context, l *live, e snapshot.Entry, peersMax, unpacked int64) (*restorePlan, error) {
+	rc := c.Restore
+	db := rc.DB
+	parent := filepath.Dir(db.DBDir())
 	if err := os.RemoveAll(c.stagingDir()); err != nil {
 		return nil, err
 	}
@@ -355,7 +430,7 @@ func (c Config) prepareRestore(ctx context.Context, l *live, e snapshot.Entry, p
 	if err := l.restoreStep(RestoreExtract, nil); err != nil {
 		return nil, err
 	}
-	err = snapshot.Extract(archive, c.newDBDir(), snapshot.Limits{
+	err = snapshot.Extract(ctx, archive, c.newDBDir(), snapshot.Limits{
 		MaxBytes: 2 * max(unpacked, 1<<30),
 		Free:     func() (uint64, error) { return snapshot.FreeBytes(parent) },
 		MinFree:  rc.MinFree,
@@ -379,7 +454,7 @@ func (c Config) prepareRestore(ctx context.Context, l *live, e snapshot.Entry, p
 	case s != e.Height:
 		return nil, refusal("the snapshot holds height %d, the source announced %d", s, e.Height)
 	case s > peersMax:
-		return nil, refusal("the snapshot's height %d is above the trusted peers' %d", s, peersMax)
+		return nil, refusal("the snapshot's height %d is above the trusted peers' committed height %d", s, peersMax)
 	}
 	// The release for the snapshot's height, and its startup gates: refused
 	// now, the node still untouched, rather than after the swap (review
@@ -446,8 +521,9 @@ func (l *live) swapRestore(p *restorePlan) error {
 	if why := l.swapRefusal(p, prev, err == nil); why != "" {
 		return l.endRestore(RestoreRefused, why)
 	}
-	suffix := ".bak-" + time.Now().UTC().Format("20060102T150405Z")
-	if err := l.restoreStep(RestoreSwap, func(r *Restore) { r.Backup = suffix }); err != nil {
+	suffix := ".bak-" + time.Now().UTC().Format(backupTime)
+	walMoved := exists(db.WALDir())
+	if err := l.restoreStep(RestoreSwap, func(r *Restore) { r.Backup, r.WALMoved = suffix, walMoved }); err != nil {
 		return err
 	}
 	if err := c.swap(suffix); err != nil {
@@ -482,24 +558,28 @@ func (l *live) swapRefusal(p *restorePlan, prev int64, dbReadable bool) string {
 	if prev-s >= c.Restore.MaxRegression {
 		return fmt.Sprintf("the snapshot's height %d is %d blocks below the node's %d (max %d)", s, prev-s, prev, c.Restore.MaxRegression)
 	}
+	// The snapshot must hold its own last block, and the block the
+	// continuity check compares: one that omits them is refused.
+	h := min(prev, s)
+	for _, at := range []int64{s, h} {
+		if _, ok, err := db.BlockMeta(c.newDBDir(), at); err != nil || !ok {
+			return fmt.Sprintf("the snapshot's block store does not hold block %d (err: %v)", at, err)
+		}
+	}
 	if !dbReadable {
+		c.Log.Warn("restore: the node's db cannot be read; continuity not checked", "height", h)
 		return ""
 	}
 	// Continuity (review finding 4): a block both hold must be the same
 	// block, with the same validator set.
-	h := min(prev, s)
 	old, okOld, err := db.BlockMeta(db.DBDir(), h)
-	if err != nil {
-		c.Log.Warn("restore: the node's block store cannot be read; continuity not checked", "err", err, "height", h)
+	if err != nil || !okOld {
+		c.Log.Warn("restore: the node's block store does not hold the block; continuity not checked", "err", err, "height", h)
 		return ""
 	}
-	snap, okSnap, err := db.BlockMeta(c.newDBDir(), h)
+	snap, _, err := db.BlockMeta(c.newDBDir(), h)
 	if err != nil {
 		return fmt.Sprintf("the snapshot's block store cannot be read at %d: %v", h, err)
-	}
-	if !okOld || !okSnap {
-		c.Log.Warn("restore: no block both the node and the snapshot hold; continuity not checked", "height", h)
-		return ""
 	}
 	if old != snap {
 		return fmt.Sprintf("block %d differs between the node (hash %s, validators %s) and the snapshot (hash %s, validators %s)",
@@ -513,16 +593,20 @@ func (l *live) swapRefusal(p *restorePlan, prev int64, dbReadable bool) string {
 // last rename is the commit point (review finding 7).
 func (c *Config) swap(suffix string) error {
 	db := c.Restore.DB
-	if err := os.Rename(db.DBDir(), db.DBDir()+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	// Each rename is synced before the next, so that after a power loss
+	// the directories hold a prefix of the sequence, which resumeSwap reads.
+	for _, mv := range [][2]string{{db.DBDir(), db.DBDir() + suffix}, {db.WALDir(), db.WALDir() + suffix}, {c.newDBDir(), db.DBDir()}} {
+		if err := os.Rename(mv[0], mv[1]); err != nil {
+			if mv[0] != c.newDBDir() && errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if err := syncParents(mv[0], mv[1]); err != nil {
+			return err
+		}
 	}
-	if err := os.Rename(db.WALDir(), db.WALDir()+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := os.Rename(c.newDBDir(), db.DBDir()); err != nil {
-		return err
-	}
-	return syncParents(db.DBDir(), db.WALDir())
+	return nil
 }
 
 func syncParents(paths ...string) error {
@@ -580,24 +664,36 @@ func (l *live) rollbackRestore(why string) error {
 		return nil
 	}
 	if r.Step != RestoreRollback {
+		// The first time: the backup of db/ must be there. On a resume it
+		// may have been put back already.
+		if r.Backup == "" || !exists(db.DBDir()+r.Backup) {
+			return fmt.Errorf("restore: the backup of %s is gone; restore the node's db by hand, then gnosupervisor resume --drop-restore", db.DBDir())
+		}
 		if err := l.restoreStep(RestoreRollback, nil); err != nil {
 			return err
 		}
 	}
-	if r.Backup == "" || !exists(db.DBDir()+r.Backup) && !exists(db.DBDir()) {
-		return fmt.Errorf("restore: the backup of %s is gone; restore the node's db by hand", db.DBDir())
-	}
-	for _, d := range []string{db.DBDir(), db.WALDir()} {
-		bak := d + r.Backup
-		if !exists(bak) {
-			continue // put back already, or there was none (WAL)
-		}
-		// The restored directory is the snapshot's, or the WAL the node
-		// wrote on it: nothing else.
-		if err := os.RemoveAll(d); err != nil {
+	// The restored directories are the snapshot's db and the WAL the node
+	// wrote on it: nothing else is removed.
+	if bak := db.DBDir() + r.Backup; exists(bak) {
+		if err := os.RemoveAll(db.DBDir()); err != nil {
 			return err
 		}
-		if err := os.Rename(bak, d); err != nil {
+		if err := os.Rename(bak, db.DBDir()); err != nil {
+			return err
+		}
+	}
+	if bak := db.WALDir() + r.Backup; r.WALMoved && exists(bak) {
+		if err := os.RemoveAll(db.WALDir()); err != nil {
+			return err
+		}
+		if err := os.Rename(bak, db.WALDir()); err != nil {
+			return err
+		}
+	} else if !r.WALMoved {
+		// The node had no WAL before the swap: the one it wrote on the
+		// snapshot goes.
+		if err := os.RemoveAll(db.WALDir()); err != nil {
 			return err
 		}
 	}
@@ -635,13 +731,26 @@ func (l *live) confirmRestore(height int64) error {
 }
 
 // pruneBackups keeps the BackupsKeep newest backups of db/ and of the WAL.
+// Only the supervisor's own backups count: <dir>.bak-<UTC time>, exactly.
 func (c *Config) pruneBackups() error {
 	var errs []error
 	for _, d := range []string{c.Restore.DB.DBDir(), c.Restore.DB.WALDir()} {
-		baks, err := filepath.Glob(d + ".bak-*")
+		entries, err := os.ReadDir(filepath.Dir(d))
 		if err != nil {
 			errs = append(errs, err)
 			continue
+		}
+		prefix := filepath.Base(d) + ".bak-"
+		var baks []string
+		for _, e := range entries {
+			ts, ok := strings.CutPrefix(e.Name(), prefix)
+			if !ok || !e.IsDir() {
+				continue
+			}
+			if _, err := time.Parse(backupTime, ts); err != nil {
+				continue
+			}
+			baks = append(baks, filepath.Join(filepath.Dir(d), e.Name()))
 		}
 		slices.Sort(baks) // the suffix is a UTC time: names sort by age
 		for len(baks) > c.Restore.BackupsKeep {
@@ -652,6 +761,9 @@ func (c *Config) pruneBackups() error {
 	}
 	return errors.Join(errs...)
 }
+
+// backupTime is the time in a backup's suffix.
+const backupTime = "20060102T150405Z"
 
 // resumeRestore deals with a restore a previous run left (spec 4.3: before
 // the commit point the snapshot is dropped and the old db starts; after it
@@ -706,12 +818,57 @@ func WriteRestoreRequest(dataDir string, req RestoreRequest) error {
 	if err != nil {
 		return err
 	}
-	p := filepath.Join(dataDir, RestoreRequestFile)
-	if err := writeFileSyncMode(p+".tmp", b, 0o600); err != nil {
+	f, err := os.CreateTemp(dataDir, "."+RestoreRequestFile+"-*")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(p+".tmp", p); err != nil {
+	tmp := f.Name()
+	defer os.Remove(tmp) // gone once renamed
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(dataDir, RestoreRequestFile)); err != nil {
 		return err
 	}
 	return syncDir(dataDir)
+}
+
+// WithdrawRestoreRequest removes the request made at at, if the supervisor
+// has not taken it yet: gnosupervisor restore leaving without a result does
+// not leave its request behind. It reports whether it removed it. A request
+// the supervisor took and put back (no trusted peer yet) can still be
+// withdrawn; one it acts on is not.
+func WithdrawRestoreRequest(dataDir string, at time.Time) (bool, error) {
+	p := filepath.Join(dataDir, RestoreRequestFile)
+	b, err := os.ReadFile(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var req RestoreRequest
+	if err := json.Unmarshal(b, &req); err != nil || !req.At.Equal(at) {
+		return false, nil //nolint:nilerr // another request: not ours to remove
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	return true, nil
+}
+
+// requeueRestoreRequest puts back a request that waits, unless a newer one
+// arrived meanwhile.
+func (c *Config) requeueRestoreRequest(req RestoreRequest) error {
+	if exists(filepath.Join(c.DataDir, RestoreRequestFile)) {
+		return nil
+	}
+	return WriteRestoreRequest(c.DataDir, req)
 }

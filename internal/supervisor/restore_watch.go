@@ -10,10 +10,11 @@ import (
 )
 
 // confirmation follows a restored node until it has caught up (spec 4.3
-// step 2.7): catching_up false, then one more block, within ConfirmAfter.
+// step 2.7): catching_up false, then one more block, within ConfirmAfter of
+// the swap (kept in the state file: a restarted supervisor does not extend
+// it).
 type confirmation struct {
-	by     time.Time // the deadline, set at the first sample
-	caught int64     // the height seen with catching_up false (0: not yet)
+	caught int64 // the height seen caught up (0: not yet)
 }
 
 // Outcomes of confirmTick.
@@ -25,14 +26,13 @@ const (
 	confirmLate
 )
 
-func (l *live) confirmTick(s heal.Sample, now time.Time) confirmOutcome {
+func (l *live) confirmTick(r *Restore, det *heal.Detector, s heal.Sample, now time.Time) confirmOutcome {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	cf := &l.confirming
-	if cf.by.IsZero() {
-		cf.by = now.Add(l.c.Restore.ConfirmAfter)
-	}
-	if s.Err == nil && !s.CatchingUp {
+	// Caught up: out of block sync, and no longer behind most trusted peers
+	// (tm2 leaves block sync at once when no peer has reported its height).
+	if s.Err == nil && !s.CatchingUp && !det.MostAhead(s) {
 		switch {
 		case cf.caught == 0:
 			cf.caught = s.Height
@@ -41,7 +41,7 @@ func (l *live) confirmTick(s heal.Sample, now time.Time) confirmOutcome {
 			return confirmDone
 		}
 	}
-	if now.After(cf.by) {
+	if now.After(r.SwappedAt.Add(l.c.Restore.ConfirmAfter)) {
 		*cf = confirmation{}
 		return confirmLate
 	}
@@ -50,8 +50,8 @@ func (l *live) confirmTick(s heal.Sample, now time.Time) confirmOutcome {
 
 // watchConfirm handles a sample while a restore waits for its confirmation;
 // it reports whether it stopped the child (a rollback).
-func (c Config) watchConfirm(ctx context.Context, l *live, s heal.Sample, events chan<- childEvent) bool {
-	switch l.confirmTick(s, time.Now()) {
+func (c Config) watchConfirm(ctx context.Context, l *live, r *Restore, det *heal.Detector, s heal.Sample, events chan<- childEvent) bool {
+	switch l.confirmTick(r, det, s, time.Now()) {
 	case confirmDone:
 		if err := l.confirmRestore(s.Height); err != nil {
 			c.Log.Error("restore: could not record the confirmation", "err", err)
@@ -67,16 +67,31 @@ func (c Config) watchConfirm(ctx context.Context, l *live, s heal.Sample, events
 // trusted peer to report its height.
 const requestPeerWait = 10 * time.Minute
 
+// requestMaxAge: an older request is refused, not run hours after the
+// operator left.
+const requestMaxAge = 30 * time.Minute
+
+// Outcomes of operatorRestore.
+type requestOutcome int
+
+const (
+	requestDone    requestOutcome = iota // refused, or failed before the swap
+	requestStopped                       // the child is stopped for the swap
+	requestWaiting                       // put back: no trusted peer height yet
+)
+
 // operatorRestore acts on gnosupervisor restore's request: the same checks
 // as heal's restore, on every role, but no budget, and a network stall is
 // refused unless the operator forced it (spec 4.3).
 func (c Config) operatorRestore(ctx context.Context, l *live, det *heal.Detector, o heal.Observation, s heal.Sample,
-	req RestoreRequest, events chan<- childEvent) bool {
-	refuse := func(why string) bool {
+	req RestoreRequest, events chan<- childEvent) requestOutcome {
+	refuse := func(why string) requestOutcome {
 		l.refuseRestore(true, why)
-		return false
+		return requestDone
 	}
 	switch {
+	case time.Since(req.At) > requestMaxAge:
+		return refuse(fmt.Sprintf("the request is older than %s: run gnosupervisor restore again", requestMaxAge))
 	case !c.Restore.enabled():
 		return refuse("restores are not configured (--snapshot-source)")
 	case l.restoring() != nil:
@@ -99,15 +114,18 @@ func (c Config) operatorRestore(ctx context.Context, l *live, det *heal.Detector
 		// Often brief (a trusted peer reconnecting): the request waits for
 		// one, up to requestPeerWait, then is refused.
 		if time.Since(req.At) < requestPeerWait {
-			if err := WriteRestoreRequest(c.DataDir, req); err != nil {
+			if err := c.requeueRestoreRequest(req); err != nil {
 				return refuse("no trusted peer reports its height, and the request could not be kept: " + err.Error())
 			}
 			c.Log.Info("restore: waiting for a trusted peer to report its height", "requested_at", req.At)
-			return false
+			return requestWaiting
 		}
 		return refuse("no trusted peer reported its height for " + requestPeerWait.String() + ": the snapshot's height cannot be checked")
 	}
-	return c.runRestore(ctx, l, s, string(o.Cond), true, peersMax, events)
+	if c.runRestore(ctx, l, s, string(o.Cond), true, peersMax, events) {
+		return requestStopped
+	}
+	return requestDone
 }
 
 // proposeRestore alerts heal-restore-proposed on a validator that a restart
@@ -139,6 +157,12 @@ func (c Config) runRestore(ctx context.Context, l *live, s heal.Sample, cond str
 		l.refuseRestore(operator, "snapshot source "+c.Restore.Source.String()+": "+err.Error())
 		return false
 	}
+	// Checks that need no download come before the budget is spent.
+	unpacked, err := c.precheckRestore(e, peersMax)
+	if err != nil {
+		l.refuseRestore(operator, err.Error())
+		return false
+	}
 	err = l.beginRestore(Restore{Step: RestoreDownload, Snapshot: e.Name(), Height: e.Height, SHA256: e.SHA256,
 		Operator: operator, Condition: cond, PrevHeight: s.Height})
 	switch {
@@ -151,7 +175,7 @@ func (c Config) runRestore(ctx context.Context, l *live, s heal.Sample, cond str
 	}
 	c.alert("heal-restore-started", "height", s.Height, "condition", cond, "operator", operator, "snapshot", e.Name(),
 		"snapshot_height", e.Height, "bytes", e.Size, "peers_max", peersMax)
-	plan, err := c.prepareRestore(ctx, l, e, peersMax)
+	plan, err := c.prepareRestore(ctx, l, e, peersMax, unpacked)
 	if err != nil {
 		result := RestoreFailed
 		if isRefusal(err) {

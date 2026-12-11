@@ -294,14 +294,16 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 			c.Log.Error("restore: unreadable request from gnosupervisor restore", "err", err)
 		} else if req != nil {
 			c.Log.Info("restore: gnosupervisor restore asks for a restore", "force_network_stall", req.ForceNetworkStall)
-			if c.operatorRestore(ctx, l, det, o, s, *req, events) {
+			switch c.operatorRestore(ctx, l, det, o, s, *req, events) {
+			case requestStopped:
 				return
+			case requestDone:
+				continue
 			}
-			continue
 		}
 		if r := l.restoring(); r != nil {
 			// The restored node runs: nothing but the confirmation acts.
-			if r.Step == RestoreConfirm && c.watchConfirm(ctx, l, s, events) {
+			if r.Step == RestoreConfirm && c.watchConfirm(ctx, l, r, det, s, events) {
 				return
 			}
 			continue

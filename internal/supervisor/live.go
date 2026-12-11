@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -75,13 +76,26 @@ func (l *live) save() error {
 }
 
 // update changes the state under the lock and saves it.
+// A state that could not be saved is not kept in memory either: the
+// supervisor never acts on a decision its state file does not hold.
 func (l *live) update(f func(st *State) bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	before, err := json.Marshal(l.st)
+	if err != nil {
+		return err
+	}
 	if !f(l.st) {
 		return nil
 	}
-	return l.save()
+	if err := l.save(); err != nil {
+		var prev State
+		if uerr := json.Unmarshal(before, &prev); uerr == nil {
+			*l.st = prev
+		}
+		return err
+	}
+	return nil
 }
 
 func (l *live) pending() *Pending {
