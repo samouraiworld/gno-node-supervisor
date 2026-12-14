@@ -42,6 +42,22 @@
 #                 K  as H, the supervisor SIGKILLed right after heal-restart: no
 #                    gnoland survives, the restart stays counted, a new supervisor
 #                    runs N
+#               Snapshot restore (milestone 4), on the same two-node chain. A
+#               snapshot of A's db (taken with A stopped) is served on
+#               127.0.0.1:$SNAP_PORT; the proxy's "late" freeze lets a
+#               restarted N reconnect to A but not sync. secrets/ and config/
+#               must be unchanged at the end of each:
+#                 L  N, a sentry with --snapshot-restore, stuck behind A: a
+#                    restart, then a restore; N catches up on the snapshot
+#                 M  the snapshot's sha256 is wrong: refused, db untouched;
+#                    the next restore due spends no budget: heal-exhausted
+#                 N  --min-free-after-restore beyond the disk: refused
+#                 O  the supervisor SIGKILLed mid-download (slow server): the
+#                    restart drops the restore, db untouched; then SIGKILLed
+#                    right after the swap: the restart confirms the restore
+#                 P  N with --role validator: heal-restore-proposed only, no
+#                    restore by itself; gnosupervisor restore then restores it
+#                 Q  a voted halt is pending: gnosupervisor restore is refused
 #   status      supervisor state file, node A height and version
 #   down        stop the supervisor and node A this script started
 #   rm-registry remove the registry container and the release images
@@ -50,10 +66,10 @@
 # pins), LIVE_DIR (default: gnosupervisor-live-<uid> in $TMPDIR), REGISTRY_PORT
 # (5047), REGISTRY_NAME (container name, gnosupervisor-live-registry),
 # OLD_VERSION (v9.0.0), NEW_VERSION (v9.1.0), A_RPC/A_P2P (46657/46656),
-# N_RPC/N_P2P (46667/46666), PROXY_PORT (46676),
+# N_RPC/N_P2P (46667/46666), PROXY_PORT (46676), SNAP_PORT (46686),
 # SUPERVISOR_BIN (another gnosupervisor binary to run, default the one setup builds),
 # HALT_OFFSET (25). Linux only; needs docker (registry and image builds only:
-# the supervisor itself pulls over the registry HTTP API), curl and jq.
+# the supervisor itself pulls over the registry HTTP API), curl and jq; zstd and python3 for L..Q.
 #
 # Release images are pushed as 127.0.0.1:$REGISTRY_PORT/gnolang/gno/gnoland:<v>
 # and hold what gnolang's Dockerfile.release puts in theirs: /usr/bin/gnoland
@@ -82,6 +98,7 @@ NEW="${NEW_VERSION:-v9.1.0}"
 CHAIN_ID=dev # r/gov/dao/init/v0 only works on chain "dev"
 A_RPC="${A_RPC:-46657}" A_P2P="${A_P2P:-46656}"
 N_RPC="${N_RPC:-46667}" N_P2P="${N_P2P:-46666}" PROXY_PORT="${PROXY_PORT:-46676}"
+SNAP_PORT="${SNAP_PORT:-46686}"
 HALT_OFFSET="${HALT_OFFSET:-25}"
 REGISTRY_PORT="${REGISTRY_PORT:-5047}"
 REGISTRY_NAME="${REGISTRY_NAME:-gnosupervisor-live-registry}"
@@ -104,9 +121,17 @@ FREEZE="$RUN/proxy.freeze" # while it exists, the proxy holds N's bytes to A
 # another process.
 PROXY_CMD="python3 -I $SCRIPTS/devnet-proxy.py $PROXY_PORT"
 KILLER="devnet-live-killer:$RUN"
+SNAP_DIR="$RUN/snapshots"  # scenarios L..Q: what the snapshot server serves
+SNAP_SLOW="$RUN/snap.slow" # while it exists, the server sends snapshots slowly
+SNAP_CMD="python3 -I $SCRIPTS/devnet-snapserver.py $SNAP_PORT"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
-die() { log "ERROR: $*"; exit 1; }
+die() {
+	log "ERROR: $*"
+	# In a scenario, stop what it started (KEEP=1 keeps it).
+	[ -z "${SCENARIO:-}" ] || [ "${KEEP:-}" = 1 ] || cmd_down
+	exit 1
+}
 need_gnoroot() {
 	[ -n "$GNOROOT" ] && [ -f "$GNOROOT/misc/govdao-scripts/set-halt.sh" ] ||
 		die "set GNOROOT to a gno checkout (github.com/gnolang/gno)"
@@ -387,7 +412,12 @@ halted_at() {
 state() { "$SUPERVISOR" status --data-dir "$SUP_DIR" 2>&1 || true; }
 
 pass() { log "PASS scenario $SCENARIO: $*"; }
-fail() { show_log; log "FAIL scenario $SCENARIO: $*"; exit 1; }
+fail() {
+	show_log
+	log "FAIL scenario $SCENARIO: $*"
+	[ "${KEEP:-}" = 1 ] || cmd_down
+	exit 1
+}
 
 # Common start: chain, ledger, supervisor on OLD, then the halt proposal.
 # Prints H.
@@ -730,9 +760,228 @@ scenario_K() {
 	pass "no gnoland survived the kill, the restart stayed counted, a new supervisor runs N at $(n_height)"
 }
 
+
+# ---------------------------------------------------------------- restore
+RESTORE_ARGS=(--snapshot-source "http://127.0.0.1:$SNAP_PORT" --restore-after 1m
+	--restore-confirm-after 5m --min-free-after-restore 1GiB)
+
+snap_start() {
+	port_free "$SNAP_PORT" || die "port $SNAP_PORT busy"
+	mkdir -p "$SNAP_DIR/snapshots"
+	python3 -I "$SCRIPTS/devnet-snapserver.py" "$SNAP_PORT" "$SNAP_DIR" "$SNAP_SLOW" >>"$LOGS/snapserver.log" 2>&1 &
+	echo $! >"$RUN/snapserver.pid"
+	for _ in $(seq 50); do port_free "$SNAP_PORT" || return 0; sleep 0.1; done
+	die "the snapshot server does not listen"
+}
+
+# make_snapshot [SHA256]: publish A's db, taken with A stopped, as
+# snapshots.gno.land does; SHA256, when given, replaces the real checksum in
+# the index and the .sha256 file.
+make_snapshot() {
+	local h ts name f sum size
+	stop_native
+	h=$("$TOOLS/testsign" dbheight --data-dir "$A_DIR")
+	ts=$(date -u +%Y%m%dT%H%M%SZ)
+	name="${CHAIN_ID}_${h}_${ts}.tar.zst"
+	f="$SNAP_DIR/snapshots/$name"
+	mkdir -p "$SNAP_DIR/snapshots"
+	tar -C "$A_DIR" -cf - db | zstd -q -o "$f"
+	a_start
+	sum=${1:-$(sha256sum "$f" | cut -d' ' -f1)}
+	size=$(stat -c %s "$f")
+	echo "$sum  $name" >"$f.sha256"
+	jq -n --arg chain "$CHAIN_ID" --arg file "snapshots/$name" --argjson h "$h" --arg t "$(date -u +%FT%TZ)" \
+		--argjson size "$size" --arg sum "$sum" \
+		'{chain_id: $chain, updated: $t, snapshots: [{file: $file, height: $h, time: $t, size: $size, sha256: $sum}]}' \
+		>"$SNAP_DIR/index.json"
+	SNAP_HEIGHT=$h
+	log "snapshot $name: height $h, $size bytes"
+}
+
+# secrets_sum: N's keys and config, which a restore must never touch.
+secrets_sum() { (cd "$N_DIR" && sha256sum secrets/* config/config.toml); }
+secrets_keep() { secrets_sum >"$RUN/secrets.sum"; }
+secrets_same() { (cd "$N_DIR" && sha256sum --quiet -c "$RUN/secrets.sum") || fail "secrets/ or config/ changed"; }
+
+# db_untouched: no restore left anything beside N's db.
+db_untouched() {
+	compgen -G "$N_DIR/db.bak-*" >/dev/null && fail "a backup of db/ exists: db/ was moved"
+	[ -e "$N_DIR/db.new" ] && fail "db.new is left"
+	[ -e "$N_DIR/gnosupervisor-snapshot" ] && fail "the download is left"
+	return 0
+}
+
+# restore_up [SUPERVISOR FLAGS]: the chain, A, N under the supervisor with
+# the restore flags, the snapshot server; N's secrets recorded.
+restore_up() {
+	n_up "${RESTORE_ARGS[@]}" "$@"
+	snap_start
+	secrets_keep
+}
+
+late_freeze() {
+	echo late >"$FREEZE"
+	log "proxy holds N->A past each connection's handshake, from N height $(n_height) (A $(height))"
+}
+
+restored() { # restored: the restore ended done; N is back at A's height
+	state | jq -e '.last_restore.result == "done"' >/dev/null || { state >&2; fail "last_restore is not done"; }
+	compgen -G "$N_DIR/db.bak-*" >/dev/null || fail "no backup of the old db"
+	[ -e "$N_DIR/db.new" ] && fail "db.new is left"
+	[ -e "$N_DIR/gnosupervisor-snapshot" ] && fail "the download is left"
+	n_back
+	secrets_same
+}
+
+scenario_L() {
+	restore_up --snapshot-restore
+	late_freeze
+	make_snapshot
+	wait_log 'alert=heal-restart' 300 || fail "no heal-restart"
+	wait_log 'alert=heal-restore-swapped' 400 || fail "no heal-restore-swapped"
+	rm -f "$FREEZE"
+	wait_log 'alert=heal-restore-done' 330 || fail "no heal-restore-done"
+	grep -E 'alert=heal-restore-(started|verified|swapped|done)' "$SUPLOG" | cut -c1-300 >&2
+	restored
+	pass "restored from the snapshot at $SNAP_HEIGHT, N back at $(n_height); secrets unchanged"
+}
+
+scenario_M() {
+	restore_up --snapshot-restore
+	late_freeze
+	make_snapshot "$(printf '%064d' 0)"
+	wait_log 'alert=heal-restore-refused' 400 || fail "no heal-restore-refused"
+	grep -E 'alert=heal-restore-refused' "$SUPLOG" | head -1 | cut -c1-300 >&2
+	grep -E 'alert=heal-restore-refused' "$SUPLOG" | head -1 | grep -q 'does not match' || fail "refused for another reason"
+	db_untouched
+	wait_log 'alert=heal-exhausted' 120 || fail "no heal-exhausted once the budget is spent"
+	grep -qE 'alert=heal-restore-swapped' "$SUPLOG" && fail "a restore swapped"
+	db_untouched
+	rm -f "$FREEZE"
+	secrets_same
+	pass "bad sha256 refused, db untouched, then heal-exhausted; secrets unchanged"
+}
+
+scenario_N() {
+	restore_up --snapshot-restore --min-free-after-restore 100000GiB
+	late_freeze
+	make_snapshot
+	wait_log 'alert=heal-restore-refused' 400 || fail "no heal-restore-refused"
+	grep -E 'alert=heal-restore-refused' "$SUPLOG" | head -1 | grep -q 'not enough free space' || fail "refused for another reason"
+	db_untouched
+	rm -f "$FREEZE"
+	secrets_same
+	pass "refused for free space, db untouched; secrets unchanged"
+}
+
+wait_step() { # wait_step STEP TIMEOUT: the state file shows the restore in STEP
+	local i
+	for ((i = 0; i < $2; i++)); do
+		[ "$(state | jq -r '.restoring.step // empty' 2>/dev/null)" = "$1" ] && return 0
+		sleep 1
+	done
+	return 1
+}
+
+no_gnoland_left() {
+	local i
+	for ((i = 0; i < 30; i++)); do [ -z "$(pgrep -f "$RUN/cache/" || true)" ] && return 0; sleep 1; done
+	fail "a gnoland of N survived the supervisor"
+}
+
+scenario_O() {
+	restore_up --snapshot-restore --max-restores-per-day 2
+	late_freeze
+	make_snapshot
+	touch "$SNAP_SLOW"
+	wait_step download 400 || fail "the restore never reached its download"
+	kill -KILL "$SUP_PID"
+	log "SIGKILLed the supervisor $SUP_PID in step download"
+	no_gnoland_left
+	rm -f "$SNAP_SLOW"
+	sup_start
+	wait_log 'alert=heal-restore-failed' 60 || fail "no heal-restore-failed on resume"
+	state | jq -e '.last_restore.result == "failed" and (.last_restore.detail | test("before the swap"))' >/dev/null ||
+		{ state >&2; fail "the resume did not drop the restore"; }
+	db_untouched
+	log "resume dropped the restore; N runs on its old db at $(n_height)"
+	# Second restore (the budget allows two): kill right after the swap.
+	wait_log 'alert=heal-restore-swapped' 400 || fail "no heal-restore-swapped"
+	kill -KILL "$SUP_PID"
+	log "SIGKILLed the supervisor $SUP_PID after the swap"
+	no_gnoland_left
+	state | jq -e '.restoring.step == "confirm"' >/dev/null || { state >&2; fail "not in step confirm after the swap"; }
+	rm -f "$FREEZE"
+	sup_start
+	wait_log 'alert=heal-restore-done' 330 || fail "no heal-restore-done after the resume"
+	restored
+	pass "killed in download: dropped, db untouched; killed after the swap: confirmed on resume; secrets unchanged"
+}
+
+scenario_P() {
+	local out
+	out=$("$SUPERVISOR" run --ledger x --heal --role validator --snapshot-restore 2>&1 || true)
+	grep -q 'a validator is never restored automatically' <<<"$out" || die "--snapshot-restore accepted on a validator: $out"
+	restore_up --role validator
+	late_freeze
+	make_snapshot
+	wait_log 'alert=heal-restart' 300 || fail "no heal-restart"
+	wait_log 'alert=heal-restore-proposed' 300 || fail "no heal-restore-proposed"
+	grep -E 'alert=heal-restore-proposed' "$SUPLOG" | head -1 | cut -c1-400 >&2
+	local i
+	for ((i = 0; i < 90; i++)); do
+		grep -qE 'alert=heal-restore-started' "$SUPLOG" && fail "heal restored a validator by itself"
+		sleep 1
+	done
+	db_untouched
+	# A held N loses A at A's pong timeout and reconnects: a request read
+	# while A is gone is refused (no trusted peer height); ask again then.
+	local attempt code
+	for attempt in 1 2 3 4 5; do
+		"$SUPERVISOR" restore --data-dir "$N_DIR" --poll 2s >"$LOGS/restore-cli.log" 2>&1 &
+		local cli=$!
+		while kill -0 "$cli" 2>/dev/null && ! grep -qE 'alert=heal-restore-swapped' "$SUPLOG"; do sleep 1; done
+		grep -qE 'alert=heal-restore-swapped' "$SUPLOG" && break
+		code=0
+		wait "$cli" || code=$?
+		tail -1 "$LOGS/restore-cli.log" >&2
+		grep -q 'no trusted peer reports its height' "$LOGS/restore-cli.log" || fail "gnosupervisor restore exited $code"
+		log "attempt $attempt refused while A was disconnected; asking again"
+		sleep 5
+	done
+	grep -qE 'alert=heal-restore-swapped' "$SUPLOG" || fail "no heal-restore-swapped after gnosupervisor restore"
+	rm -f "$FREEZE"
+	code=0
+	wait "$cli" || code=$?
+	tail -3 "$LOGS/restore-cli.log" >&2
+	[ "$code" = 0 ] || fail "gnosupervisor restore exited $code"
+	state | jq -e '.last_restore.operator == true' >/dev/null || fail "last_restore is not the operator's"
+	restored
+	pass "validator: proposal only, then gnosupervisor restore done; secrets unchanged"
+}
+
+scenario_Q() {
+	sign "$NEW" --replace
+	restore_up --role validator
+	make_snapshot
+	n_back
+	H=$(($(height) + HALT_OFFSET))
+	propose_halt "$H" "$NEW"
+	wait_log 'alert=halt-scheduled' 120 || fail "no halt-scheduled"
+	local code=0
+	"$SUPERVISOR" restore --data-dir "$N_DIR" --poll 2s >"$LOGS/restore-cli.log" 2>&1 || code=$?
+	tail -2 "$LOGS/restore-cli.log" >&2
+	[ "$code" != 0 ] || fail "gnosupervisor restore succeeded during a halt"
+	state | jq -e '.last_restore.result == "refused" and (.last_restore.detail | test("halt guard"))' >/dev/null ||
+		{ state >&2; fail "not refused by the halt guard"; }
+	db_untouched
+	secrets_same
+	pass "restore refused while the halt at $H is pending; db untouched; secrets unchanged"
+}
+
 cmd_run() {
 	SCENARIO=${1:-}
-	case "$SCENARIO" in [A-K]) ;; *) die "scenario: one of A..K" ;; esac
+	case "$SCENARIO" in [A-Q]) ;; *) die "scenario: one of A..Q" ;; esac
 	need_gnoroot
 	local t0=$SECONDS
 	"scenario_$SCENARIO"
@@ -752,7 +1001,8 @@ cmd_down() {
 	stop_native
 	stop_pid killer "$KILLER"
 	stop_pid proxy "$PROXY_CMD"
-	rm -f "$FREEZE"
+	stop_pid snapserver "$SNAP_CMD"
+	rm -f "$FREEZE" "$SNAP_SLOW"
 	# A gnoland the supervisor started and left behind (it should not).
 	local d p
 	for d in /proc/[0-9]*; do

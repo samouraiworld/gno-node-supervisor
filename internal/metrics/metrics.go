@@ -27,6 +27,7 @@ type Metrics struct {
 	target  string
 	state   string
 	cond    string
+	step    string
 
 	running       *prometheus.GaugeVec
 	targetVersion *prometheus.GaugeVec
@@ -41,6 +42,9 @@ type Metrics struct {
 	healBlocked   prometheus.Gauge
 	alerts        *prometheus.CounterVec
 	missedBlocks  prometheus.Gauge
+	restoreStep   *prometheus.GaugeVec
+	restores      *prometheus.CounterVec
+	restoresLeft  prometheus.Gauge
 }
 
 // States the supervisor reports.
@@ -93,9 +97,19 @@ func New() *Metrics {
 		missedBlocks: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "gnosupervisor_validator_missed_blocks", Help: "Consecutive blocks whose commit lacks the node's validator signature.",
 		}),
+		restoreStep: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "gnosupervisor_restore_step", Help: "The step of the snapshot restore in progress (1 for the current one; none while no restore runs).",
+		}, []string{"step"}),
+		restores: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gnosupervisor_restores_total", Help: "Snapshot restores ended, by result (done, refused, failed, rolled-back).",
+		}, []string{"result"}),
+		restoresLeft: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "gnosupervisor_restore_budget_left", Help: "Automatic restores the budget still allows in its day.",
+		}),
 	}
 	m.reg.MustRegister(m.running, m.targetVersion, m.pendingHalt, m.supState, m.childUp, m.height,
-		m.blockAge, m.condition, m.healRestarts, m.budgetLeft, m.healBlocked, m.alerts, m.missedBlocks)
+		m.blockAge, m.condition, m.healRestarts, m.budgetLeft, m.healBlocked, m.alerts, m.missedBlocks,
+		m.restoreStep, m.restores, m.restoresLeft)
 	return m
 }
 
@@ -254,4 +268,34 @@ func (m *Metrics) Serve(ctx context.Context, addr string, log *slog.Logger) erro
 		return err
 	}
 	return nil
+}
+
+// RestoreStep records the step of the restore in progress ("" when none
+// runs).
+func (m *Metrics) RestoreStep(step string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if step == "" {
+		step = "none"
+	}
+	setInfo(m.restoreStep, &m.step, step)
+}
+
+// RestoreEnded counts a restore that ended with result.
+func (m *Metrics) RestoreEnded(result string) {
+	if m == nil {
+		return
+	}
+	m.restores.WithLabelValues(result).Inc()
+}
+
+// RestoreBudgetLeft records the automatic restores still allowed.
+func (m *Metrics) RestoreBudgetLeft(n int) {
+	if m == nil {
+		return
+	}
+	m.restoresLeft.Set(float64(n))
 }

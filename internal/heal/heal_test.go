@@ -175,3 +175,19 @@ func TestValidatorNoPeersHoldsNothing(t *testing.T) {
 	assert.Zero(t, o.Held, "the hold starts at behind-stuck")
 	assert.Equal(t, 16*time.Minute, o.Idle)
 }
+
+func TestMostAhead(t *testing.T) {
+	d := NewDetector(Params{MaxPlausibleGap: 100, Trusted: map[string]bool{"a": true, "b": true, "c": true}})
+	syncing := Sample{Height: 90, Working: 50, CatchingUp: true}
+	syncing.Peers = []Peer{{ID: "a", Working: 96}, {ID: "b", Working: 96}, {ID: "c", Working: 91}}
+	if !d.MostAhead(syncing) {
+		t.Fatal("two of three trusted peers ahead: most ahead")
+	}
+	syncing.Peers = []Peer{{ID: "a", Working: 96}, {ID: "b", Working: 91}, {ID: "c", Working: 91}}
+	if d.MostAhead(syncing) {
+		t.Fatal("one of three ahead")
+	}
+	if d.MostAhead(Sample{Height: 90, Peers: []Peer{{ID: "evil", Working: 99}}}) {
+		t.Fatal("untrusted peers prove nothing")
+	}
+}

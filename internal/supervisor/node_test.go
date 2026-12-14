@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/gnolang/gno/tm2/pkg/bft/config"
 	sm "github.com/gnolang/gno/tm2/pkg/bft/state"
+	"github.com/gnolang/gno/tm2/pkg/bft/store"
+	"github.com/gnolang/gno/tm2/pkg/bft/types"
 	dbm "github.com/gnolang/gno/tm2/pkg/db"
 	"github.com/gnolang/gno/tm2/pkg/db/pebbledb"
 )
@@ -158,4 +161,44 @@ func TestLiveHeight(t *testing.T) {
 		require.NoError(t, err, laddr)
 		assert.Equal(t, HaltParams{Height: 1651500, Floor: "v1.8.0"}, hp, laddr)
 	}
+}
+
+func TestBlockMeta(t *testing.T) {
+	t.Parallel()
+	dataDir := t.TempDir()
+	writeNodeConfig(t, dataDir, nil)
+	n, err := OpenNode(dataDir)
+	require.NoError(t, err)
+	dir := n.DBDir()
+
+	_, ok, err := n.BlockMeta(dir, 7)
+	require.NoError(t, err)
+	assert.False(t, ok, "no block store yet")
+
+	// Save a block the way tm2 does, so that a change of its keys fails here.
+	db, err := pebbledb.NewPebbleDB("blockstore", dir)
+	require.NoError(t, err)
+	bs := store.NewBlockStore(db)
+	block := types.MakeBlock(7, nil, &types.Commit{})
+	block.Header.ValidatorsHash = []byte{0xAB, 0xCD}
+	bs.SaveBlock(block, block.MakePartSet(types.BlockPartSizeBytes), &types.Commit{})
+	require.NoError(t, db.Close())
+
+	m, ok, err := n.BlockMeta(dir, 7)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, "ABCD", m.ValidatorsHash)
+	assert.Equal(t, fmt.Sprintf("%X", block.Hash()), m.Hash)
+	_, ok, err = n.BlockMeta(dir, 8)
+	require.NoError(t, err)
+	assert.False(t, ok)
+
+	sdb, err := pebbledb.NewPebbleDB("state", dir)
+	require.NoError(t, err)
+	sm.SaveState(sdb, sm.State{ChainID: testChainID, InitialHeight: 1, LastBlockHeight: 7})
+	require.NoError(t, sdb.Close())
+	h, chain, err := n.DBHeight(dir)
+	require.NoError(t, err)
+	assert.Equal(t, int64(7), h)
+	assert.Equal(t, testChainID, chain)
 }

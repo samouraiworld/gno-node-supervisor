@@ -45,12 +45,15 @@ func Lock(dataDir string) (*os.File, error) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, fmt.Errorf("%s is locked: another supervisor runs a node on %s", path, dataDir)
+			return nil, fmt.Errorf("%s is locked: another supervisor runs a node on %s: %w", path, dataDir, ErrLocked)
 		}
 		return nil, fmt.Errorf("lock %s: %w", path, err)
 	}
 	return f, nil
 }
+
+// ErrLocked is returned by Lock when a supervisor holds the lock.
+var ErrLocked = errors.New("locked")
 
 // lockPath takes an exclusive lock on path, creating it, and waits for it
 // until ctx is done. Closing the file releases it.
