@@ -198,6 +198,12 @@ func RunSandboxHelper() {
 		fmt.Fprintf(os.Stderr, "%s%v\n", sandboxErrPrefix, err)
 		os.Exit(sandboxExitCode)
 	case sandboxKillArg:
+		// It runs as the sandbox's user: not dumpable, so the run cannot
+		// reach its memory through /proc.
+		if err := setNotDumpable(); err != nil {
+			fmt.Fprintf(os.Stderr, "%s%v\n", sandboxErrPrefix, err)
+			os.Exit(sandboxExitCode)
+		}
 		if err := sandboxKill(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "%s%v\n", sandboxErrPrefix, err)
 			os.Exit(sandboxExitCode)

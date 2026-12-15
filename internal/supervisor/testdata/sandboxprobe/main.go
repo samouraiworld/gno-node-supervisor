@@ -133,6 +133,10 @@ func main() {
 	check("truncate refused", errors.Is(err, syscall.EPERM), err)
 	_, _, errno = syscall.RawSyscall(syscall.SYS_SHMGET, 0 /* IPC_PRIVATE */, 4096, 0o1600)
 	check("shmget refused", errno == syscall.EPERM, errno)
+	_, _, errno = syscall.RawSyscall(syscall.SYS_PRCTL, syscall.PR_SET_PDEATHSIG, 0, 0)
+	check("PR_SET_PDEATHSIG refused", errno == syscall.EPERM, errno)
+	_, _, errno = syscall.RawSyscall6(syscall.SYS_MSGSND, 0, 0, 0, 0, 0, 0)
+	check("msgsnd refused", errno == syscall.EPERM, errno)
 	err = syscall.Setuid(os.Getuid())
 	check("setuid refused", errors.Is(err, syscall.EPERM), err)
 	// No capability, the lowest priority.

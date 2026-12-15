@@ -27,8 +27,8 @@ func sandboxExec(h helperArgs) error {
 	runtime.LockOSThread()
 	// Not dumpable: no other process of the user ptraces the helper (or
 	// reads its /proc entries) before the seccomp filter is in place.
-	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
-		return fmt.Errorf("PR_SET_DUMPABLE: %w", err)
+	if err := setNotDumpable(); err != nil {
+		return err
 	}
 	if unix.Getuid() == 0 || unix.Geteuid() == 0 {
 		return errors.New("refusing to run gnoland version as root")
@@ -120,6 +120,15 @@ func prepareExecveat(fd int, argv []string) (func() error, error) {
 			uintptr(unsafe.Pointer(&argvp[0])), uintptr(unsafe.Pointer(&envp[0])), unix.AT_EMPTY_PATH, 0)
 		return errno
 	}, nil
+}
+
+// setNotDumpable keeps other processes of the user from tracing the
+// calling process or reading its memory through /proc.
+func setNotDumpable() error {
+	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+		return fmt.Errorf("PR_SET_DUMPABLE: %w", err)
+	}
+	return nil
 }
 
 // dropCapabilities clears every capability set of the thread (an ambient
@@ -282,7 +291,9 @@ var seccompDenied = []uint32{
 	unix.SYS_UTIMENSAT, unix.SYS_TRUNCATE,
 	unix.SYS_SETXATTR, unix.SYS_LSETXATTR, unix.SYS_FSETXATTR,
 	unix.SYS_REMOVEXATTR, unix.SYS_LREMOVEXATTR, unix.SYS_FREMOVEXATTR,
-	unix.SYS_SHMGET, unix.SYS_SHMAT, unix.SYS_MSGGET, unix.SYS_SEMGET, unix.SYS_MQ_OPEN,
+	unix.SYS_SHMGET, unix.SYS_SHMAT, unix.SYS_SHMCTL, unix.SYS_MSGGET, unix.SYS_MSGSND,
+	unix.SYS_MSGRCV, unix.SYS_MSGCTL, unix.SYS_SEMGET, unix.SYS_SEMOP, unix.SYS_SEMTIMEDOP,
+	unix.SYS_SEMCTL, unix.SYS_MQ_OPEN, unix.SYS_MQ_UNLINK,
 	unix.SYS_SETUID, unix.SYS_SETGID, unix.SYS_SETREUID, unix.SYS_SETREGID,
 	unix.SYS_SETRESUID, unix.SYS_SETRESGID, unix.SYS_SETFSUID, unix.SYS_SETFSGID,
 	unix.SYS_SETGROUPS, unix.SYS_CAPSET,
@@ -307,8 +318,8 @@ const cloneNamespaces = unix.CLONE_NEWNS | unix.CLONE_NEWUSER | unix.CLONE_NEWNE
 // seccompDenied, it refuses clone with a namespace flag (clone3, whose flags
 // it cannot read, with ENOSYS: the Go runtime and C libraries fall back to
 // clone), a signal to any process but pid, the run itself (kill: also its
-// own group, 0 or -pid), prlimit64 on another process, and fcntlDenied and
-// ioctlDenied. With noFork, clone must create a thread, not a process. It
+// own group, 0 or -pid), prlimit64 on another process, PR_SET_PDEATHSIG,
+// and fcntlDenied and ioctlDenied. With noFork, clone must create a thread, not a process. It
 // kills the process on a call from another architecture's ABI.
 func seccompProgram(pid int, noFork bool) ([]unix.SockFilter, error) {
 	arch, x32, err := seccompArch()
@@ -346,7 +357,13 @@ func seccompProgram(pid int, noFork bool) ([]unix.SockFilter, error) {
 	p.jeq(unix.SYS_PRLIMIT64, "kill-arg", "") // 0 or self; -self matches no process
 	p.jeq(unix.SYS_FCNTL, "fcntl", "")
 	p.jeq(unix.SYS_IOCTL, "ioctl", "")
+	p.jeq(unix.SYS_PRCTL, "prctl", "")
 	p.ret(unix.SECCOMP_RET_ALLOW)
+
+	// The run may not clear the SIGKILL it gets when the supervisor dies.
+	p.label("prctl")
+	p.load(offArg0)
+	p.jeq(unix.PR_SET_PDEATHSIG, "deny", "allow")
 
 	p.label("fcntl")
 	p.load(offArg1)

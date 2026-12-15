@@ -25,8 +25,9 @@ func (sb VersionSandbox) command(bin *os.File, dryRun bool) *exec.Cmd {
 	cmd.ExtraFiles = []*os.File{bin}
 	cmd.Dir = "/"
 	cmd.Env = []string{} // not nil: nil would pass the supervisor's environment
-	// Its own process group (see childAttrs), and SIGKILL, which it
-	// cannot ignore, if the supervisor dies: no run outlives it.
+	// Its own process group (see childAttrs), and SIGKILL if the
+	// supervisor dies (the seccomp filter keeps the binary from clearing
+	// it).
 	cmd.SysProcAttr = sandboxAttrs()
 	sb.setCredential(cmd)
 	return cmd
@@ -62,11 +63,26 @@ func (sb VersionSandbox) kill(pgid int) error {
 	out := &cappedBuffer{max: stderrInError}
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.WaitDelay = time.Second
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("kill helper: %w (%q)", err, out.String())
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("kill helper: %w", err)
+	}
+	// The helper runs as the sandbox's user: the supervisor may not be able
+	// to signal it either. Its wait is bounded, not its life.
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf("kill helper: %w (%q)", err, out.String())
+		}
+	case <-time.After(killHelperTimeout):
+		return errors.New("kill helper: did not finish")
 	}
 	return nil
 }
+
+// killHelperTimeout bounds a run of the kill helper.
+const killHelperTimeout = 2 * time.Second
 
 // sandboxKill is the kill helper: it signals a process group, as the
 // sandbox's user. It refuses to run as root or as the user it was started
