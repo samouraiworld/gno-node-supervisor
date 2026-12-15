@@ -13,6 +13,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/samouraiworld/gno-node-supervisor/internal/oci/ocitest"
 )
 
 // The live tests run the testChain ledger (halts at 30 and 60, v1.2.0 from
@@ -35,9 +37,10 @@ func liveChain() fakeChain {
 
 // fakeReleases resolves a floor to a release of that version.
 type fakeReleases struct {
-	mu    sync.Mutex
-	err   error
-	calls atomic.Int64
+	mu     sync.Mutex
+	err    error
+	digest string // the release's image digest, if set
+	calls  atomic.Int64
 }
 
 func (f *fakeReleases) Resolve(_ context.Context, floor, _ string) (Release, error) {
@@ -47,7 +50,11 @@ func (f *fakeReleases) Resolve(_ context.Context, floor, _ string) (Release, err
 	if f.err != nil {
 		return Release{}, f.err
 	}
-	return Release{Version: floor, Image: "ghcr.io/gnolang/gno/gnoland", Digest: "sha256:" + strings.Repeat("f", 64), Bundle: []byte("{}")}, nil
+	digest := f.digest
+	if digest == "" {
+		digest = "sha256:" + strings.Repeat("f", 64)
+	}
+	return Release{Version: floor, Image: "ghcr.io/gnolang/gno/gnoland", Digest: digest, Bundle: []byte("{}")}, nil
 }
 
 // newLiveHarness wires the live watcher: the node's height and version from
@@ -209,6 +216,72 @@ func TestLiveNoReleaseStaysAtTheHalt(t *testing.T) {
 			assert.Equal(t, "start v1.3.0 75", h.runs(t)[len(want)])
 		})
 	}
+}
+
+// storeFor prepares version with a real Store (pull, signature, binary
+// check) and every other release with the fake, and records the node's
+// height at each failure of the Store.
+type storeFor struct {
+	version  string
+	store    *Store
+	fake     Artifacts
+	height   func() int64
+	mu       sync.Mutex
+	failedAt []int64
+}
+
+func (s *storeFor) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
+	if leg.Version != s.version {
+		return s.fake.Prepare(ctx, leg)
+	}
+	art, err := s.store.Prepare(ctx, leg)
+	if err != nil {
+		s.mu.Lock()
+		s.failedAt = append(s.failedAt, s.height())
+		s.mu.Unlock()
+	}
+	return art, err
+}
+
+func (s *storeFor) failures() []int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]int64(nil), s.failedAt...)
+}
+
+// A release image whose binary does not report the floor's version is
+// refused while the halt is still ahead: the preparation the scheduled halt
+// starts alerts halt-not-ready with the cause and retries, hours before the
+// node reaches the halt; the switch never starts the image.
+func TestLiveBinaryCheckFailsBeforeTheHalt(t *testing.T) {
+	reg := ocitest.New(t)
+	bad := imageLeg(t, reg, liveFloor, gnolandScript(`echo "gnoland version: v1.2.0"`))
+	store := newStore(t, reg)
+	store.Verify = func([]byte, string, string) error { return nil }
+
+	chain := liveChain()
+	chain.StayAt = liveHalt
+	chain.BlockMs = 100 // a second between the vote and the halt
+	h, rel := newLiveHarness(t, chain)
+	rel.digest = *bad.Entry.Image.Digest
+	arts := &storeFor{version: liveFloor, store: store, fake: h.arts, height: func() int64 { return readHeight(h.dataDir) }}
+	h.cfg.Artifacts = arts
+	require.NoError(t, h.runUntil(t, func() bool {
+		return len(arts.failures()) >= 3 && strings.Contains(h.logs.String(), "the node stays stopped at the halt")
+	}))
+
+	failed := arts.failures()
+	assert.Less(t, failed[0], int64(liveHalt), "refused before the halt, at %v", failed)
+	logs := h.logs.String()
+	assert.Contains(t, logs, "alert=halt-not-ready")
+	assert.Contains(t, logs, `reports version \"v1.2.0\", the release is v1.3.0`)
+	assert.NotContains(t, logs, "alert=halt-ready ")
+	assert.NotContains(t, logs, "alert=switching")
+	assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60"}, h.runs(t))
+	st := h.state(t)
+	assert.Empty(t, st.Switches)
+	require.NotNil(t, st.Pending)
+	assert.False(t, st.Pending.Ready)
 }
 
 // Halt params that cannot be read: nothing is scheduled nor confirmed. A
