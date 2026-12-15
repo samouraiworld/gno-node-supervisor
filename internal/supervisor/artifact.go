@@ -14,12 +14,14 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/gnolang/gno/gno.land/pkg/upgrades"
+	"golang.org/x/mod/semver"
+
 	"github.com/samouraiworld/gno-node-supervisor/internal/oci"
 )
 
-// What the supervisor takes out of a gnoland image: the static binary, and
-// the GNOROOT tree it was built with (stdlibs and examples of the same
-// commit). See the Dockerfile at the repository root.
+// The static binary and GNOROOT from the image. GNOROOT holds examples,
+// genesis inputs and, for releases before v1.9.0, the standard libraries.
 const (
 	imageBinary  = "usr/bin/gnoland"
 	imageGnoRoot = "gnoroot"
@@ -114,6 +116,10 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 
 	switch err := verifyArtifact(final, leg, s.Platform); {
 	case err == nil:
+		// Different release tags can share a digest and its cached tree.
+		if err := checkGnoRoot(art.GnoRoot, leg.Version); err != nil {
+			return Artifact{}, err
+		}
 		return art, nil
 	case errors.Is(err, fs.ErrNotExist):
 	default:
@@ -233,11 +239,24 @@ func (s *Store) pull(ctx context.Context, leg Leg, rootfs string) error {
 	if err := os.Chmod(bin, 0o755); err != nil {
 		return err
 	}
-	stdlibs := filepath.Join(rootfs, imageGnoRoot, "gnovm", "stdlibs")
-	if fi, err := os.Stat(stdlibs); err != nil || !fi.IsDir() {
-		return fmt.Errorf("image has no /%s/gnovm/stdlibs directory", imageGnoRoot)
+	return checkGnoRoot(filepath.Join(rootfs, imageGnoRoot), leg.Version)
+}
+
+func checkGnoRoot(root, version string) error {
+	fi, err := os.Lstat(filepath.Join(root, "gnovm", "stdlibs"))
+	if err == nil && fi.IsDir() {
+		return nil
 	}
-	return nil
+	// -0 is the earliest semver prerelease, so this includes v1.9.0-rc.2.
+	v, ok := upgrades.ParseVersion(version)
+	if errors.Is(err, fs.ErrNotExist) && ok && semver.Compare(v, "v1.9.0-0") >= 0 {
+		// The child still receives GNOROOT for examples and genesis inputs.
+		if fi, err := os.Lstat(root); err != nil || !fi.IsDir() {
+			return fmt.Errorf("image has no /%s directory", imageGnoRoot)
+		}
+		return nil
+	}
+	return fmt.Errorf("image has no /%s/gnovm/stdlibs directory", imageGnoRoot)
 }
 
 // verifyArtifact checks a cached artifact against its record and the leg.
