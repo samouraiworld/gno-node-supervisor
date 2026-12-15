@@ -13,15 +13,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/gnolang/gno/gno.land/pkg/upgrades"
-	"golang.org/x/mod/semver"
+	"time"
 
 	"github.com/samouraiworld/gno-node-supervisor/internal/oci"
 )
 
 // The static binary and GNOROOT from the image. GNOROOT holds examples,
 // genesis inputs and, for releases before v1.9.0, the standard libraries.
+// The supervisor does not check what GNOROOT holds: the layout changes
+// between releases. It runs the binary instead (see binaryVersion).
 const (
 	imageBinary  = "usr/bin/gnoland"
 	imageGnoRoot = "gnoroot"
@@ -49,13 +49,16 @@ type Artifact struct {
 
 // artifactRecord is written next to an extracted image. Tree is a hash of
 // every extracted file, so an artifact damaged on disk is pulled again
-// instead of run.
+// instead of run. BinaryVersion is what the binary printed when it was run
+// at preparation (gnoland version): the tree hash proves the binary has not
+// changed since, so a cached artifact is not run again to check it.
 type artifactRecord struct {
-	Version  string `json:"version"`
-	Image    string `json:"image"`
-	Digest   string `json:"digest"`
-	Platform string `json:"platform"`
-	Tree     string `json:"tree"`
+	Version       string `json:"version"`
+	Image         string `json:"image"`
+	Digest        string `json:"digest"`
+	Platform      string `json:"platform"`
+	Tree          string `json:"tree"`
+	BinaryVersion string `json:"binary_version,omitempty"`
 }
 
 // Store prepares artifacts into a cache directory.
@@ -74,6 +77,9 @@ type Store struct {
 	// cache lost the one kept for a signed leg (a recreated cache volume).
 	// It returns only a bundle the policy accepts for version.
 	FetchBundle func(ctx context.Context, digest, version string) ([]byte, error)
+	// VersionTimeout bounds the run of gnoland version on a pulled image.
+	// Zero means defaultVersionTimeout.
+	VersionTimeout time.Duration
 }
 
 const bundleSuffix = ".bundle.json"
@@ -114,11 +120,22 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 		GnoRoot: filepath.Join(final, "rootfs", imageGnoRoot),
 	}
 
-	switch err := verifyArtifact(final, leg, s.Platform); {
+	switch rec, err := verifyArtifact(final, leg, s.Platform); {
 	case err == nil:
-		// Different release tags can share a digest and its cached tree.
-		if err := checkGnoRoot(art.GnoRoot, leg.Version); err != nil {
-			return Artifact{}, err
+		if rec.BinaryVersion == "" {
+			// Cached before the supervisor ran the binary: run it now, and
+			// record what it printed.
+			if rec.BinaryVersion, err = s.binaryVersion(ctx, art.Binary); err != nil {
+				return Artifact{}, fmt.Errorf("%s (%s): %w", leg.Version, digest, err)
+			}
+			if err := writeRecord(final, rec); err != nil {
+				return Artifact{}, err
+			}
+		}
+		// Different release tags can share a digest and its cached tree;
+		// the binary reports one version, so only that tag passes.
+		if err := checkBinaryVersion(rec.BinaryVersion, leg.Version); err != nil {
+			return Artifact{}, fmt.Errorf("%s (%s): %w", leg.Version, digest, err)
 		}
 		return art, nil
 	case errors.Is(err, fs.ErrNotExist):
@@ -143,17 +160,22 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 	if err != nil {
 		return Artifact{}, err
 	}
-	rec, err := json.MarshalIndent(artifactRecord{
-		Version:  leg.Version,
-		Image:    leg.Entry.Image.Ref,
-		Digest:   digest,
-		Platform: s.Platform,
-		Tree:     tree,
-	}, "", "  ")
+	// A binary that does not run, or prints no version, is not cached: the
+	// cause may be passing (a timeout on a loaded host), and a later
+	// attempt pulls it again.
+	reported, err := s.binaryVersion(ctx, filepath.Join(tmp, "rootfs", filepath.FromSlash(imageBinary)))
 	if err != nil {
-		return Artifact{}, err
+		return Artifact{}, fmt.Errorf("%s (%s): %w", leg.Version, digest, err)
 	}
-	if err := writeFileSync(filepath.Join(tmp, manifestFile), rec); err != nil {
+	rec := artifactRecord{
+		Version:       leg.Version,
+		Image:         leg.Entry.Image.Ref,
+		Digest:        digest,
+		Platform:      s.Platform,
+		Tree:          tree,
+		BinaryVersion: reported,
+	}
+	if err := writeRecord(tmp, rec); err != nil {
 		return Artifact{}, err
 	}
 	if err := os.Rename(tmp, final); err != nil {
@@ -162,8 +184,30 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 	if err := syncDir(s.Dir); err != nil {
 		return Artifact{}, err
 	}
+	// The image is what its digest says, whatever version it reports: it
+	// stays cached, so a retry does not pull it again, and is refused on
+	// every use.
+	if err := checkBinaryVersion(reported, leg.Version); err != nil {
+		return Artifact{}, fmt.Errorf("%s (%s): %w", leg.Version, digest, err)
+	}
 	s.Log.Info("release image ready", "version", leg.Version, "dir", final)
 	return art, nil
+}
+
+// writeRecord writes rec into dir atomically.
+func writeRecord(dir string, rec artifactRecord) error {
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dir, manifestFile)
+	if err := writeFileSync(path+".tmp", data); err != nil {
+		return err
+	}
+	if err := os.Rename(path+".tmp", path); err != nil {
+		return err
+	}
+	return syncDir(dir)
 }
 
 // checkSignature verifies the signature bundle of a signed leg: the one
@@ -236,56 +280,37 @@ func (s *Store) pull(ctx context.Context, leg Leg, rootfs string) error {
 	if fi, err := os.Lstat(bin); err != nil || !fi.Mode().IsRegular() {
 		return fmt.Errorf("image has no regular file /%s", imageBinary)
 	}
-	if err := os.Chmod(bin, 0o755); err != nil {
-		return err
-	}
-	return checkGnoRoot(filepath.Join(rootfs, imageGnoRoot), leg.Version)
+	return os.Chmod(bin, 0o755)
 }
 
-func checkGnoRoot(root, version string) error {
-	fi, err := os.Lstat(filepath.Join(root, "gnovm", "stdlibs"))
-	if err == nil && fi.IsDir() {
-		return nil
-	}
-	// -0 is the earliest semver prerelease, so this includes v1.9.0-rc.2.
-	v, ok := upgrades.ParseVersion(version)
-	if errors.Is(err, fs.ErrNotExist) && ok && semver.Compare(v, "v1.9.0-0") >= 0 {
-		// The child still receives GNOROOT for examples and genesis inputs.
-		if fi, err := os.Lstat(root); err != nil || !fi.IsDir() {
-			return fmt.Errorf("image has no /%s directory", imageGnoRoot)
-		}
-		return nil
-	}
-	return fmt.Errorf("image has no /%s/gnovm/stdlibs directory", imageGnoRoot)
-}
-
-// verifyArtifact checks a cached artifact against its record and the leg.
-// It returns an fs.ErrNotExist error when there is nothing cached.
-func verifyArtifact(dir string, leg Leg, platform string) error {
+// verifyArtifact checks a cached artifact against its record and the leg,
+// and returns the record. It returns an fs.ErrNotExist error when there is
+// nothing cached.
+func verifyArtifact(dir string, leg Leg, platform string) (artifactRecord, error) {
+	var rec artifactRecord
 	data, err := os.ReadFile(filepath.Join(dir, manifestFile))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			if _, statErr := os.Stat(dir); statErr == nil {
-				return errors.New("artifact record is missing")
+				return rec, errors.New("artifact record is missing")
 			}
 		}
-		return err
+		return rec, err
 	}
-	var rec artifactRecord
 	if err := json.Unmarshal(data, &rec); err != nil {
-		return fmt.Errorf("artifact record: %w", err)
+		return rec, fmt.Errorf("artifact record: %w", err)
 	}
 	if rec.Digest != *leg.Entry.Image.Digest || rec.Platform != platform {
-		return fmt.Errorf("artifact record is for %s on %s", rec.Digest, rec.Platform)
+		return rec, fmt.Errorf("artifact record is for %s on %s", rec.Digest, rec.Platform)
 	}
 	tree, err := treeHash(filepath.Join(dir, "rootfs"))
 	if err != nil {
-		return err
+		return rec, err
 	}
 	if tree != rec.Tree {
-		return fmt.Errorf("extracted files hash to %s, the record says %s", tree, rec.Tree)
+		return rec, fmt.Errorf("extracted files hash to %s, the record says %s", tree, rec.Tree)
 	}
-	return nil
+	return rec, nil
 }
 
 // treeHash hashes every path, type, permission, symlink target and file

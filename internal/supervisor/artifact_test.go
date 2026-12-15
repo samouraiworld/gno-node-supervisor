@@ -1,8 +1,8 @@
 package supervisor
 
 import (
-	"archive/tar"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -27,7 +27,7 @@ func imageLeg(t *testing.T, reg *ocitest.Registry, version string, files ...ocit
 	t.Helper()
 	if files == nil {
 		files = []ocitest.File{
-			{Name: "usr/bin/gnoland", Body: "#!/bin/sh\necho " + version + "\n", Mode: 0o755},
+			gnolandScript(`echo "gnoland version: ` + version + `"`),
 			{Name: "gnoroot/gnovm/stdlibs/std/std.gno", Body: "package std"},
 			{Name: "etc/os-release", Body: "alpine"},
 		}
@@ -137,76 +137,199 @@ func TestPrepareConcurrently(t *testing.T) {
 	assert.Equal(t, served, reg.Total.Load())
 }
 
-func TestPrepareWithEmbeddedStdlibs(t *testing.T) {
+// gnolandScript is a fake gnoland that prints body for gnoland version.
+func gnolandScript(body string) ocitest.File {
+	return ocitest.File{Name: "usr/bin/gnoland", Body: "#!/bin/sh\n" + body + "\n", Mode: 0o755}
+}
+
+// The prepared binary is run (gnoland version), and the release is refused
+// unless it reports the version the leg is for. The image's layout is not
+// checked: GNOROOT may hold the stdlibs (before v1.9.0) or not.
+func TestPrepareChecksBinaryVersion(t *testing.T) {
 	t.Parallel()
-	for _, version := range []string{"v1.9.0-rc.2", "v1.9.0", "v1.10.0", "v2.0.0"} {
-		t.Run(version, func(t *testing.T) {
+	for name, tc := range map[string]struct {
+		version string // the leg's
+		script  string // what gnoland version runs; "" for no binary
+		noRoot  bool   // no gnoroot in the image
+		want    string // error substring; "" for success
+		cached  bool   // a refused image stays in the cache
+		short   bool   // a 300ms timeout instead of the default
+		raw     string // the binary's bytes, instead of a script
+	}{
+		"match v1.8.1, stdlibs in gnoroot":   {version: "v1.8.1", script: `echo "gnoland version: v1.8.1"`},
+		"match v1.9.0, embedded stdlibs":     {version: "v1.9.0", script: `echo "gnoland version: v1.9.0"`, noRoot: true},
+		"prerelease":                         {version: "v1.9.0-rc.2", script: `echo "gnoland version: v1.9.0-rc.2"`},
+		"build metadata ignored":             {version: "v1.9.0", script: `echo "gnoland version: v1.9.0+linux.amd64"`},
+		"mismatch":                           {version: "v1.9.0", script: `echo "gnoland version: v1.8.1"`, want: `reports version "v1.8.1", the release is v1.9.0`, cached: true},
+		"prerelease of the release":          {version: "v1.9.0", script: `echo "gnoland version: v1.9.0-rc.2"`, want: `reports version "v1.9.0-rc.2"`, cached: true},
+		"release of the prerelease":          {version: "v1.9.0-rc.2", script: `echo "gnoland version: v1.9.0"`, want: `reports version "v1.9.0"`, cached: true},
+		"version not set at build":           {version: "v1.9.0", script: `echo "gnoland version: develop"`, want: `reports version "develop"`, cached: true},
+		"unparsable output":                  {version: "v1.9.0", script: `echo "v1.9.0"`, want: `not "gnoland version: <version>"`},
+		"two words":                          {version: "v1.9.0", script: `echo "gnoland version: v1.9.0 v1.8.1"`, want: `not "gnoland version: <version>"`},
+		"two lines":                          {version: "v1.9.0", script: `printf 'gnoland version: v1.9.0\ngnoland version: v1.8.1\n'`, want: `not "gnoland version: <version>"`},
+		"no output":                          {version: "v1.9.0", script: `true`, want: `not "gnoland version: <version>"`},
+		"non-zero exit":                      {version: "v1.9.0", script: `echo "gnoland version: v1.9.0"; echo boom >&2; exit 3`, want: `exit status 3 (stderr: "boom\n")`},
+		"unknown subcommand":                 {version: "v1.9.0", script: `echo "flag provided but not defined" >&2; exit 1`, want: "exit status 1"},
+		"timeout":                            {version: "v1.9.0", script: `sleep 30; echo "gnoland version: v1.9.0"`, want: "did not finish within 300ms", short: true},
+		"timeout with a child holding pipes": {version: "v1.9.0", script: `sleep 30 & sleep 30`, want: "did not finish within 300ms", short: true},
+		"exit with a child holding pipes":    {version: "v1.9.0", script: `sleep 30 & echo "gnoland version: v1.9.0"`, want: "WaitDelay"},
+		"output too large":                   {version: "v1.9.0", script: `echo "gnoland version: v1.9.0"; head -c 10000 /dev/zero`, want: "printed more than 4096 bytes"},
+		"endless output, stopped at the cap": {version: "v1.9.0", script: `yes`, want: "printed more than 4096 bytes"},
+		"stderr quoted, bounded":             {version: "v1.9.0", script: `yes x | head -c 1000 >&2; exit 1`, want: `(stderr: "x\nx\n`},
+		"build metadata not semver":          {version: "v1.9.0", script: `echo "gnoland version: v1.9.0+not!semver"`, want: `reports version "v1.9.0+not!semver"`, cached: true},
+		"missing binary":                     {version: "v1.9.0", want: "no regular file /usr/bin/gnoland"},
+		"not an executable format":           {version: "v1.9.0", raw: "\x7fELF but not really", want: "exec format error"},
+		"empty environment and directory":    {version: "v1.9.0", script: `[ -z "$HOME$GNOROOT$USER" ] && [ -z "$(ls -A)" ] && echo "gnoland version: v1.9.0"`},
+	} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			reg := ocitest.New(t)
-			files := []ocitest.File{
-				{Name: "usr/bin/gnoland", Body: version, Mode: 0o755},
-				{Name: "gnoroot/", Type: tar.TypeDir},
+			files := []ocitest.File{{Name: "etc/os-release", Body: "alpine"}}
+			switch {
+			case tc.script != "":
+				files = append(files, gnolandScript(tc.script))
+			case tc.raw != "":
+				files = append(files, ocitest.File{Name: "usr/bin/gnoland", Body: tc.raw, Mode: 0o755})
 			}
-			leg := imageLeg(t, reg, version, files...)
+			if !tc.noRoot {
+				files = append(files, ocitest.File{Name: "gnoroot/gnovm/stdlibs/std/std.gno", Body: "package std"})
+			}
+			leg := imageLeg(t, reg, tc.version, files...)
 			s := newStore(t, reg)
+			if tc.short {
+				s.VersionTimeout = 300 * time.Millisecond
+			}
 			ctx := context.Background()
+			start := time.Now()
 			art, err := s.Prepare(ctx, leg)
-			require.NoError(t, err)
-			require.DirExists(t, art.GnoRoot)
-			_, err = os.Lstat(filepath.Join(art.GnoRoot, "gnovm", "stdlibs"))
-			require.ErrorIs(t, err, os.ErrNotExist)
-			fi, err := os.Lstat(art.Binary)
-			require.NoError(t, err)
-			assert.True(t, fi.Mode().IsRegular())
-			assert.Equal(t, os.FileMode(0o755), fi.Mode().Perm())
+			assert.Less(t, time.Since(start), 10*time.Second, "the run is bounded, not by the 30s timeout")
+			if tc.want == "" {
+				require.NoError(t, err)
+				assert.FileExists(t, art.Binary)
+				return
+			}
+			require.ErrorContains(t, err, tc.want)
+			require.ErrorContains(t, err, tc.version+" (sha256:", "the error names the release")
+			assert.Less(t, len(err.Error()), 800, "the error quotes a bounded part of the output")
 
-			// A legacy tag pointing at this digest must still require stdlibs.
-			legacy := imageLeg(t, reg, "v1.8.1", files...)
-			require.Equal(t, leg.Entry.Image.Digest, legacy.Entry.Image.Digest)
+			entries, err := os.ReadDir(s.Dir)
+			require.NoError(t, err)
+			var names []string
+			for _, e := range entries {
+				if !strings.HasSuffix(e.Name(), ".lock") {
+					names = append(names, e.Name())
+				}
+			}
+			if !tc.cached {
+				assert.Empty(t, names, "nothing cached, no temporary directory left")
+				return
+			}
+			assert.Len(t, names, 1, "the image stays cached")
 			served := reg.Total.Load()
-			_, err = s.Prepare(ctx, legacy)
-			require.ErrorContains(t, err, "image has no /gnoroot/gnovm/stdlibs directory")
 			_, err = s.Prepare(ctx, leg)
-			require.NoError(t, err)
-			assert.Equal(t, served, reg.Total.Load())
-
-			// A change under GNOROOT must invalidate the embedded release's cache too.
-			extra := filepath.Join(art.GnoRoot, "unexpected")
-			require.NoError(t, os.WriteFile(extra, []byte("changed"), 0o644))
-			_, err = s.Prepare(ctx, leg)
-			require.NoError(t, err)
-			assert.NoFileExists(t, extra)
-			assert.Greater(t, reg.Total.Load(), served)
+			require.ErrorContains(t, err, tc.want, "and is refused on every use")
+			assert.Equal(t, served, reg.Total.Load(), "without a pull")
 		})
 	}
 }
 
-func TestPrepareRequiresExternalStdlibs(t *testing.T) {
-	t.Parallel()
-	for _, version := range []string{"v1.8.1", "v1.8.999-rc.2", "master", "v0.0.0-20261125111126-2162ee2161eb", "v2", "v1.9.0-rc.02"} {
-		t.Run(version, func(t *testing.T) {
-			t.Parallel()
-			reg := ocitest.New(t)
-			leg := imageLeg(t, reg, version,
-				ocitest.File{Name: "usr/bin/gnoland", Body: version, Mode: 0o755},
-				ocitest.File{Name: "gnoroot/", Type: tar.TypeDir})
-			_, err := newStore(t, reg).Prepare(context.Background(), leg)
-			require.ErrorContains(t, err, "image has no /gnoroot/gnovm/stdlibs directory")
-		})
-	}
-}
-
-func TestPrepareRequiresBinaryAndGnoRoot(t *testing.T) {
+// A cancelled caller gets its own error, not a timeout, and nothing cached.
+func TestPrepareCancelledDuringVersion(t *testing.T) {
 	t.Parallel()
 	reg := ocitest.New(t)
-	leg := imageLeg(t, reg, "v1.9.0", ocitest.File{Name: "gnoroot/examples/x.gno", Body: "package x"})
+	started := filepath.Join(t.TempDir(), "started")
+	leg := imageLeg(t, reg, "v1.9.0", gnolandScript(`touch `+started+`; sleep 30`))
 	s := newStore(t, reg)
-	_, err := s.Prepare(context.Background(), leg)
-	assert.ErrorContains(t, err, "no regular file /usr/bin/gnoland")
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		for {
+			if _, err := os.Stat(started); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	_, err := s.Prepare(ctx, leg)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.NotContains(t, err.Error(), "did not finish")
+	entries, err := os.ReadDir(s.Dir)
+	require.NoError(t, err)
+	for _, e := range entries {
+		assert.True(t, strings.HasSuffix(e.Name(), ".lock"), "nothing left: %s", e.Name())
+	}
+}
 
-	leg = imageLeg(t, reg, "v1.9.0", ocitest.File{Name: "usr/bin/gnoland", Body: "x", Mode: 0o755})
-	_, err = s.Prepare(context.Background(), leg)
-	assert.ErrorContains(t, err, "image has no /gnoroot directory")
+// A caller cancelled before the binary starts gets its own error, and the
+// supervisor does not crash on a process that never started.
+func TestPrepareCancelledBeforeVersion(t *testing.T) {
+	t.Parallel()
+	reg := ocitest.New(t)
+	leg := imageLeg(t, reg, "v1.9.0")
+	s := newStore(t, reg)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := s.binaryVersion(ctx, filepath.Join(t.TempDir(), "missing"))
+	require.ErrorContains(t, err, "no regular file")
+	art, err := s.Prepare(context.Background(), leg)
+	require.NoError(t, err)
+	_, err = s.binaryVersion(ctx, art.Binary)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+// A cached artifact is not run again: its record holds what the binary
+// printed, and its tree hash proves the binary did not change. A cache
+// written before the check existed is run once, then recorded.
+func TestPrepareChecksTheCacheWithoutRunningIt(t *testing.T) {
+	t.Parallel()
+	reg := ocitest.New(t)
+	runs := filepath.Join(t.TempDir(), "runs")
+	leg := imageLeg(t, reg, "v1.9.0", gnolandScript(`echo run >> `+runs+`; echo "gnoland version: v1.9.0"`))
+	s := newStore(t, reg)
+	ctx := context.Background()
+	countRuns := func() int {
+		b, err := os.ReadFile(runs)
+		if errors.Is(err, os.ErrNotExist) {
+			return 0
+		}
+		require.NoError(t, err)
+		return strings.Count(string(b), "run\n")
+	}
+
+	art, err := s.Prepare(ctx, leg)
+	require.NoError(t, err)
+	assert.Equal(t, 1, countRuns())
+	_, err = s.Prepare(ctx, leg)
+	require.NoError(t, err)
+	assert.Equal(t, 1, countRuns(), "a cache hit does not run the binary")
+
+	// A tag that points at the same digest for another release is refused.
+	other := imageLeg(t, reg, "v1.8.1", gnolandScript(`echo run >> `+runs+`; echo "gnoland version: v1.9.0"`))
+	require.Equal(t, *leg.Entry.Image.Digest, *other.Entry.Image.Digest)
+	_, err = s.Prepare(ctx, other)
+	require.ErrorContains(t, err, `reports version "v1.9.0", the release is v1.8.1`)
+	assert.Equal(t, 1, countRuns())
+
+	// A record written before the check: the binary runs once, and the
+	// record keeps what it printed.
+	record := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(art.Binary)))), manifestFile)
+	var rec artifactRecord
+	b, err := os.ReadFile(record)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(b, &rec))
+	assert.Equal(t, "v1.9.0", rec.BinaryVersion)
+	rec.BinaryVersion = ""
+	b, err = json.Marshal(rec)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(record, b, 0o644))
+	served := reg.Total.Load()
+	_, err = s.Prepare(ctx, other)
+	require.ErrorContains(t, err, `reports version "v1.9.0", the release is v1.8.1`)
+	assert.Equal(t, 2, countRuns())
+	_, err = s.Prepare(ctx, leg)
+	require.NoError(t, err)
+	assert.Equal(t, 2, countRuns())
+	assert.Equal(t, served, reg.Total.Load(), "no pull")
 }
 
 // A signed leg (source A) runs only with a signature bundle the verifier

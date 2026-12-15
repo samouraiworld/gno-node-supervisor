@@ -42,6 +42,9 @@ type live struct {
 	prepMu  sync.Mutex
 	prepKey string // "H/floor" being prepared
 	prepWG  sync.WaitGroup
+	// checked is the release this run prepared or checked, under prepMu
+	// (checkedKey): the switch does not check it again.
+	checked string
 
 	// restartedAt is the halt the running release was restarted past (its
 	// floor met already), under mu: it is not scheduled again.
@@ -55,6 +58,23 @@ type live struct {
 }
 
 func prepKey(p Pending) string { return fmt.Sprintf("%d/%s", p.Height, p.Floor) }
+
+// checkedKey names the release p is ready for.
+func checkedKey(p Pending) string {
+	return fmt.Sprintf("%d/%s/%s/%s", p.Height, p.Floor, p.Version, p.Digest)
+}
+
+func (l *live) setChecked(key string) {
+	l.prepMu.Lock()
+	l.checked = key
+	l.prepMu.Unlock()
+}
+
+func (l *live) wasChecked(p Pending) bool {
+	l.prepMu.Lock()
+	defer l.prepMu.Unlock()
+	return l.checked == checkedKey(p)
+}
 
 // preparing reports whether a background preparation for p runs.
 func (l *live) preparing(p Pending) bool {
@@ -301,6 +321,53 @@ func (l *live) prepare(running string, p Pending) {
 	})
 }
 
+// recheck verifies again, in the background, the release an earlier run
+// marked ready for p: the cache may have lost it, or an older supervisor may
+// have prepared it without the checks this one runs. A failure is reported
+// and clears Ready, so that the release is prepared again, with retries,
+// before the node reaches the halt rather than at the switch.
+func (l *live) recheck(running string, p Pending) {
+	if l.c.Artifacts == nil || p.Digest == "" {
+		return
+	}
+	l.prepWG.Go(func() {
+		if l.recheckOnce(l.ctx, p) == nil || l.ctx.Err() != nil {
+			return
+		}
+		if cur := l.pending(); cur != nil && !cur.Ready {
+			l.prepare(running, *cur)
+		}
+	})
+}
+
+// recheckOnce prepares the release p is ready for again. On a failure it
+// alerts and clears Ready (if p is still the pending halt), and returns the
+// error.
+func (l *live) recheckOnce(ctx context.Context, p Pending) error {
+	leg := ReleaseLeg(Switch{Height: p.Height, Version: p.Version, Image: p.Image, Digest: p.Digest})
+	_, err := l.c.Artifacts.Prepare(ctx, leg)
+	if err == nil {
+		l.setChecked(checkedKey(p))
+		return nil
+	}
+	if ctx.Err() != nil {
+		return err
+	}
+	l.c.alert("halt-not-ready", "halt_height", p.Height, "floor", p.Floor, "version", p.Version, "err", err,
+		"note", "the release prepared for this halt no longer passes its checks; preparing it again")
+	if uerr := l.update(func(st *State) bool {
+		cur := st.Pending
+		if cur == nil || cur.Height != p.Height || cur.Floor != p.Floor || cur.Digest != p.Digest || !cur.Ready {
+			return false
+		}
+		cur.Ready = false
+		return true
+	}); uerr != nil {
+		l.c.Log.Error("could not record that the release is not ready", "halt_height", p.Height, "err", uerr)
+	}
+	return err
+}
+
 var errHaltChanged = errors.New("the scheduled halt changed")
 
 func (l *live) prepareOnce(ctx context.Context, running string, p Pending) error {
@@ -329,6 +396,7 @@ func (l *live) prepareOnce(ctx context.Context, running string, p Pending) error
 	if changed {
 		return errHaltChanged
 	}
+	l.setChecked(checkedKey(Pending{Height: p.Height, Floor: p.Floor, Version: rel.Version, Digest: rel.Digest}))
 	l.c.alert("halt-ready", "halt_height", p.Height, "version", rel.Version, "image", rel.Image, "digest", rel.Digest, "source", "A")
 	return nil
 }
@@ -461,6 +529,26 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 	}
 	if c.Releases == nil {
 		return fmt.Errorf("the chain halted at %d for %s, and no release source is configured", p.Height, p.Floor)
+	}
+	// A release an earlier run marked ready is checked again before the
+	// switch is recorded (a supervisor started at the halt has not checked
+	// it): a failure clears Ready and goes through the retries below.
+	if p.Ready && p.Digest != "" && !l.wasChecked(*p) {
+		if err := l.recheckOnce(ctx, *p); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			failed := p.Digest
+			if p = l.pending(); p == nil {
+				return errContinue
+			}
+			if p.Ready && p.Digest == failed {
+				// Ready could not be cleared on disk: not ready all the same.
+				cur := *p
+				cur.Ready = false
+				p = &cur
+			}
+		}
 	}
 	// Make sure the release is in the cache and verified; at the halt, a
 	// node without it stays stopped while preparation is retried.
