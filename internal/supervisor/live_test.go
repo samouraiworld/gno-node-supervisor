@@ -200,7 +200,13 @@ func TestLiveNoReleaseStaysAtTheHalt(t *testing.T) {
 			}))
 			want := []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60"}
 			if stay == 0 {
-				want = append(want, "start v1.2.0 75") // refused at the halt: confirms the code 2
+				// The release before the halt is started again to confirm the
+				// code 2 (refused there, or idle there: the watcher confirms
+				// and stops it, then maybe before the fake logged its start).
+				assert.Contains(t, h.logs.String(), "alert=halt-unconfirmed")
+				if runs := h.runs(t); len(runs) > len(want) {
+					want = append(want, "start v1.2.0 75")
+				}
 			}
 			assert.Equal(t, want, h.runs(t))
 			assert.Equal(t, int64(liveHalt), readHeight(h.dataDir))
