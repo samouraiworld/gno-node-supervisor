@@ -538,8 +538,15 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			failed := p.Digest
 			if p = l.pending(); p == nil {
 				return errContinue
+			}
+			if p.Ready && p.Digest == failed {
+				// Ready could not be cleared on disk: not ready all the same.
+				cur := *p
+				cur.Ready = false
+				p = &cur
 			}
 		}
 	}
