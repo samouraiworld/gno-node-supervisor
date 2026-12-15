@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"archive/tar"
 	"context"
 	"errors"
 	"io"
@@ -50,7 +51,7 @@ func newStore(t *testing.T, reg *ocitest.Registry) *Store {
 func TestPrepareCachesAndVerifies(t *testing.T) {
 	t.Parallel()
 	reg := ocitest.New(t)
-	leg := imageLeg(t, reg, "v1.0.0")
+	leg := imageLeg(t, reg, "v1.8.1")
 	s := newStore(t, reg)
 	ctx := context.Background()
 
@@ -58,7 +59,7 @@ func TestPrepareCachesAndVerifies(t *testing.T) {
 	require.NoError(t, err)
 	b, err := os.ReadFile(art.Binary)
 	require.NoError(t, err)
-	assert.Contains(t, string(b), "v1.0.0")
+	assert.Contains(t, string(b), leg.Version)
 	fi, err := os.Stat(art.Binary)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o755), fi.Mode().Perm())
@@ -78,7 +79,7 @@ func TestPrepareCachesAndVerifies(t *testing.T) {
 	require.NoError(t, err)
 	b, err = os.ReadFile(again.Binary)
 	require.NoError(t, err)
-	assert.Contains(t, string(b), "v1.0.0")
+	assert.Contains(t, string(b), leg.Version)
 	assert.Greater(t, reg.Total.Load(), served)
 }
 
@@ -136,17 +137,76 @@ func TestPrepareConcurrently(t *testing.T) {
 	assert.Equal(t, served, reg.Total.Load())
 }
 
-func TestPrepareRefusesImageWithoutGnoland(t *testing.T) {
+func TestPrepareWithEmbeddedStdlibs(t *testing.T) {
+	t.Parallel()
+	for _, version := range []string{"v1.9.0-rc.2", "v1.9.0", "v1.10.0", "v2.0.0"} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+			reg := ocitest.New(t)
+			files := []ocitest.File{
+				{Name: "usr/bin/gnoland", Body: version, Mode: 0o755},
+				{Name: "gnoroot/", Type: tar.TypeDir},
+			}
+			leg := imageLeg(t, reg, version, files...)
+			s := newStore(t, reg)
+			ctx := context.Background()
+			art, err := s.Prepare(ctx, leg)
+			require.NoError(t, err)
+			require.DirExists(t, art.GnoRoot)
+			_, err = os.Lstat(filepath.Join(art.GnoRoot, "gnovm", "stdlibs"))
+			require.ErrorIs(t, err, os.ErrNotExist)
+			fi, err := os.Lstat(art.Binary)
+			require.NoError(t, err)
+			assert.True(t, fi.Mode().IsRegular())
+			assert.Equal(t, os.FileMode(0o755), fi.Mode().Perm())
+
+			// A legacy tag pointing at this digest must still require stdlibs.
+			legacy := imageLeg(t, reg, "v1.8.1", files...)
+			require.Equal(t, leg.Entry.Image.Digest, legacy.Entry.Image.Digest)
+			served := reg.Total.Load()
+			_, err = s.Prepare(ctx, legacy)
+			require.ErrorContains(t, err, "image has no /gnoroot/gnovm/stdlibs directory")
+			_, err = s.Prepare(ctx, leg)
+			require.NoError(t, err)
+			assert.Equal(t, served, reg.Total.Load())
+
+			// A change under GNOROOT must invalidate the embedded release's cache too.
+			extra := filepath.Join(art.GnoRoot, "unexpected")
+			require.NoError(t, os.WriteFile(extra, []byte("changed"), 0o644))
+			_, err = s.Prepare(ctx, leg)
+			require.NoError(t, err)
+			assert.NoFileExists(t, extra)
+			assert.Greater(t, reg.Total.Load(), served)
+		})
+	}
+}
+
+func TestPrepareRequiresExternalStdlibs(t *testing.T) {
+	t.Parallel()
+	for _, version := range []string{"v1.8.1", "v1.8.999-rc.2", "master", "v0.0.0-20261125111126-2162ee2161eb", "v2", "v1.9.0-rc.02"} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+			reg := ocitest.New(t)
+			leg := imageLeg(t, reg, version,
+				ocitest.File{Name: "usr/bin/gnoland", Body: version, Mode: 0o755},
+				ocitest.File{Name: "gnoroot/", Type: tar.TypeDir})
+			_, err := newStore(t, reg).Prepare(context.Background(), leg)
+			require.ErrorContains(t, err, "image has no /gnoroot/gnovm/stdlibs directory")
+		})
+	}
+}
+
+func TestPrepareRequiresBinaryAndGnoRoot(t *testing.T) {
 	t.Parallel()
 	reg := ocitest.New(t)
-	leg := imageLeg(t, reg, "v1.0.0", ocitest.File{Name: "gnoroot/gnovm/stdlibs/x", Body: "x"})
+	leg := imageLeg(t, reg, "v1.9.0", ocitest.File{Name: "gnoroot/examples/x.gno", Body: "package x"})
 	s := newStore(t, reg)
 	_, err := s.Prepare(context.Background(), leg)
 	assert.ErrorContains(t, err, "no regular file /usr/bin/gnoland")
 
-	leg = imageLeg(t, reg, "v1.0.1", ocitest.File{Name: "usr/bin/gnoland", Body: "x"})
+	leg = imageLeg(t, reg, "v1.9.0", ocitest.File{Name: "usr/bin/gnoland", Body: "x", Mode: 0o755})
 	_, err = s.Prepare(context.Background(), leg)
-	assert.ErrorContains(t, err, "no /gnoroot/gnovm/stdlibs")
+	assert.ErrorContains(t, err, "image has no /gnoroot directory")
 }
 
 // A signed leg (source A) runs only with a signature bundle the verifier
