@@ -347,6 +347,48 @@ func TestLiveReadyReleaseCheckedAgain(t *testing.T) {
 	assert.False(t, st.Pending.Ready)
 }
 
+// A supervisor started at the halt, here after prepare-only and
+// gnosupervisor switch, with a release an older supervisor marked ready:
+// the release is checked again before the switch is recorded, and refused
+// with halt-not-ready and retries; no switch is recorded.
+func TestLiveReadyReleaseCheckedAtTheHalt(t *testing.T) {
+	reg := ocitest.New(t)
+	bad := imageLeg(t, reg, liveFloor, gnolandScript(`echo "gnoland version: v1.2.0"`))
+	store := newStore(t, reg)
+	store.Verify = func([]byte, string, string) error { return nil }
+
+	chain := liveChain()
+	chain.StayAt = liveHalt
+	h, rel := newLiveHarness(t, chain)
+	rel.digest = *bad.Entry.Image.Digest
+	arts := &storeFor{version: liveFloor, store: store, fake: h.arts, fakeAll: true, height: func() int64 { return readHeight(h.dataDir) }}
+	h.cfg.Artifacts = arts
+	h.cfg.PrepareOnly = true
+	require.ErrorIs(t, h.run(t, chain.Tip), ErrStopped)
+	st := h.state(t)
+	require.NotNil(t, st.Pending)
+	require.True(t, st.Pending.Ready)
+
+	// The supervisor is upgraded, and the operator approves the switch.
+	arts.mu.Lock()
+	arts.fakeAll = false
+	arts.mu.Unlock()
+	st.Pending.Approved, st.Stopped = true, nil
+	require.NoError(t, st.Save(h.dataDir))
+	require.NoError(t, h.runUntil(t, func() bool { return len(arts.failures()) >= 3 }))
+
+	logs := h.logs.String()
+	assert.Contains(t, logs, "no longer passes its checks")
+	assert.Contains(t, logs, `reports version \"v1.2.0\", the release is v1.3.0`)
+	assert.NotContains(t, logs, "alert=switching")
+	assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60"}, h.runs(t))
+	st = h.state(t)
+	assert.Empty(t, st.Switches)
+	assert.Nil(t, st.Switching)
+	require.NotNil(t, st.Pending)
+	assert.False(t, st.Pending.Ready)
+}
+
 // Halt params that cannot be read: nothing is scheduled nor confirmed. A
 // node at the tip stays at the halt, untouched; a node that exits there
 // stops the supervisor, which records the halt it cannot explain.
