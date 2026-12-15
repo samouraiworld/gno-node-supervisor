@@ -28,6 +28,10 @@ services:
       - --data-dir=/data
       - --cache-dir=/cache
       - --log-format=json
+      # As the image's non-root user the supervisor cannot switch user: the
+      # release check runs gnoland version as that user, under Landlock and
+      # a seccomp filter (README, Artifacts).
+      - --version-check-same-user
       - --
       - --lazy
     # gnoland's own restarts belong to the supervisor (--max-restarts). Docker

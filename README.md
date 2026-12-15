@@ -54,6 +54,7 @@ gnosupervisor run \
 - `--continue-after-halt <H>`: go on, on the same release, after a stop at height H that the ledger does not record (a pause). See below.
 - `--release-policy <file>`: the signing identity a release must have to be run after a live halt (see below). Default: gnolang's release workflow, on the public-good Sigstore.
 - `--prepare-only`: at a live halt, prepare and verify the release, stop the node, and wait for `gnosupervisor switch`.
+- `--version-check-user` (`65534:65534`), `--version-check-same-user`, `--version-check-without-landlock`: how the release check runs a release's binary before any switch (see [Artifacts](#artifacts)).
 - `--poll-interval` (5 s), `--halt-confirm-after` (60 s): how often the node is polled, and how long it must sit at a scheduled halt before the halt is confirmed.
 - `--platform` (default: the host's), `--registry` (a registry base URL replacing `https://<host>` of every image reference: a mirror), `--stop-timeout`, `--max-restarts`, `--log-format text|json`.
 - `--heal`, `--role validator|sentry|snapshotter` (required with `--heal`), `--node-name`, `--trusted-peers`, `--stuck-after` (10 min), `--max-restarts-per-hour` (3), `--max-plausible-gap` (10000), `--missed-blocks-alert` (20), `--downtime-alert-after` (5 min), `--metrics-addr`: heal, alerts and metrics, see [`docs/heal.md`](docs/heal.md). The webhook URL is read from `GNOSUPERVISOR_WEBHOOK_URL` only, and never logged.
@@ -130,11 +131,19 @@ A stop the operator lifts makes `gnosupervisor run` exit with code 3, at once an
 
 ## Artifacts
 
-Each release is pulled from its ledger image digest (or, after a live halt, the digest the state file records) (`ghcr.io/gnolang/gno/gnoland@sha256:…`) over the registry HTTP API, with no container runtime. The index, the platform manifest and every layer are checked against their digests. Only `/usr/bin/gnoland` (a static binary) and `/gnoroot` (from the same commit: the stdlibs before v1.9.0; embedded in the binary from v1.9.0) are extracted. The supervisor does not check what `/gnoroot` holds, since that layout changes between releases. It runs the extracted binary once instead: `gnoland version`, with an empty environment, in an empty directory, with a 30 s timeout and at most 4 KiB of output. The version it prints, build metadata aside, must be the release the ledger entry or the signature binds to the digest; anything else (a mismatch, an error, a timeout, output it cannot read) refuses the release. A cached artifact is re-hashed before each use; the version its binary printed is kept in its record, so a cached artifact is not run again.
+Each release is pulled from its ledger image digest (or, after a live halt, the digest the state file records) (`ghcr.io/gnolang/gno/gnoland@sha256:…`) over the registry HTTP API, with no container runtime. The index, the platform manifest and every layer are checked against their digests. Only `/usr/bin/gnoland` (a static binary) and `/gnoroot` (from the same commit: the stdlibs before v1.9.0; embedded in the binary from v1.9.0) are extracted. The supervisor does not check what `/gnoroot` holds, since that layout changes between releases. It runs the extracted binary once instead: `gnoland version`, in a sandbox, with a 30 s timeout and at most 4 KiB of output. The version it prints, build metadata aside, must be the release the ledger entry or the signature binds to the digest; anything else (a mismatch, an error, a timeout, output it cannot read, a sandbox that cannot be applied) refuses the release. The release's files are hashed again after the run: a run that changed them is refused. A cached artifact is re-hashed before each use; the version its binary printed is kept in its record, so a cached artifact is not run again.
+
+The sandbox runs the binary as `--version-check-user` (default `65534:65534`; never root, never the supervisor's own user; use a uid no other process uses), with an empty environment, in `/`, with:
+
+- Landlock: no file but the binary itself, so not the data directory, its keys, the cache or `/proc` (and, on kernels with Landlock ABI 4 or later, no TCP);
+- a seccomp filter: no socket of any family (no network: the binary shares the node's network namespace), no new session or process group, no signal but to itself, no `ptrace`, no namespace, `io_uring`, BPF or keyring;
+- limits: 512 processes of that user, 2 GiB of address space, 64 open files, no byte written to any file, no core dump; `no_new_privs`.
+
+To switch user, the supervisor needs `CAP_SETUID` and `CAP_SETGID` (and nothing else: a run past its timeout is killed through a helper started as the same user). The gnosupervisor Ansible role runs it as root with `cap_drop: [ALL]` and these two added back; [`deploy/gnosupervisor.service`](deploy/gnosupervisor.service) grants them as ambient capabilities, which the supervisor drops before it starts gnoland. A supervisor that cannot switch user (the image's default non-root user: Docker gives such a user no capability) needs `--version-check-same-user`: the binary then runs as the supervisor's user, Landlock is required, and the binary may not start a process. A kernel without Landlock refuses every release unless `--version-check-without-landlock` is set; the binary then sees every file its user may read. `gnosupervisor run` applies the sandbox once at start and logs an error when it cannot: the node runs, but every release is refused (`halt-not-ready`, before the halt) until it is fixed. Earlier versions ran the binary in a `.version-*` directory of the cache; the supervisor removes those left behind.
 
 ## Containers
 
-The image built by [`deploy/Dockerfile`](deploy/Dockerfile) has `gnosupervisor` as its entrypoint and holds no gnoland: the supervisor pulls the releases itself, and gnoland runs as its child. No Docker socket is needed. The image runs as uid 65532 and declares the volumes `/data` (gnoland data) and `/cache` (release cache).
+The image built by [`deploy/Dockerfile`](deploy/Dockerfile) has `gnosupervisor` as its entrypoint and holds no gnoland: the supervisor pulls the releases itself, and gnoland runs as its child. No Docker socket is needed. The image runs as uid 65532 and declares the volumes `/data` (gnoland data) and `/cache` (release cache). As uid 65532 it cannot switch user, so [`deploy/compose.yml`](deploy/compose.yml) sets `--version-check-same-user`.
 
 ```shell
 docker build -f deploy/Dockerfile -t gnosupervisor .     # development build
@@ -151,7 +160,10 @@ In production, pin the image by digest (`GNOSUPERVISOR_IMAGE=<image>@sha256:…`
 ```shell
 make test                        # unit tests and a fake gnoland, no network
 make lint
+scripts/test-sandbox-container.sh     # the release check's sandbox as root, in a container (Docker)
 ```
+
+`go test` as a normal user runs the release check's sandbox as that user. `scripts/test-sandbox-container.sh` runs the sandbox tests as root in a container hardened like the Ansible role's (no capability but `CAP_SETUID` and `CAP_SETGID`), where the binary runs as 65534; with `GNOSUPERVISOR_REAL_GNOLAND` set to a directory holding `gnoland-v1.8.1` and `gnoland-v1.9.0`, it also checks those real binaries.
 
 `internal/supervisor/realchain_test.go` replays a real local chain across a real GovDAO halt. It needs a gno checkout (`GNOROOT`), for example at the commit `go.mod` pins:
 
