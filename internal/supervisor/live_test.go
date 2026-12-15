@@ -296,6 +296,42 @@ func TestLiveBinaryCheckFailsBeforeTheHalt(t *testing.T) {
 	assert.False(t, st.Pending.Ready)
 }
 
+// A version sandbox that cannot run the binary (here: no unprivileged user
+// configured) refuses a good release as halt-not-ready before the halt,
+// with retries, and the switch never starts it: the same timing rule as a
+// binary that reports the wrong version.
+func TestLiveSandboxFailureBeforeTheHalt(t *testing.T) {
+	reg := ocitest.New(t)
+	good := imageLeg(t, reg, liveFloor, gnolandScript(`echo "gnoland version: `+liveFloor+`"`))
+	store := newStore(t, reg)
+	store.Verify = func([]byte, string, string) error { return nil }
+	store.Sandbox = VersionSandbox{}
+
+	chain := liveChain()
+	chain.StayAt = liveHalt
+	chain.BlockMs = 200
+	h, rel := newLiveHarness(t, chain)
+	rel.digest = *good.Entry.Image.Digest
+	arts := &storeFor{version: liveFloor, store: store, fake: h.arts, height: func() int64 { return readHeight(h.dataDir) }}
+	h.cfg.Artifacts = arts
+	require.NoError(t, h.runUntil(t, func() bool {
+		return len(arts.failures()) >= 3 && strings.Contains(h.logs.String(), "the node stays stopped at the halt")
+	}))
+
+	failed := arts.failures()
+	assert.Less(t, failed[0], int64(liveHalt), "refused before the halt, at %v", failed)
+	logs := h.logs.String()
+	assert.Contains(t, logs, "alert=halt-not-ready")
+	assert.Contains(t, logs, "no unprivileged user is configured to run gnoland version")
+	assert.NotContains(t, logs, "alert=halt-ready ")
+	assert.NotContains(t, logs, "alert=switching")
+	assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60"}, h.runs(t))
+	st := h.state(t)
+	assert.Empty(t, st.Switches)
+	require.NotNil(t, st.Pending)
+	assert.False(t, st.Pending.Ready)
+}
+
 // A release an earlier run marked ready (here: a supervisor without the
 // binary check) is checked again when the node starts: the failure is
 // reported and clears Ready before the halt, and the release is prepared

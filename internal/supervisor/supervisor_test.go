@@ -71,11 +71,19 @@ type fakeRange struct {
 }
 
 func TestMain(m *testing.M) {
+	RunSandboxHelper()
 	if os.Getenv(fakeEnv) == "1" {
 		os.Exit(fakeGnoland(os.Args[1:]))
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	for _, f := range testCleanups {
+		f()
+	}
+	os.Exit(code)
 }
+
+// testCleanups run once every test has.
+var testCleanups []func()
 
 func fakeGnoland(args []string) int {
 	if len(args) == 0 || args[0] != "start" {

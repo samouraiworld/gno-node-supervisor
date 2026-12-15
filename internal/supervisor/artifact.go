@@ -80,6 +80,9 @@ type Store struct {
 	// VersionTimeout bounds the run of gnoland version on a pulled image.
 	// Zero means defaultVersionTimeout.
 	VersionTimeout time.Duration
+	// Sandbox says how gnoland version runs. The zero value refuses every
+	// run: the binary never runs as root.
+	Sandbox VersionSandbox
 }
 
 const bundleSuffix = ".bundle.json"
@@ -101,6 +104,7 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 	if err := checkPrivateDir(s.Dir); err != nil {
 		return Artifact{}, fmt.Errorf("cache directory: %w", err)
 	}
+	s.pruneVersionDirs()
 	lock, err := lockPath(ctx, final+".lock")
 	if err != nil {
 		return Artifact{}, err
@@ -125,7 +129,7 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 		if rec.BinaryVersion == "" {
 			// Cached before the supervisor ran the binary: run it now, and
 			// record what it printed.
-			if rec.BinaryVersion, err = s.binaryVersion(ctx, art.Binary); err != nil {
+			if rec.BinaryVersion, err = s.checkedVersion(ctx, filepath.Join(final, "rootfs"), rec.Tree); err != nil {
 				return Artifact{}, fmt.Errorf("%s (%s): %w", leg.Version, digest, err)
 			}
 			if err := writeRecord(final, rec); err != nil {
@@ -163,7 +167,7 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 	// A binary that does not run, or prints no version, is not cached: the
 	// cause may be passing (a timeout on a loaded host), and a later
 	// attempt pulls it again.
-	reported, err := s.binaryVersion(ctx, filepath.Join(tmp, "rootfs", filepath.FromSlash(imageBinary)))
+	reported, err := s.checkedVersion(ctx, filepath.Join(tmp, "rootfs"), tree)
 	if err != nil {
 		return Artifact{}, fmt.Errorf("%s (%s): %w", leg.Version, digest, err)
 	}
@@ -192,6 +196,53 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 	}
 	s.Log.Info("release image ready", "version", leg.Version, "dir", final)
 	return art, nil
+}
+
+// checkedVersion runs the binary of the release tree at rootfs (see
+// binaryVersion), then hashes the tree again: a run that changed what it is
+// checked against is refused. The sandbox gives the binary no write access
+// to the tree; the hash proves it.
+func (s *Store) checkedVersion(ctx context.Context, rootfs, tree string) (string, error) {
+	reported, err := s.binaryVersion(ctx, filepath.Join(rootfs, filepath.FromSlash(imageBinary)))
+	if err != nil {
+		return "", err
+	}
+	after, err := treeHash(rootfs)
+	if err != nil {
+		return "", fmt.Errorf("hashing the release after gnoland version: %w", err)
+	}
+	if after != tree {
+		return "", fmt.Errorf("the release's files changed while gnoland version ran (%s, was %s)", after, tree)
+	}
+	return reported, nil
+}
+
+// versionDirPrefix names the working directories earlier supervisors
+// created in the cache for each run of gnoland version. The sandbox needs
+// none (the binary runs in /); a run interrupted by a crash or a kill left
+// its directory behind.
+const versionDirPrefix = ".version-"
+
+// pruneVersionDirs removes those directories: entries of the cache
+// directory itself whose name starts with versionDirPrefix, nothing else.
+// RemoveAll removes a symbolic link, not what it points to.
+func (s *Store) pruneVersionDirs() {
+	entries, err := os.ReadDir(s.Dir)
+	if err != nil {
+		s.Log.Warn("cannot list the cache to prune it", "dir", s.Dir, "err", err)
+		return
+	}
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), versionDirPrefix) {
+			continue
+		}
+		p := filepath.Join(s.Dir, e.Name())
+		if err := os.RemoveAll(p); err != nil {
+			s.Log.Warn("cannot remove a leftover gnoland version directory", "path", p, "err", err)
+			continue
+		}
+		s.Log.Info("removed a leftover gnoland version directory", "path", p)
+	}
 }
 
 // writeRecord writes rec into dir atomically.

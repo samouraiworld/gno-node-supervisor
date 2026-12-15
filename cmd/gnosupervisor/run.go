@@ -24,6 +24,8 @@ import (
 )
 
 type runCfg struct {
+	versionCheck versionCheckCfg
+
 	ledger      string
 	dataDir     string
 	genesis     string
@@ -63,6 +65,7 @@ type runCfg struct {
 }
 
 func (c *runCfg) RegisterFlags(fs *flag.FlagSet) {
+	c.versionCheck.RegisterFlags(fs)
 	fs.StringVar(&c.ledger, "ledger", "", "path to the chain's upgrades.json (required)")
 	fs.StringVar(&c.dataDir, "data-dir", "gnoland-data", "gnoland data directory, passed to gnoland start")
 	fs.StringVar(&c.genesis, "genesis", "genesis.json", "genesis file the ledger records, passed to gnoland start")
@@ -227,6 +230,10 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 	if err != nil {
 		return err
 	}
+	sandbox, err := c.versionCheck.sandbox()
+	if err != nil {
+		return err
+	}
 
 	plan, err := supervisor.LoadPlan(c.ledger, genesis)
 	if err != nil {
@@ -334,19 +341,29 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		}
 	}
 
-	return supervisor.Run(ctx, supervisor.Config{
-		Plan: plan,
-		Node: node,
-		Artifacts: &supervisor.Store{
-			Dir:      cacheDir,
-			Platform: c.platform,
-			Client:   client,
-			Log:      log,
-			Verify:   verifier.Verify,
-			FetchBundle: func(ctx context.Context, digest, version string) ([]byte, error) {
-				return src.VerifyDigest(ctx, digest, version)
-			},
+	store := &supervisor.Store{
+		Dir:      cacheDir,
+		Platform: c.platform,
+		Client:   client,
+		Log:      log,
+		Verify:   verifier.Verify,
+		Sandbox:  sandbox,
+		FetchBundle: func(ctx context.Context, digest, version string) ([]byte, error) {
+			return src.VerifyDigest(ctx, digest, version)
 		},
+	}
+	// The node runs all the same: preparation refuses every release
+	// (halt-not-ready, before the halt) until the sandbox works.
+	if err := store.CheckVersionSandbox(ctx); err != nil {
+		log.Error("the release check cannot run: every release will be refused until this is fixed", "err", err)
+	} else {
+		log.Info("release check sandbox ready", "same_user", sandbox.SameUser, "uid", sandbox.UID, "gid", sandbox.GID, "landlock", !sandbox.WithoutLandlock)
+	}
+
+	return supervisor.Run(ctx, supervisor.Config{
+		Plan:        plan,
+		Node:        node,
+		Artifacts:   store,
 		DataDir:     dataDir,
 		Genesis:     genesis,
 		ExtraArgs:   extra,

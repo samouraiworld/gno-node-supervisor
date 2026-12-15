@@ -24,11 +24,12 @@ const (
 	stderrInError         = 256 // bytes of stderr an error quotes
 )
 
-// binaryVersion runs `bin version` and returns the version it prints. The
-// binary runs with an empty environment, in an empty directory created for
-// it, with no input and no file descriptor but its output, in its own
-// process group, which is killed when the timeout ends; its output is
-// bounded. Any failure is an error: the caller refuses the release.
+// binaryVersion runs `bin version` in the version sandbox (see sandbox.go)
+// and returns the version it prints. The binary runs as an unprivileged
+// user, with an empty environment, no input, no file but its own, no
+// network, bounded processes and memory, in its own process group, which is
+// killed when the timeout ends; its output is bounded. Any failure is an
+// error: the caller refuses the release.
 func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	fi, err := os.Lstat(bin)
 	if err != nil || !fi.Mode().IsRegular() {
@@ -37,6 +38,17 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	if fi.Mode().Perm()&0o100 == 0 {
 		return "", fmt.Errorf("/%s is not executable", imageBinary)
 	}
+	if err := s.Sandbox.check(); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	f, err := os.OpenFile(bin, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
 
 	timeout := s.VersionTimeout
 	if timeout <= 0 {
@@ -45,40 +57,41 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	dir, err := os.MkdirTemp(s.Dir, ".version-")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(dir)
-
 	// Output past the cap stops the run at once.
 	stdout := &cappedBuffer{max: versionOutputMax, overflowed: cancel}
 	stderr := &cappedBuffer{max: versionOutputMax, overflowed: cancel}
-	for attempt := 1; ; attempt++ {
-		cmd := exec.CommandContext(runCtx, bin, "version")
-		cmd.Dir = dir
-		cmd.Env = []string{} // not nil: nil would pass the supervisor's environment
-		cmd.Stdout, cmd.Stderr = stdout, stderr
-		cmd.SysProcAttr = childAttrs()
-		cmd.Cancel = func() error { return signalGroup(cmd.Process, syscall.SIGKILL) }
-		cmd.WaitDelay = time.Second // a process left holding the output pipes
-		err = cmd.Run()
-		if cmd.Process != nil {
-			// A process it left behind in the group (holding the output
-			// pipes past WaitDelay, say) does not outlive the check.
-			_ = signalGroup(cmd.Process, syscall.SIGKILL)
-			break
-		}
-		// Not started. A binary just extracted can be busy (ETXTBSY) while
-		// another goroutine forks with it still open for writing: retry.
-		if !errors.Is(err, syscall.ETXTBSY) || attempt == 5 {
-			break
-		}
-		select {
-		case <-runCtx.Done():
-		case <-time.After(100 * time.Millisecond):
+	cmd := s.Sandbox.command(f, false)
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.WaitDelay = time.Second // a process left holding the output pipes
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("version sandbox: %w", err)
+	}
+	// The run leads its own process group (childAttrs), which it cannot
+	// leave: killing the group stops it and anything it started.
+	pgid := cmd.Process.Pid
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err = <-done:
+	case <-runCtx.Done():
+		// A kill that fails (the helper did not start, say) is retried:
+		// Wait returns only once the process is gone.
+		for err = nil; err == nil; {
+			if kerr := s.Sandbox.kill(pgid); kerr != nil {
+				s.Log.Warn("version sandbox: cannot stop the run; retrying", "binary", bin, "err", kerr)
+			}
+			select {
+			case err = <-done:
+				if err == nil {
+					err = errors.New("stopped")
+				}
+			case <-time.After(time.Second):
+			}
 		}
 	}
+	// Whatever the run left in its group (holding the output pipes past
+	// WaitDelay, say) does not outlive the check.
+	killErr := s.Sandbox.kill(pgid)
 
 	switch {
 	case ctx.Err() != nil:
@@ -87,10 +100,56 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 		return "", fmt.Errorf("gnoland version printed more than %d bytes", versionOutputMax)
 	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
 		return "", fmt.Errorf("gnoland version did not finish within %s", timeout)
+	case sandboxFailed(err, stderr.String()):
+		return "", fmt.Errorf("version sandbox: %s", truncate(strings.TrimSpace(strings.TrimPrefix(stderr.String(), sandboxErrPrefix)), stderrInError))
 	case err != nil:
 		return "", fmt.Errorf("gnoland version: %w (stderr: %q)", err, truncate(stderr.String(), stderrInError))
+	case killErr != nil:
+		return "", fmt.Errorf("version sandbox: stopping the run: %w", killErr)
 	}
 	return parseVersionOutput(stdout.String())
+}
+
+// CheckVersionSandbox applies the version sandbox once, without running a
+// binary: a supervisor that cannot (it lacks CAP_SETUID, the kernel has no
+// Landlock) learns it when it starts, not at the next release. A release
+// is refused all the same.
+func (s *Store) CheckVersionSandbox(ctx context.Context) error {
+	if err := s.Sandbox.check(); err != nil {
+		return err
+	}
+	// The helper needs a regular file on descriptor 3; the dry run executes
+	// nothing.
+	f, err := os.Open(sandboxSelf)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	ctx, cancel := context.WithTimeout(ctx, defaultVersionTimeout)
+	defer cancel()
+	stderr := &cappedBuffer{max: versionOutputMax}
+	cmd := s.Sandbox.command(f, true)
+	cmd.Stdout, cmd.Stderr = stderr, stderr
+	cmd.WaitDelay = time.Second
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("version sandbox: %w", err)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = s.Sandbox.kill(cmd.Process.Pid) })
+	err = cmd.Wait()
+	stop()
+	switch {
+	case sandboxFailed(err, stderr.String()):
+		return fmt.Errorf("version sandbox: %s", truncate(strings.TrimSpace(strings.TrimPrefix(stderr.String(), sandboxErrPrefix)), stderrInError))
+	case err != nil:
+		return fmt.Errorf("version sandbox: %w (%q)", err, truncate(stderr.String(), stderrInError))
+	}
+	return nil
+}
+
+// sandboxFailed says the helper failed before running the binary.
+func sandboxFailed(err error, stderr string) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == sandboxExitCode && strings.HasPrefix(stderr, sandboxErrPrefix)
 }
 
 func truncate(s string, n int) string {
