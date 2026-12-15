@@ -141,6 +141,7 @@ func TestPrepareWithEmbeddedStdlibs(t *testing.T) {
 	t.Parallel()
 	for _, version := range []string{"v1.9.0-rc.2", "v1.9.0", "v1.10.0", "v2.0.0"} {
 		t.Run(version, func(t *testing.T) {
+			t.Parallel()
 			reg := ocitest.New(t)
 			files := []ocitest.File{
 				{Name: "usr/bin/gnoland", Body: version, Mode: 0o755},
@@ -184,6 +185,7 @@ func TestPrepareRequiresExternalStdlibs(t *testing.T) {
 	t.Parallel()
 	for _, version := range []string{"v1.8.1", "v1.8.999-rc.2", "master", "v0.0.0-20261125111126-2162ee2161eb", "v2", "v1.9.0-rc.02"} {
 		t.Run(version, func(t *testing.T) {
+			t.Parallel()
 			reg := ocitest.New(t)
 			leg := imageLeg(t, reg, version,
 				ocitest.File{Name: "usr/bin/gnoland", Body: version, Mode: 0o755},
