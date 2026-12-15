@@ -130,7 +130,7 @@ A stop the operator lifts makes `gnosupervisor run` exit with code 3, at once an
 
 ## Artifacts
 
-Each release is pulled from its ledger image digest (or, after a live halt, the digest the state file records) (`ghcr.io/gnolang/gno/gnoland@sha256:…`) over the registry HTTP API, with no container runtime. The index, the platform manifest and every layer are checked against their digests. Only `/usr/bin/gnoland` (a static binary) and `/gnoroot` (the stdlibs of the same commit) are extracted. A cached artifact is re-hashed before each use.
+Each release is pulled from its ledger image digest (or, after a live halt, the digest the state file records) (`ghcr.io/gnolang/gno/gnoland@sha256:…`) over the registry HTTP API, with no container runtime. The index, the platform manifest and every layer are checked against their digests. Only `/usr/bin/gnoland` (a static binary) and `/gnoroot` (from the same commit: the stdlibs before v1.9.0; embedded in the binary from v1.9.0) are extracted. A cached artifact is re-hashed before each use.
 
 ## Containers
 
