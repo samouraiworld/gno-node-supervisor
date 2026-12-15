@@ -132,7 +132,8 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 				return Artifact{}, err
 			}
 		}
-		// Different release tags can share a digest and its cached tree.
+		// Different release tags can share a digest and its cached tree;
+		// the binary reports one version, so only that tag passes.
 		if err := checkBinaryVersion(rec.BinaryVersion, leg.Version); err != nil {
 			return Artifact{}, fmt.Errorf("%s (%s): %w", leg.Version, digest, err)
 		}

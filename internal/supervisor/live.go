@@ -301,6 +301,42 @@ func (l *live) prepare(running string, p Pending) {
 	})
 }
 
+// recheck verifies again, in the background, the release an earlier run
+// marked ready for p: the cache may have lost it, or an older supervisor may
+// have prepared it without the checks this one runs. A failure is reported
+// and clears Ready, so that the release is prepared again, with retries,
+// before the node reaches the halt rather than at the switch.
+func (l *live) recheck(running string, p Pending) {
+	if l.c.Artifacts == nil || p.Digest == "" {
+		return
+	}
+	leg := ReleaseLeg(Switch{Height: p.Height, Version: p.Version, Image: p.Image, Digest: p.Digest})
+	l.prepWG.Go(func() {
+		_, err := l.c.Artifacts.Prepare(l.ctx, leg)
+		if err == nil || l.ctx.Err() != nil {
+			return
+		}
+		l.c.alert("halt-not-ready", "halt_height", p.Height, "floor", p.Floor, "version", p.Version, "err", err,
+			"note", "the release prepared for this halt no longer passes its checks; preparing it again")
+		cleared := false
+		err = l.update(func(st *State) bool {
+			cur := st.Pending
+			if cur == nil || cur.Height != p.Height || cur.Floor != p.Floor || cur.Digest != p.Digest || !cur.Ready {
+				return false
+			}
+			cur.Ready, cleared = false, true
+			return true
+		})
+		if err != nil {
+			l.c.Log.Error("could not record that the release is not ready", "halt_height", p.Height, "err", err)
+			return
+		}
+		if cur := l.pending(); cleared && cur != nil {
+			l.prepare(running, *cur)
+		}
+	})
+}
+
 var errHaltChanged = errors.New("the scheduled halt changed")
 
 func (l *live) prepareOnce(ctx context.Context, running string, p Pending) error {

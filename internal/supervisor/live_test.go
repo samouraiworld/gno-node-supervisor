@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -220,18 +221,23 @@ func TestLiveNoReleaseStaysAtTheHalt(t *testing.T) {
 
 // storeFor prepares version with a real Store (pull, signature, binary
 // check) and every other release with the fake, and records the node's
-// height at each failure of the Store.
+// height at each failure of the Store. With fakeAll, the fake prepares
+// every release (an older supervisor, without the binary check).
 type storeFor struct {
 	version  string
 	store    *Store
 	fake     Artifacts
 	height   func() int64
 	mu       sync.Mutex
+	fakeAll  bool
 	failedAt []int64
 }
 
 func (s *storeFor) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
-	if leg.Version != s.version {
+	s.mu.Lock()
+	fakeAll := s.fakeAll
+	s.mu.Unlock()
+	if fakeAll || leg.Version != s.version {
 		return s.fake.Prepare(ctx, leg)
 	}
 	art, err := s.store.Prepare(ctx, leg)
@@ -261,7 +267,7 @@ func TestLiveBinaryCheckFailsBeforeTheHalt(t *testing.T) {
 
 	chain := liveChain()
 	chain.StayAt = liveHalt
-	chain.BlockMs = 100 // a second between the vote and the halt
+	chain.BlockMs = 200 // two seconds between the vote and the halt
 	h, rel := newLiveHarness(t, chain)
 	rel.digest = *bad.Entry.Image.Digest
 	arts := &storeFor{version: liveFloor, store: store, fake: h.arts, height: func() int64 { return readHeight(h.dataDir) }}
@@ -278,6 +284,57 @@ func TestLiveBinaryCheckFailsBeforeTheHalt(t *testing.T) {
 	assert.NotContains(t, logs, "alert=halt-ready ")
 	assert.NotContains(t, logs, "alert=switching")
 	assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60"}, h.runs(t))
+	st := h.state(t)
+	assert.Empty(t, st.Switches)
+	require.NotNil(t, st.Pending)
+	assert.False(t, st.Pending.Ready)
+}
+
+// A release an earlier run marked ready (here: a supervisor without the
+// binary check) is checked again when the node starts: the failure is
+// reported and clears Ready before the halt, and the release is prepared
+// again with retries; the switch never starts it.
+func TestLiveReadyReleaseCheckedAgain(t *testing.T) {
+	reg := ocitest.New(t)
+	bad := imageLeg(t, reg, liveFloor, gnolandScript(`echo "gnoland version: v1.2.0"`))
+	store := newStore(t, reg)
+	store.Verify = func([]byte, string, string) error { return nil }
+
+	chain := liveChain()
+	chain.StayAt = liveHalt
+	chain.BlockMs = 200
+	h, rel := newLiveHarness(t, chain)
+	rel.digest = *bad.Entry.Image.Digest
+	arts := &storeFor{version: liveFloor, store: store, fake: h.arts, fakeAll: true, height: func() int64 { return readHeight(h.dataDir) }}
+	h.cfg.Artifacts = arts
+	setTip := func(tip int64) { // the fake stops on SIGTERM only at its tip or a halt
+		c := chain
+		c.Tip = tip
+		data, err := json.Marshal(c)
+		require.NoError(t, err)
+		t.Setenv(fakeChainEnv, string(data))
+	}
+	setTip(liveVoted + 5)
+	require.NoError(t, h.runUntil(t, func() bool {
+		st, err := LoadState(h.dataDir)
+		return err == nil && st.Pending != nil && st.Pending.Ready
+	}))
+	require.Less(t, readHeight(h.dataDir), int64(liveHalt), "ready before the halt")
+
+	// The supervisor is upgraded: the next start checks the release again.
+	arts.mu.Lock()
+	arts.fakeAll = false
+	arts.mu.Unlock()
+	setTip(chain.Tip)
+	require.NoError(t, h.runUntil(t, func() bool {
+		return len(arts.failures()) >= 3 && strings.Contains(h.logs.String(), "the node stays stopped at the halt")
+	}))
+	failed := arts.failures()
+	assert.Less(t, failed[0], int64(liveHalt), "refused before the halt, at %v", failed)
+	logs := h.logs.String()
+	assert.Contains(t, logs, "no longer passes its checks")
+	assert.Contains(t, logs, `reports version \"v1.2.0\", the release is v1.3.0`)
+	assert.NotContains(t, logs, "alert=switching")
 	st := h.state(t)
 	assert.Empty(t, st.Switches)
 	require.NotNil(t, st.Pending)

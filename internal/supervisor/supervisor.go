@@ -272,8 +272,12 @@ func Run(ctx context.Context, c Config) error {
 		prefetch.Go(func() {
 			c.prefetchNext(ctx, leg)
 		})
-		if p := l.pending(); p != nil && !p.Ready && p.Floor != "" {
-			l.prepare(leg.Version, *p)
+		if p := l.pending(); p != nil && p.Floor != "" {
+			if p.Ready {
+				l.recheck(leg.Version, *p)
+			} else {
+				l.prepare(leg.Version, *p)
+			}
 		}
 
 		c.Log.Info("starting gnoland", "version", leg.Version, "next_block", height+1,

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/mod/semver"
 )
 
 // The release check runs the prepared binary once: gnoland version prints
@@ -19,6 +21,7 @@ const (
 	defaultVersionTimeout = 30 * time.Second
 	versionOutputMax      = 4 << 10
 	versionPrefix         = "gnoland version: "
+	stderrInError         = 256 // bytes of stderr an error quotes
 )
 
 // binaryVersion runs `bin version` and returns the version it prints. The
@@ -48,8 +51,9 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	}
 	defer os.RemoveAll(dir)
 
-	stdout := &cappedBuffer{max: versionOutputMax}
-	stderr := &cappedBuffer{max: versionOutputMax}
+	// Output past the cap stops the run at once.
+	stdout := &cappedBuffer{max: versionOutputMax, overflowed: cancel}
+	stderr := &cappedBuffer{max: versionOutputMax, overflowed: cancel}
 	cmd := exec.CommandContext(runCtx, bin, "version")
 	cmd.Dir = dir
 	cmd.Env = []string{} // not nil: nil would pass the supervisor's environment
@@ -58,26 +62,37 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	cmd.Cancel = func() error { return signalGroup(cmd.Process, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second // a process left holding the output pipes
 	err = cmd.Run()
+	// A process it left behind in the group (holding the output pipes past
+	// WaitDelay, say) does not outlive the check. ESRCH once it is gone.
+	_ = signalGroup(cmd.Process, syscall.SIGKILL)
 
 	switch {
 	case ctx.Err() != nil:
 		return "", ctx.Err()
+	case stdout.overflowed == nil || stderr.overflowed == nil:
+		return "", fmt.Errorf("gnoland version printed more than %d bytes", versionOutputMax)
 	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
 		return "", fmt.Errorf("gnoland version did not finish within %s", timeout)
 	case err != nil:
-		return "", fmt.Errorf("gnoland version: %w (stderr: %q)", err, stderr.String())
-	case stdout.overflow || stderr.overflow:
-		return "", fmt.Errorf("gnoland version printed more than %d bytes", versionOutputMax)
+		return "", fmt.Errorf("gnoland version: %w (stderr: %q)", err, truncate(stderr.String(), stderrInError))
 	}
 	return parseVersionOutput(stdout.String())
 }
 
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
+}
+
 // parseVersionOutput reads the one line gnoland version prints:
-// "gnoland version: <version>".
+// "gnoland version: <version>". A version that is not semver (develop, for
+// a build that did not set it) is reported as is: it cannot match.
 func parseVersionOutput(out string) (string, error) {
 	v, ok := strings.CutPrefix(strings.TrimSpace(out), versionPrefix)
 	if !ok || v == "" || strings.ContainsFunc(v, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
-		return "", fmt.Errorf("gnoland version printed %q, not %q", out, versionPrefix+"<version>")
+		return "", fmt.Errorf("gnoland version printed %q, not %q", truncate(out, stderrInError), versionPrefix+"<version>")
 	}
 	return v, nil
 }
@@ -87,26 +102,29 @@ func parseVersionOutput(out string) (string, error) {
 // to the image digest. Build metadata (+...) is ignored, as for the version
 // the running node reports.
 func checkBinaryVersion(reported, version string) error {
-	if versionLabel(reported) != version {
+	if !semver.IsValid(reported) || versionLabel(reported) != version {
 		return fmt.Errorf("the image's gnoland reports version %q, the release is %s", reported, version)
 	}
 	return nil
 }
 
-// cappedBuffer keeps the first max bytes written to it and notes whether
-// there were more. It never fails a write, so the child is not stopped by a
-// broken pipe before its exit status is known.
+// cappedBuffer keeps the first max bytes written to it. On more, it calls
+// overflowed once, then sets it to nil. It never fails a write, so the
+// child is stopped by overflowed, not by a broken pipe.
 type cappedBuffer struct {
-	b        []byte
-	max      int
-	overflow bool
+	b          []byte
+	max        int
+	overflowed func()
 }
 
 func (c *cappedBuffer) Write(p []byte) (int, error) {
 	n := len(p)
 	if room := c.max - len(c.b); room < len(p) {
-		c.overflow = true
 		p = p[:max(room, 0)]
+		if c.overflowed != nil {
+			c.overflowed()
+			c.overflowed = nil
+		}
 	}
 	c.b = append(c.b, p...)
 	return n, nil

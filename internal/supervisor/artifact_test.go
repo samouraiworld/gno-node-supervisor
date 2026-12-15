@@ -153,6 +153,7 @@ func TestPrepareChecksBinaryVersion(t *testing.T) {
 		noRoot  bool   // no gnoroot in the image
 		want    string // error substring; "" for success
 		cached  bool   // a refused image stays in the cache
+		short   bool   // a 300ms timeout instead of the default
 	}{
 		"match v1.8.1, stdlibs in gnoroot":   {version: "v1.8.1", script: `echo "gnoland version: v1.8.1"`},
 		"match v1.9.0, embedded stdlibs":     {version: "v1.9.0", script: `echo "gnoland version: v1.9.0"`, noRoot: true},
@@ -168,9 +169,13 @@ func TestPrepareChecksBinaryVersion(t *testing.T) {
 		"no output":                          {version: "v1.9.0", script: `true`, want: `not "gnoland version: <version>"`},
 		"non-zero exit":                      {version: "v1.9.0", script: `echo "gnoland version: v1.9.0"; echo boom >&2; exit 3`, want: `exit status 3 (stderr: "boom\n")`},
 		"unknown subcommand":                 {version: "v1.9.0", script: `echo "flag provided but not defined" >&2; exit 1`, want: "exit status 1"},
-		"timeout":                            {version: "v1.9.0", script: `sleep 30; echo "gnoland version: v1.9.0"`, want: "did not finish within 300ms"},
-		"timeout with a child holding pipes": {version: "v1.9.0", script: `sleep 30 & sleep 30`, want: "did not finish within 300ms"},
+		"timeout":                            {version: "v1.9.0", script: `sleep 30; echo "gnoland version: v1.9.0"`, want: "did not finish within 300ms", short: true},
+		"timeout with a child holding pipes": {version: "v1.9.0", script: `sleep 30 & sleep 30`, want: "did not finish within 300ms", short: true},
+		"exit with a child holding pipes":    {version: "v1.9.0", script: `sleep 30 & echo "gnoland version: v1.9.0"`, want: "WaitDelay"},
 		"output too large":                   {version: "v1.9.0", script: `echo "gnoland version: v1.9.0"; head -c 10000 /dev/zero`, want: "printed more than 4096 bytes"},
+		"endless output, stopped at the cap": {version: "v1.9.0", script: `yes`, want: "printed more than 4096 bytes"},
+		"stderr quoted, bounded":             {version: "v1.9.0", script: `yes x | head -c 1000 >&2; exit 1`, want: `(stderr: "x\nx\n`},
+		"build metadata not semver":          {version: "v1.9.0", script: `echo "gnoland version: v1.9.0+not!semver"`, want: `reports version "v1.9.0+not!semver"`, cached: true},
 		"missing binary":                     {version: "v1.9.0", want: "no regular file /usr/bin/gnoland"},
 		"empty environment and directory":    {version: "v1.9.0", script: `[ -z "$HOME$GNOROOT$USER" ] && [ -z "$(ls -A)" ] && echo "gnoland version: v1.9.0"`},
 	} {
@@ -186,11 +191,13 @@ func TestPrepareChecksBinaryVersion(t *testing.T) {
 			}
 			leg := imageLeg(t, reg, tc.version, files...)
 			s := newStore(t, reg)
-			s.VersionTimeout = 300 * time.Millisecond
+			if tc.short {
+				s.VersionTimeout = 300 * time.Millisecond
+			}
 			ctx := context.Background()
 			start := time.Now()
 			art, err := s.Prepare(ctx, leg)
-			assert.Less(t, time.Since(start), 10*time.Second, "the run is bounded")
+			assert.Less(t, time.Since(start), 10*time.Second, "the run is bounded, not by the 30s timeout")
 			if tc.want == "" {
 				require.NoError(t, err)
 				assert.FileExists(t, art.Binary)
@@ -198,6 +205,7 @@ func TestPrepareChecksBinaryVersion(t *testing.T) {
 			}
 			require.ErrorContains(t, err, tc.want)
 			require.ErrorContains(t, err, tc.version+" (sha256:", "the error names the release")
+			assert.Less(t, len(err.Error()), 800, "the error quotes a bounded part of the output")
 
 			entries, err := os.ReadDir(s.Dir)
 			require.NoError(t, err)
@@ -217,6 +225,33 @@ func TestPrepareChecksBinaryVersion(t *testing.T) {
 			require.ErrorContains(t, err, tc.want, "and is refused on every use")
 			assert.Equal(t, served, reg.Total.Load(), "without a pull")
 		})
+	}
+}
+
+// A cancelled caller gets its own error, not a timeout, and nothing cached.
+func TestPrepareCancelledDuringVersion(t *testing.T) {
+	t.Parallel()
+	reg := ocitest.New(t)
+	started := filepath.Join(t.TempDir(), "started")
+	leg := imageLeg(t, reg, "v1.9.0", gnolandScript(`touch `+started+`; sleep 30`))
+	s := newStore(t, reg)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		for {
+			if _, err := os.Stat(started); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	_, err := s.Prepare(ctx, leg)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.NotContains(t, err.Error(), "did not finish")
+	entries, err := os.ReadDir(s.Dir)
+	require.NoError(t, err)
+	for _, e := range entries {
+		assert.True(t, strings.HasSuffix(e.Name(), ".lock"), "nothing left: %s", e.Name())
 	}
 }
 
