@@ -314,9 +314,9 @@ func TestSeccompProgram(t *testing.T) {
 // gnoland-<version> (extracted from ghcr.io/gnolang/gno/gnoland:<version>).
 const realBinariesEnv = "GNOSUPERVISOR_REAL_GNOLAND"
 
-// Real release binaries pass the check in the sandbox, with Landlock (as
-// the test's user, or as 65534 under root), and report their own version
-// only.
+// Real release binaries pass the check in the sandbox, with Landlock and
+// no new process (as the test's user with --version-check-same-user, or as
+// 65534 under root), and report their own version only.
 func TestVersionSandboxRealReleases(t *testing.T) {
 	dir := os.Getenv(realBinariesEnv)
 	if dir == "" {
@@ -331,7 +331,8 @@ func TestVersionSandboxRealReleases(t *testing.T) {
 			require.NoError(t, err)
 			reg := ocitest.New(t)
 			s := newStore(t, reg)
-			s.Sandbox.WithoutLandlock = false
+			// As deployed: a switch to 65534 as root, the same user otherwise.
+			s.Sandbox = VersionSandbox{SameUser: true}
 			if os.Geteuid() == 0 {
 				s.Sandbox = VersionSandbox{UID: 65534, GID: 65534}
 			}

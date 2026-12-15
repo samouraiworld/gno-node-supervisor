@@ -17,9 +17,9 @@ type versionCheckCfg struct {
 
 func (c *versionCheckCfg) RegisterFlags(fs *flag.FlagSet) {
 	fs.StringVar(&c.user, "version-check-user", "65534:65534",
-		"uid:gid that runs gnoland version on a release before the switch: not root, not the supervisor's user, used by no other process (the supervisor needs CAP_SETUID and CAP_SETGID)")
+		"uid:gid that runs gnoland version on a release before the switch: not root, not the supervisor's user, preferably used by no other process (the supervisor needs CAP_SETUID and CAP_SETGID)")
 	fs.BoolVar(&c.sameUser, "version-check-same-user", false,
-		"run gnoland version as the supervisor's own (non-root) user, for a supervisor that cannot switch user (a non-root container): needs Landlock, and the binary may not start a process; --version-check-user is ignored")
+		"run gnoland version as the supervisor's own (non-root) user, for a supervisor that cannot switch user (no CAP_SETUID): needs Landlock; --version-check-user is ignored")
 	fs.BoolVar(&c.withoutLandlock, "version-check-without-landlock", false,
 		"run gnoland version without Landlock on a kernel that lacks it: the binary then sees every file --version-check-user may read (default: such a kernel refuses every release)")
 }

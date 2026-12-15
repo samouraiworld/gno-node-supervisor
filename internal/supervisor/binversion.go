@@ -74,24 +74,34 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	select {
 	case err = <-done:
 	case <-runCtx.Done():
-		// A kill that fails (the helper did not start, say) is retried:
-		// Wait returns only once the process is gone.
-		for err = nil; err == nil; {
-			if kerr := s.Sandbox.kill(pgid); kerr != nil {
-				s.Log.Warn("version sandbox: cannot stop the run; retrying", "binary", bin, "err", kerr)
-			}
+		// A kill that fails (the helper did not start, say) is retried. A
+		// run that cannot be stopped is left behind, reported: the release
+		// is refused all the same.
+		err = errStopped
+		for attempt := 1; ; attempt++ {
+			kerr := s.Sandbox.kill(pgid)
 			select {
-			case err = <-done:
-				if err == nil {
-					err = errors.New("stopped")
-				}
+			case <-done:
 			case <-time.After(time.Second):
+				if attempt < maxKillAttempts {
+					s.Log.Warn("version sandbox: the run did not stop; retrying", "binary", bin, "err", kerr)
+					continue
+				}
+				// Its output is still being copied: not read here.
+				s.Log.Error("version sandbox: cannot stop the run", "binary", bin, "pgid", pgid, "err", kerr)
+				return "", fmt.Errorf("version sandbox: cannot stop the run past its timeout: %w", kerr)
 			}
+			break // done
 		}
 	}
-	// Whatever the run left in its group (holding the output pipes past
-	// WaitDelay, say) does not outlive the check.
-	killErr := s.Sandbox.kill(pgid)
+	// A run that could fork (tests' shell scripts) may have left processes
+	// in its group, holding the output pipes past WaitDelay, say. In
+	// production the run starts none, and the group's number may already be
+	// someone else's.
+	var killErr error
+	if s.Sandbox.allowSameUser {
+		killErr = s.Sandbox.kill(pgid)
+	}
 
 	switch {
 	case ctx.Err() != nil:
@@ -112,8 +122,9 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 
 // CheckVersionSandbox applies the version sandbox once, without running a
 // binary: a supervisor that cannot (it lacks CAP_SETUID, the kernel has no
-// Landlock) learns it when it starts, not at the next release. A release
-// is refused all the same.
+// Landlock) learns it when it starts, not at the next release. It stops
+// before the execveat, so a policy that refuses only that is found at the
+// first release. A release is refused all the same.
 func (s *Store) CheckVersionSandbox(ctx context.Context) error {
 	if err := s.Sandbox.check(); err != nil {
 		return err
@@ -134,9 +145,18 @@ func (s *Store) CheckVersionSandbox(ctx context.Context) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("version sandbox: %w", err)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = s.Sandbox.kill(cmd.Process.Pid) })
-	err = cmd.Wait()
-	stop()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		_ = s.Sandbox.kill(cmd.Process.Pid)
+		select {
+		case err = <-done:
+		case <-time.After(time.Second):
+			return errors.New("version sandbox: the dry run did not stop")
+		}
+	}
 	switch {
 	case sandboxFailed(err, stderr.String()):
 		return fmt.Errorf("version sandbox: %s", truncate(strings.TrimSpace(strings.TrimPrefix(stderr.String(), sandboxErrPrefix)), stderrInError))
@@ -145,6 +165,11 @@ func (s *Store) CheckVersionSandbox(ctx context.Context) error {
 	}
 	return nil
 }
+
+// maxKillAttempts bounds the attempts to stop a run past its timeout.
+const maxKillAttempts = 10
+
+var errStopped = errors.New("stopped at the timeout")
 
 // sandboxFailed says the helper failed before running the binary.
 func sandboxFailed(err error, stderr string) bool {

@@ -17,8 +17,8 @@ import (
 // cannot open the cache). The helper forbids new privileges, applies
 // Landlock (no file but the binary) and a seccomp filter (no socket, so no
 // network; no new process group or session; no signal but to itself; no
-// ptrace), sets resource limits, then executes the binary from the
-// descriptor. The binary never runs as root and never sees the data
+// ptrace; no new process), sets resource limits, then executes the binary
+// from the descriptor. The binary never runs as root and never sees the data
 // directory, the keys, the supervisor's environment or the network.
 //
 // The supervisor stops a run that outlives its timeout through a second
@@ -29,8 +29,7 @@ import (
 // A supervisor that cannot switch user (a container that runs it as a
 // non-root user: Docker gives such a user no capability) runs the binary
 // as its own user instead (VersionSandbox.SameUser). Landlock is then
-// required, and the binary may not start a process either, since a process
-// limit would count the supervisor's and the node's own.
+// required: the user owns the data directory.
 const (
 	sandboxArg       = "__gnosupervisor-version-sandbox"
 	sandboxKillArg   = "__gnosupervisor-version-kill"
@@ -46,6 +45,7 @@ const (
 	DefaultVersionMaxProcs  = 512
 	DefaultVersionMaxMemory = 2 << 30
 	versionMaxFiles         = 64
+	versionMaxCPUSeconds    = 60
 )
 
 // VersionSandbox says how the sandbox runs gnoland version.
@@ -56,15 +56,15 @@ type VersionSandbox struct {
 	UID, GID uint32
 	// SameUser runs the binary as the supervisor's own user, which must not
 	// be root, instead of UID and GID: for a supervisor that cannot switch
-	// user. It requires Landlock, and forbids the binary to start a process.
+	// user. It requires Landlock.
 	SameUser bool
 	// WithoutLandlock runs the binary without Landlock where the kernel
 	// does not offer it. The binary then sees every file its user may
 	// read. Off, a kernel without Landlock refuses every release.
 	WithoutLandlock bool
 	// MaxProcs bounds the processes and threads of UID (RLIMIT_NPROC: it
-	// counts every task of that user). Zero means DefaultVersionMaxProcs.
-	// Not with SameUser.
+	// counts every task of that user; the binary itself may start threads,
+	// not processes). Zero means DefaultVersionMaxProcs. Not with SameUser.
 	MaxProcs uint64
 	// MaxMemory bounds the address space of the binary, in bytes
 	// (RLIMIT_AS). Zero means DefaultVersionMaxMemory.
@@ -147,7 +147,9 @@ func decodeHelperArgs(args []string) (helperArgs, error) {
 }
 
 func (sb VersionSandbox) helperArgs(dryRun bool) helperArgs {
-	h := helperArgs{landlock: !sb.WithoutLandlock, procs: sb.MaxProcs, mem: sb.MaxMemory, noFork: sb.SameUser, dryRun: dryRun}
+	// gnoland version starts no process: none may (tests' shell scripts
+	// aside).
+	h := helperArgs{landlock: !sb.WithoutLandlock, procs: sb.MaxProcs, mem: sb.MaxMemory, noFork: !sb.allowSameUser, dryRun: dryRun}
 	if h.procs == 0 {
 		h.procs = DefaultVersionMaxProcs
 	}

@@ -25,7 +25,9 @@ func (sb VersionSandbox) command(bin *os.File, dryRun bool) *exec.Cmd {
 	cmd.ExtraFiles = []*os.File{bin}
 	cmd.Dir = "/"
 	cmd.Env = []string{} // not nil: nil would pass the supervisor's environment
-	cmd.SysProcAttr = childAttrs()
+	// Its own process group (see childAttrs), and SIGKILL, which it
+	// cannot ignore, if the supervisor dies: no run outlives it.
+	cmd.SysProcAttr = sandboxAttrs()
 	sb.setCredential(cmd)
 	return cmd
 }

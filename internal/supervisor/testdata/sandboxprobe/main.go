@@ -14,12 +14,13 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 // mode is set at build time (-ldflags -X main.mode=...):
 //
 //	same:     run as the test's own user, with Landlock
-//	sameuser: the same, with --version-check-same-user: no new process
+//	sameuser: with --version-check-same-user
 //	drop:     run as 65534:65534, with Landlock (a root test)
 //	sleep: ignore SIGTERM and never finish
 var mode = "same"
@@ -89,6 +90,7 @@ func main() {
 		"RLIMIT_NOFILE": {syscall.RLIMIT_NOFILE, 64},
 		"RLIMIT_FSIZE":  {syscall.RLIMIT_FSIZE, 0},
 		"RLIMIT_CORE":   {syscall.RLIMIT_CORE, 0},
+		"RLIMIT_CPU":    {syscall.RLIMIT_CPU, 60},
 	}
 	if asLimit != "none" {
 		want, _ := strconv.ParseUint(asLimit, 10, 64)
@@ -113,17 +115,38 @@ func main() {
 	check("not root", os.Getuid() != 0 && os.Geteuid() != 0, os.Getuid())
 	err = syscall.Kill(os.Getppid(), 0)
 	check("cannot signal the supervisor", errors.Is(err, syscall.EPERM), err)
-	if mode == "sameuser" {
+	if mode != "same" { // the tests' own mode lets shell scripts fork
 		_, err = syscall.ForkExec("/nonexistent", nil, nil)
 		check("cannot start a process", errors.Is(err, syscall.EPERM), err)
 	}
+	// Nothing reaches another process of the user, or file metadata.
+	var rl syscall.Rlimit
+	_, _, errno = syscall.RawSyscall6(syscall.SYS_PRLIMIT64, uintptr(os.Getppid()), syscall.RLIMIT_NOFILE, 0, uintptr(unsafe.Pointer(&rl)), 0, 0)
+	check("prlimit64 on the supervisor refused", errno == syscall.EPERM, errno)
+	_, _, errno = syscall.RawSyscall(syscall.SYS_FCNTL, 1, syscall.F_SETOWN, uintptr(os.Getppid()))
+	check("F_SETOWN refused", errno == syscall.EPERM, errno)
+	err = syscall.Setpriority(syscall.PRIO_PROCESS, os.Getppid(), 19)
+	check("setpriority refused", errors.Is(err, syscall.EPERM), err)
+	err = syscall.Chmod("/tmp", 0o777)
+	check("chmod refused", errors.Is(err, syscall.EPERM), err)
+	err = syscall.Truncate("/etc/passwd", 0)
+	check("truncate refused", errors.Is(err, syscall.EPERM), err)
+	_, _, errno = syscall.RawSyscall(syscall.SYS_SHMGET, 0 /* IPC_PRIVATE */, 4096, 0o1600)
+	check("shmget refused", errno == syscall.EPERM, errno)
+	err = syscall.Setuid(os.Getuid())
+	check("setuid refused", errors.Is(err, syscall.EPERM), err)
+	// No capability, the lowest priority.
+	hdr := struct{ version, pid uint32 }{0x20080522, 0}
+	var caps [6]uint32
+	_, _, errno = syscall.RawSyscall(syscall.SYS_CAPGET, uintptr(unsafe.Pointer(&hdr)), uintptr(unsafe.Pointer(&caps[0])), 0)
+	check("no capability", errno == 0 && caps == [6]uint32{}, caps, errno)
+	prio, err := syscall.Getpriority(syscall.PRIO_PROCESS, 0)
+	check("nice 19", err == nil && prio == 1, prio, err) // the raw call returns 20 - nice
 	if mode == "drop" {
 		check("uid 65534", os.Getuid() == 65534 && os.Geteuid() == 65534, os.Getuid())
 		check("gid 65534", os.Getgid() == 65534 && os.Getegid() == 65534, os.Getgid())
 		groups, err := os.Getgroups()
 		check("no supplementary group", err == nil && len(groups) == 0, groups, err)
-		err = syscall.Setuid(0)
-		check("cannot become root again", errors.Is(err, syscall.EPERM), err)
 	}
 
 	if len(failed) > 0 {

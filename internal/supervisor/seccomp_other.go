@@ -12,3 +12,5 @@ func seccompArch() (arch uint32, x32 bool, err error) {
 }
 
 var seccompForkCalls []uint32
+
+var seccompDeniedArch []uint32

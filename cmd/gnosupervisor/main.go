@@ -24,11 +24,6 @@ func main() {
 	// Before anything else: the supervisor runs itself as the sandbox of
 	// the release check (see internal/supervisor/sandbox.go).
 	supervisor.RunSandboxHelper()
-	// gnoland does not inherit the capabilities the sandbox needs.
-	if err := supervisor.DropAmbientCapabilities(); err != nil {
-		fmt.Fprintf(os.Stderr, "dropping ambient capabilities: %v\n", err)
-		os.Exit(1)
-	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

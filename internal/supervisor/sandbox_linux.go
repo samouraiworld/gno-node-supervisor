@@ -13,19 +13,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// DropAmbientCapabilities clears the process's ambient capabilities, so
-// that the programs it executes (gnoland) do not inherit them. A non-root
-// supervisor gets CAP_SETUID and CAP_SETGID for the version sandbox as
-// ambient capabilities (systemd AmbientCapabilities); it keeps them in its
-// own effective set, which the sandbox uses before executing the helper.
-func DropAmbientCapabilities() error {
-	err := unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)
-	if errors.Is(err, unix.EINVAL) { // a kernel before 4.3: no ambient set
-		return nil
-	}
-	return err
-}
-
 // sandboxBinFD is the descriptor the helper receives the binary on.
 const sandboxBinFD = 3
 
@@ -38,6 +25,11 @@ const sandboxBinFD = 3
 // and pass to the program it executes, so all of it runs on one thread.
 func sandboxExec(h helperArgs) error {
 	runtime.LockOSThread()
+	// Not dumpable: no other process of the user ptraces the helper (or
+	// reads its /proc entries) before the seccomp filter is in place.
+	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+		return fmt.Errorf("PR_SET_DUMPABLE: %w", err)
+	}
 	if unix.Getuid() == 0 || unix.Geteuid() == 0 {
 		return errors.New("refusing to run gnoland version as root")
 	}
@@ -71,8 +63,16 @@ func sandboxExec(h helperArgs) error {
 	if err != nil {
 		return err
 	}
+	// The lowest CPU priority: a busy run does not slow the node down.
+	// The thread's nice value passes to the binary.
+	if err := unix.Setpriority(unix.PRIO_PROCESS, 0, 19); err != nil {
+		return fmt.Errorf("setpriority: %w", err)
+	}
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return fmt.Errorf("no_new_privs: %w", err)
+	}
+	if err := dropCapabilities(); err != nil {
+		return err
 	}
 	if h.landlock {
 		if err := landlockBinaryOnly(sandboxBinFD); err != nil {
@@ -122,6 +122,29 @@ func prepareExecveat(fd int, argv []string) (func() error, error) {
 	}, nil
 }
 
+// dropCapabilities clears every capability set of the thread (an ambient
+// capability given to a non-root supervisor would otherwise pass to the
+// binary), and checks none is left.
+func dropCapabilities() error {
+	if err := unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0); err != nil && !errors.Is(err, unix.EINVAL) {
+		return fmt.Errorf("clearing ambient capabilities: %w", err)
+	}
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var data [2]unix.CapUserData
+	if err := unix.Capset(&hdr, &data[0]); err != nil {
+		return fmt.Errorf("capset: %w", err)
+	}
+	if err := unix.Capget(&hdr, &data[0]); err != nil {
+		return fmt.Errorf("capget: %w", err)
+	}
+	for _, d := range data {
+		if d.Effective|d.Permitted|d.Inheritable != 0 {
+			return fmt.Errorf("capabilities left after dropping them: %+v", data)
+		}
+	}
+	return nil
+}
+
 // setLimits sets the run's resource limits; procs 0 sets no RLIMIT_NPROC.
 // It comes last before execveat: the helper itself allocates little past
 // it (a race-enabled test build's runtime needs more address space than
@@ -137,6 +160,10 @@ func setLimits(procs, mem uint64) error {
 		{"RLIMIT_NOFILE", unix.RLIMIT_NOFILE, versionMaxFiles},
 		{"RLIMIT_FSIZE", unix.RLIMIT_FSIZE, 0},
 		{"RLIMIT_CORE", unix.RLIMIT_CORE, 0},
+		{"RLIMIT_CPU", unix.RLIMIT_CPU, versionMaxCPUSeconds},
+		{"RLIMIT_RTPRIO", unix.RLIMIT_RTPRIO, 0},
+		{"RLIMIT_MSGQUEUE", unix.RLIMIT_MSGQUEUE, 0},
+		{"RLIMIT_MEMLOCK", unix.RLIMIT_MEMLOCK, 0},
 	} {
 		switch {
 		case l.resource == unix.RLIMIT_NPROC && procs == 0:
@@ -230,20 +257,47 @@ func installSeccomp(prog []unix.SockFilter) error {
 }
 
 // seccompDenied are refused, with EPERM, on every architecture the filter
-// supports: sockets (so no network: the binary shares the node's network
-// namespace), a new process group or session (the supervisor stops the run
-// through its group), other processes' memory and file descriptors,
-// namespaces, io_uring, BPF and keyrings, signals through tkill or a pidfd.
+// supports (seccompDeniedArch adds the calls one architecture has):
+//   - sockets: no network (the binary shares the node's network namespace);
+//   - a new process group or session: the supervisor stops the run through
+//     its group;
+//   - another process's memory, file descriptors, scheduling, priority or
+//     signals through tkill or a pidfd (a process of the same user, the
+//     node's with --version-check-same-user, is otherwise in reach);
+//   - file metadata Landlock does not cover: mode, owner, times, extended
+//     attributes, truncation by path;
+//   - System V and POSIX IPC, whose memory outlives the run;
+//   - user, group and capability changes, namespaces, io_uring, BPF,
+//     keyrings.
 var seccompDenied = []uint32{
 	unix.SYS_SOCKET, unix.SYS_SOCKETPAIR,
 	unix.SYS_SETSID, unix.SYS_SETPGID,
 	unix.SYS_PTRACE, unix.SYS_PROCESS_VM_READV, unix.SYS_PROCESS_VM_WRITEV,
 	unix.SYS_PIDFD_OPEN, unix.SYS_PIDFD_GETFD, unix.SYS_PIDFD_SEND_SIGNAL, unix.SYS_TKILL,
+	unix.SYS_KCMP, unix.SYS_MOVE_PAGES, unix.SYS_MIGRATE_PAGES, unix.SYS_PROCESS_MADVISE,
+	unix.SYS_PROCESS_MRELEASE, unix.SYS_GET_ROBUST_LIST,
+	unix.SYS_SETPRIORITY, unix.SYS_IOPRIO_SET, unix.SYS_SCHED_SETAFFINITY,
+	unix.SYS_SCHED_SETSCHEDULER, unix.SYS_SCHED_SETPARAM, unix.SYS_SCHED_SETATTR,
+	unix.SYS_FCHMOD, unix.SYS_FCHMODAT, unix.SYS_FCHMODAT2, unix.SYS_FCHOWN, unix.SYS_FCHOWNAT,
+	unix.SYS_UTIMENSAT, unix.SYS_TRUNCATE,
+	unix.SYS_SETXATTR, unix.SYS_LSETXATTR, unix.SYS_FSETXATTR,
+	unix.SYS_REMOVEXATTR, unix.SYS_LREMOVEXATTR, unix.SYS_FREMOVEXATTR,
+	unix.SYS_SHMGET, unix.SYS_SHMAT, unix.SYS_MSGGET, unix.SYS_SEMGET, unix.SYS_MQ_OPEN,
+	unix.SYS_SETUID, unix.SYS_SETGID, unix.SYS_SETREUID, unix.SYS_SETREGID,
+	unix.SYS_SETRESUID, unix.SYS_SETRESGID, unix.SYS_SETFSUID, unix.SYS_SETFSGID,
+	unix.SYS_SETGROUPS, unix.SYS_CAPSET,
 	unix.SYS_UNSHARE, unix.SYS_SETNS, unix.SYS_MOUNT,
 	unix.SYS_IO_URING_SETUP, unix.SYS_IO_URING_ENTER, unix.SYS_IO_URING_REGISTER,
 	unix.SYS_BPF, unix.SYS_PERF_EVENT_OPEN, unix.SYS_USERFAULTFD,
 	unix.SYS_KEYCTL, unix.SYS_ADD_KEY, unix.SYS_REQUEST_KEY,
 }
+
+// fcntl and ioctl commands that direct a signal (SIGIO, or any with
+// F_SETSIG) at another process, or push input into a terminal.
+var (
+	fcntlDenied = []uint32{unix.F_SETOWN, unix.F_SETOWN_EX, unix.F_SETSIG}
+	ioctlDenied = []uint32{0x8901 /* FIOSETOWN */, 0x8902 /* SIOCSPGRP */, unix.TIOCSTI}
+)
 
 // cloneNamespaces are the clone flags that create a namespace.
 const cloneNamespaces = unix.CLONE_NEWNS | unix.CLONE_NEWUSER | unix.CLONE_NEWNET | unix.CLONE_NEWPID |
@@ -252,9 +306,10 @@ const cloneNamespaces = unix.CLONE_NEWNS | unix.CLONE_NEWUSER | unix.CLONE_NEWNE
 // seccompProgram builds the filter for the running architecture. Besides
 // seccompDenied, it refuses clone with a namespace flag (clone3, whose flags
 // it cannot read, with ENOSYS: the Go runtime and C libraries fall back to
-// clone), and a signal to any process but pid, the run itself (kill: also
-// its own group, 0 or -pid). With noFork, clone must create a thread, not a
-// process. It kills the process on a call from another architecture's ABI.
+// clone), a signal to any process but pid, the run itself (kill: also its
+// own group, 0 or -pid), prlimit64 on another process, and fcntlDenied and
+// ioctlDenied. With noFork, clone must create a thread, not a process. It
+// kills the process on a call from another architecture's ABI.
 func seccompProgram(pid int, noFork bool) ([]unix.SockFilter, error) {
 	arch, x32, err := seccompArch()
 	if err != nil {
@@ -264,6 +319,7 @@ func seccompProgram(pid int, noFork bool) ([]unix.SockFilter, error) {
 		offNr   = 0
 		offArch = 4
 		offArg0 = 16 // low 32 bits of args[0], little-endian
+		offArg1 = 24 // low 32 bits of args[1]
 	)
 	self := uint32(pid)
 	var p bpf
@@ -273,7 +329,7 @@ func seccompProgram(pid int, noFork bool) ([]unix.SockFilter, error) {
 	if x32 {
 		p.jge(x32SyscallBit, "kill", "")
 	}
-	for _, nr := range seccompDenied {
+	for _, nr := range append(seccompDenied, seccompDeniedArch...) {
 		p.jeq(nr, "deny", "")
 	}
 	if noFork {
@@ -287,6 +343,23 @@ func seccompProgram(pid int, noFork bool) ([]unix.SockFilter, error) {
 	p.jeq(unix.SYS_TGKILL, "self-arg", "")
 	p.jeq(unix.SYS_RT_SIGQUEUEINFO, "self-arg", "")
 	p.jeq(unix.SYS_RT_TGSIGQUEUEINFO, "self-arg", "")
+	p.jeq(unix.SYS_PRLIMIT64, "kill-arg", "") // 0 or self; -self matches no process
+	p.jeq(unix.SYS_FCNTL, "fcntl", "")
+	p.jeq(unix.SYS_IOCTL, "ioctl", "")
+	p.ret(unix.SECCOMP_RET_ALLOW)
+
+	p.label("fcntl")
+	p.load(offArg1)
+	for _, cmd := range fcntlDenied {
+		p.jeq(cmd, "deny", "")
+	}
+	p.ret(unix.SECCOMP_RET_ALLOW)
+
+	p.label("ioctl")
+	p.load(offArg1)
+	for _, cmd := range ioctlDenied {
+		p.jeq(cmd, "deny", "")
+	}
 	p.ret(unix.SECCOMP_RET_ALLOW)
 
 	p.label("clone")

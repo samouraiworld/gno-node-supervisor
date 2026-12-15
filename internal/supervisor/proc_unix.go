@@ -8,3 +8,8 @@ import "syscall"
 func childAttrs() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{Setpgid: true}
 }
+
+// sandboxAttrs are the version sandbox helper's (see proc_linux.go).
+func sandboxAttrs() *syscall.SysProcAttr {
+	return &syscall.SysProcAttr{Setpgid: true}
+}

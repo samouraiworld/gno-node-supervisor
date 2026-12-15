@@ -410,15 +410,15 @@ func TestPrepareSignedLeg(t *testing.T) {
 
 // A run that changes the release tree it is checked against is refused,
 // and nothing is cached. (Without Landlock, as the test's own user, the
-// fake can write the tree; the sandbox's user and Landlock prevent it in
-// production, the hash proves it.)
+// fake can add and remove files in the tree; the sandbox's user and
+// Landlock prevent it in production, the hash proves it.)
 func TestPrepareRefusesATreeChangedByTheRun(t *testing.T) {
 	t.Parallel()
 	reg := ocitest.New(t)
 	for name, change := range map[string]string{
-		"file added":   `touch "$d/added"`,
-		"file removed": `rm "$d/gnovm/stdlibs/std/std.gno"`,
-		"mode changed": `chmod 0700 "$d/gnovm"`,
+		"file added":      `touch "$d/added"`,
+		"file removed":    `rm "$d/gnovm/stdlibs/std/std.gno"`,
+		"directory added": `mkdir "$d/gnovm/added"`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

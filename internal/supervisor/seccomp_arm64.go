@@ -11,3 +11,6 @@ func seccompArch() (arch uint32, x32 bool, err error) { return unix.AUDIT_ARCH_A
 // seccompForkCalls: arm64 has no fork or vfork; clone is filtered by its
 // flags.
 var seccompForkCalls []uint32
+
+// seccompDeniedArch: arm64 has only the *at forms (seccompDenied).
+var seccompDeniedArch []uint32
