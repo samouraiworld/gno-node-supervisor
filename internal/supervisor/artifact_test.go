@@ -154,6 +154,7 @@ func TestPrepareChecksBinaryVersion(t *testing.T) {
 		want    string // error substring; "" for success
 		cached  bool   // a refused image stays in the cache
 		short   bool   // a 300ms timeout instead of the default
+		raw     string // the binary's bytes, instead of a script
 	}{
 		"match v1.8.1, stdlibs in gnoroot":   {version: "v1.8.1", script: `echo "gnoland version: v1.8.1"`},
 		"match v1.9.0, embedded stdlibs":     {version: "v1.9.0", script: `echo "gnoland version: v1.9.0"`, noRoot: true},
@@ -177,14 +178,18 @@ func TestPrepareChecksBinaryVersion(t *testing.T) {
 		"stderr quoted, bounded":             {version: "v1.9.0", script: `yes x | head -c 1000 >&2; exit 1`, want: `(stderr: "x\nx\n`},
 		"build metadata not semver":          {version: "v1.9.0", script: `echo "gnoland version: v1.9.0+not!semver"`, want: `reports version "v1.9.0+not!semver"`, cached: true},
 		"missing binary":                     {version: "v1.9.0", want: "no regular file /usr/bin/gnoland"},
+		"not an executable format":           {version: "v1.9.0", raw: "\x7fELF but not really", want: "exec format error"},
 		"empty environment and directory":    {version: "v1.9.0", script: `[ -z "$HOME$GNOROOT$USER" ] && [ -z "$(ls -A)" ] && echo "gnoland version: v1.9.0"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			reg := ocitest.New(t)
 			files := []ocitest.File{{Name: "etc/os-release", Body: "alpine"}}
-			if tc.script != "" {
+			switch {
+			case tc.script != "":
 				files = append(files, gnolandScript(tc.script))
+			case tc.raw != "":
+				files = append(files, ocitest.File{Name: "usr/bin/gnoland", Body: tc.raw, Mode: 0o755})
 			}
 			if !tc.noRoot {
 				files = append(files, ocitest.File{Name: "gnoroot/gnovm/stdlibs/std/std.gno", Body: "package std"})
@@ -253,6 +258,23 @@ func TestPrepareCancelledDuringVersion(t *testing.T) {
 	for _, e := range entries {
 		assert.True(t, strings.HasSuffix(e.Name(), ".lock"), "nothing left: %s", e.Name())
 	}
+}
+
+// A caller cancelled before the binary starts gets its own error, and the
+// supervisor does not crash on a process that never started.
+func TestPrepareCancelledBeforeVersion(t *testing.T) {
+	t.Parallel()
+	reg := ocitest.New(t)
+	leg := imageLeg(t, reg, "v1.9.0")
+	s := newStore(t, reg)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := s.binaryVersion(ctx, filepath.Join(t.TempDir(), "missing"))
+	require.ErrorContains(t, err, "no regular file")
+	art, err := s.Prepare(context.Background(), leg)
+	require.NoError(t, err)
+	_, err = s.binaryVersion(ctx, art.Binary)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 // A cached artifact is not run again: its record holds what the binary

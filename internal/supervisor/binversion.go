@@ -54,17 +54,31 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	// Output past the cap stops the run at once.
 	stdout := &cappedBuffer{max: versionOutputMax, overflowed: cancel}
 	stderr := &cappedBuffer{max: versionOutputMax, overflowed: cancel}
-	cmd := exec.CommandContext(runCtx, bin, "version")
-	cmd.Dir = dir
-	cmd.Env = []string{} // not nil: nil would pass the supervisor's environment
-	cmd.Stdout, cmd.Stderr = stdout, stderr
-	cmd.SysProcAttr = childAttrs()
-	cmd.Cancel = func() error { return signalGroup(cmd.Process, syscall.SIGKILL) }
-	cmd.WaitDelay = time.Second // a process left holding the output pipes
-	err = cmd.Run()
-	// A process it left behind in the group (holding the output pipes past
-	// WaitDelay, say) does not outlive the check. ESRCH once it is gone.
-	_ = signalGroup(cmd.Process, syscall.SIGKILL)
+	for attempt := 1; ; attempt++ {
+		cmd := exec.CommandContext(runCtx, bin, "version")
+		cmd.Dir = dir
+		cmd.Env = []string{} // not nil: nil would pass the supervisor's environment
+		cmd.Stdout, cmd.Stderr = stdout, stderr
+		cmd.SysProcAttr = childAttrs()
+		cmd.Cancel = func() error { return signalGroup(cmd.Process, syscall.SIGKILL) }
+		cmd.WaitDelay = time.Second // a process left holding the output pipes
+		err = cmd.Run()
+		if cmd.Process != nil {
+			// A process it left behind in the group (holding the output
+			// pipes past WaitDelay, say) does not outlive the check.
+			_ = signalGroup(cmd.Process, syscall.SIGKILL)
+			break
+		}
+		// Not started. A binary just extracted can be busy (ETXTBSY) while
+		// another goroutine forks with it still open for writing: retry.
+		if !errors.Is(err, syscall.ETXTBSY) || attempt == 5 {
+			break
+		}
+		select {
+		case <-runCtx.Done():
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 
 	switch {
 	case ctx.Err() != nil:
