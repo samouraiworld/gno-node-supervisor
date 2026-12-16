@@ -137,6 +137,7 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 	if err == nil && !rec.Sandboxed {
 		err = errors.New("cached before the sandboxed release check")
 	}
+	replace := false
 	switch {
 	case err == nil:
 		// Different release tags can share a digest and its cached tree;
@@ -147,10 +148,10 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 		return art, nil
 	case errors.Is(err, fs.ErrNotExist):
 	default:
+		// Replaced once the new pull is complete: a failed pull leaves it,
+		// refused all the same, for the next attempt.
 		s.Log.Warn("cached artifact failed verification; pulling it again", "version", leg.Version, "dir", final, "err", err)
-		if err := os.RemoveAll(final); err != nil {
-			return Artifact{}, err
-		}
+		replace = true
 	}
 
 	tmp, err := os.MkdirTemp(s.Dir, ".pull-")
@@ -185,6 +186,11 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 	}
 	if err := writeRecord(tmp, rec); err != nil {
 		return Artifact{}, err
+	}
+	if replace {
+		if err := os.RemoveAll(final); err != nil {
+			return Artifact{}, err
+		}
 	}
 	if err := os.Rename(tmp, final); err != nil {
 		return Artifact{}, err

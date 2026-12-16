@@ -3,7 +3,7 @@
 # deployments (cap_drop ALL, no-new-privileges, read-only root fs):
 #
 #   1. as root with CAP_SETUID and CAP_SETGID only, like the gnosupervisor
-#      Ansible role: the sandbox switches to 65534:65534 and stops a run
+#      Ansible role: the sandbox switches to another user and stops a run
 #      through the kill helper;
 #   2. as uid 65532 with no capability, like deploy/compose.yml: the sandbox
 #      runs the binary as that user (--version-check-same-user).

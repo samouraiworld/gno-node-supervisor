@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -485,4 +486,48 @@ func TestPrepareRemovesLeftoverVersionDirs(t *testing.T) {
 		_, err := os.Lstat(p)
 		assert.NoError(t, err, p)
 	}
+}
+
+// A cached artifact pulled again (here: one cached before the sandboxed
+// check) is replaced only once the new pull is complete: a failed pull
+// leaves it in place, refused all the same, and a later attempt succeeds.
+func TestPrepareReplacesOnlyAfterACompletePull(t *testing.T) {
+	t.Parallel()
+	reg := ocitest.New(t)
+	var broken atomic.Bool
+	reg.Tamper = func(path string, _ int, body []byte) []byte {
+		if broken.Load() && strings.Contains(path, "/blobs/") {
+			return append([]byte("x"), body...)
+		}
+		return body
+	}
+	leg := imageLeg(t, reg, "v1.9.0")
+	s := newStore(t, reg)
+	ctx := context.Background()
+	art, err := s.Prepare(ctx, leg)
+	require.NoError(t, err)
+	dir := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(art.Binary))))
+	record := filepath.Join(dir, manifestFile)
+	b, err := os.ReadFile(record)
+	require.NoError(t, err)
+	var rec artifactRecord
+	require.NoError(t, json.Unmarshal(b, &rec))
+	rec.Sandboxed = false
+	b, err = json.Marshal(rec)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(record, b, 0o644))
+
+	broken.Store(true)
+	_, err = s.Prepare(ctx, leg)
+	require.Error(t, err)
+	assert.FileExists(t, art.Binary, "the cached tree stays until a pull completes")
+	assert.FileExists(t, record)
+
+	broken.Store(false)
+	_, err = s.Prepare(ctx, leg)
+	require.NoError(t, err)
+	b, err = os.ReadFile(record)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(b, &rec))
+	assert.True(t, rec.Sandboxed)
 }

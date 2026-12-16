@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,14 +47,14 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	if s.stuckRun.Load() {
 		return "", errors.New("version sandbox: an earlier run could not be stopped and may still be alive: restart the supervisor")
 	}
-	// One run at a time, of every supervisor sharing the cache: runs of
-	// the same user must not meet (one could reach another's helper before
-	// it restricts itself).
-	lock, err := lockPath(ctx, filepath.Join(s.Dir, versionLockFile))
+	lock, err := s.versionLock(ctx)
 	if err != nil {
 		return "", err
 	}
-	defer lock.Close()
+	// Held until the run is reaped: past a run that cannot be stopped,
+	// by the goroutine that reaps it.
+	var held io.Closer = lock
+	defer func() { held.Close() }()
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -88,8 +89,9 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.WaitDelay = time.Second // a process left holding the output pipes
-	failure, err, killErr := s.runSandboxed(runCtx, cmd, status, k, bin)
+	failure, err, killErr := s.runSandboxed(runCtx, cmd, status, k, bin, lock)
 	if errors.Is(err, errCannotStop) {
+		held = io.NopCloser(nil)
 		return "", err
 	}
 
@@ -102,6 +104,9 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 		return "", fmt.Errorf("gnoland version did not finish within %s", timeout)
 	case failure != "":
 		return "", sandboxFailure(failure)
+	case err != nil && strings.Contains(stderr.String(), "failed to create new OS thread") && !s.Sandbox.sameUser():
+		return "", fmt.Errorf("gnoland version could not start a thread: the process limit of uid %d (%d tasks) is reached; does another process use that uid? (stderr: %q)",
+			s.Sandbox.UID, s.Sandbox.helperArgs(false).procs, truncate(stderr.String(), stderrInError))
 	case err != nil:
 		return "", fmt.Errorf("gnoland version: %w (stderr: %q)", err, truncate(stderr.String(), stderrInError))
 	case killErr != nil:
@@ -120,7 +125,10 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 // The run leads its own process group, which it cannot leave. Until the
 // leader is reaped (cmd.Wait, last), the group's number cannot be given to
 // another group: waitExited waits without reaping.
-func (s *Store) runSandboxed(ctx context.Context, cmd *exec.Cmd, status *statusPipe, k *killer, bin string) (failure string, err, killErr error) {
+//
+// A run that cannot be stopped is reaped whenever it exits; lock is closed
+// then, not before.
+func (s *Store) runSandboxed(ctx context.Context, cmd *exec.Cmd, status *statusPipe, k *killer, bin string, lock io.Closer) (failure string, err, killErr error) {
 	if err := cmd.Start(); err != nil {
 		status.close()
 		return "", fmt.Errorf("version sandbox: %w", err), nil
@@ -137,6 +145,11 @@ func (s *Store) runSandboxed(ctx context.Context, cmd *exec.Cmd, status *statusP
 			s.Log.Warn("version sandbox: waiting for the run", "binary", bin, "err", werr)
 			stopped = true
 			if kerr := k.kill(pgid); kerr != nil {
+				s.stuckRun.Store(true)
+				go func() {
+					_ = cmd.Wait()
+					lock.Close()
+				}()
 				return "", fmt.Errorf("%w: %w", errCannotStop, kerr), nil
 			}
 		}
@@ -159,6 +172,7 @@ func (s *Store) runSandboxed(ctx context.Context, cmd *exec.Cmd, status *statusP
 				go func() {
 					<-exited
 					_ = cmd.Wait()
+					lock.Close()
 				}()
 				return "", fmt.Errorf("%w: %w", errCannotStop, kerr), nil
 			}
@@ -194,6 +208,12 @@ func (s *Store) CheckVersionSandbox(ctx context.Context) error {
 		return err
 	}
 	defer f.Close()
+	lock, err := s.versionLock(ctx)
+	if err != nil {
+		return err
+	}
+	var held io.Closer = lock
+	defer func() { held.Close() }()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	k, err := s.Sandbox.startKiller(killerLife(defaultVersionTimeout))
@@ -210,9 +230,10 @@ func (s *Store) CheckVersionSandbox(ctx context.Context) error {
 	}
 	cmd.Stdout, cmd.Stderr = stderr, stderr
 	cmd.WaitDelay = time.Second
-	failure, err, killErr := s.runSandboxed(ctx, cmd, status, k, sandboxSelf)
+	failure, err, killErr := s.runSandboxed(ctx, cmd, status, k, sandboxSelf, lock)
 	switch {
 	case errors.Is(err, errCannotStop):
+		held = io.NopCloser(nil)
 		return err
 	case errors.Is(err, errStopped):
 		return fmt.Errorf("version sandbox: the dry run did not finish within %s", defaultVersionTimeout)
@@ -242,6 +263,19 @@ func sandboxFailure(status string) error {
 
 // versionLockFile, in the cache, serializes the runs of gnoland version.
 const versionLockFile = "version-check.lock"
+
+// versionLock takes the lock that lets one run of the sandbox at a time,
+// of every supervisor sharing the cache: runs of the same user must not
+// meet (one could reach another's helper before it restricts itself).
+func (s *Store) versionLock(ctx context.Context) (*os.File, error) {
+	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := checkPrivateDir(s.Dir); err != nil {
+		return nil, fmt.Errorf("cache directory: %w", err)
+	}
+	return lockPath(ctx, filepath.Join(s.Dir, versionLockFile))
+}
 
 func truncate(s string, n int) string {
 	if len(s) <= n {
