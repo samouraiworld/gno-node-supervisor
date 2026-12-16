@@ -607,12 +607,16 @@ func (c Config) runChild(ctx context.Context, l *live, leg Leg, art Artifact) (i
 		"--genesis", c.Genesis,
 		"--gnoroot-dir", art.GnoRoot,
 	}, c.ExtraArgs...)
-	cmd := nodeCommand(art.Binary, args)
+	var files []*os.File
+	if c.LockFile != nil {
+		files = []*os.File{c.LockFile}
+	}
+	cmd, execd, perr := nodeCommand(art.Binary, args, files)
+	if perr != nil {
+		return -1, childEvent{}, perr
+	}
 	cmd.Env = append(os.Environ(), "GNOROOT="+art.GnoRoot)
 	cmd.Stdout, cmd.Stderr = c.Stdout, c.Stderr
-	if c.LockFile != nil {
-		cmd.ExtraFiles = []*os.File{c.LockFile}
-	}
 	cmd.SysProcAttr = childAttrs()
 
 	// Linux sends the parent-death signal when the thread that started the
@@ -623,6 +627,14 @@ func (c Config) runChild(ctx context.Context, l *live, leg Leg, art Artifact) (i
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		if err := cmd.Start(); err != nil {
+			_ = execd()
+			started <- err
+			return
+		}
+		// Through the relay, gnoland may still fail to execute: the node
+		// has not started then.
+		if err := execd(); err != nil {
+			_ = cmd.Wait()
 			started <- err
 			return
 		}

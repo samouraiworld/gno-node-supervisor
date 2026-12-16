@@ -71,17 +71,16 @@ type fakeRange struct {
 	Versions []string
 }
 
+// printStatus prints what TestNodeRelaySandboxDropsCapabilities checks
+// (sandbox_test.go, Linux only).
+var printStatus func() int
+
 func TestMain(m *testing.M) {
 	RunSandboxHelper()
-	if os.Getenv(statusEnv) == "1" {
+	if os.Getenv(statusEnv) == "1" && printStatus != nil {
 		// TestNodeRelaySandboxDropsCapabilities: what the node would run
 		// with.
-		b, err := os.ReadFile("/proc/self/status")
-		if err != nil {
-			os.Exit(1)
-		}
-		os.Stdout.Write(b)
-		os.Exit(0)
+		os.Exit(printStatus())
 	}
 	if os.Getenv(fakeEnv) == "1" {
 		os.Exit(fakeGnoland(os.Args[1:]))

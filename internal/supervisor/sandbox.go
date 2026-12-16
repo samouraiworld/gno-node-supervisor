@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -38,6 +39,7 @@ import (
 // nodeExecArg, see nodeCommand), which gives it no capability.
 const (
 	sandboxArg        = "__gnosupervisor-version-sandbox"
+	sandboxStatusFD   = 4 // the version helper reports why it failed here
 	sandboxKillArg    = "__gnosupervisor-version-kill"
 	nodeExecArg       = "__gnosupervisor-node-exec"
 	sandboxExitCode   = 125
@@ -196,11 +198,33 @@ func ParseVersionUser(s string) (uid, gid uint32, err error) {
 	return uint32(u64), uint32(g64), nil
 }
 
+// isHelper says the process was started as one of the helpers.
+func isHelper() bool {
+	if len(os.Args) < 2 {
+		return false
+	}
+	switch os.Args[1] {
+	case sandboxArg, sandboxKillArg, nodeExecArg:
+		return true
+	}
+	return false
+}
+
+func init() {
+	// A helper keeps the main thread: the parent-death signal the
+	// supervisor set is the main thread's alone (a thread the runtime
+	// starts has none), and the helper executes gnoland from that thread.
+	// Locked in init, main runs on the main thread.
+	if isHelper() {
+		runtime.LockOSThread()
+	}
+}
+
 // RunSandboxHelper runs the version sandbox's helpers when the process was
 // started as one, and does not return then. Call it first in main (and in
 // TestMain), before anything else runs.
 func RunSandboxHelper() {
-	if len(os.Args) < 2 {
+	if !isHelper() {
 		return
 	}
 	switch os.Args[1] {
@@ -212,7 +236,12 @@ func RunSandboxHelper() {
 		if err == nil { // a dry run
 			os.Exit(0)
 		}
-		fmt.Fprintf(os.Stderr, "%s%v\n", sandboxErrPrefix, err)
+		// On the status descriptor, which the binary never gets: what it
+		// prints cannot pass for a sandbox failure.
+		msg := fmt.Sprintf("%s%v\n", sandboxErrPrefix, err)
+		if _, werr := os.NewFile(sandboxStatusFD, "status").WriteString(msg); werr != nil {
+			fmt.Fprint(os.Stderr, msg)
+		}
 		os.Exit(sandboxExitCode)
 	case sandboxKillArg:
 		// It runs as the sandbox's user: not dumpable, so the run cannot
@@ -234,9 +263,15 @@ func RunSandboxHelper() {
 		}
 		os.Exit(0)
 	case nodeExecArg:
-		// It returns only on failure.
-		err := nodeExec(os.Args[2:])
-		fmt.Fprintf(os.Stderr, "%s%v\n", nodeExecErrPrefix, err)
+		// It returns only on failure, which it reports on the status
+		// descriptor (see nodeCommand).
+		status, err := nodeExec(os.Args[2:])
+		msg := fmt.Sprintf("%s%v\n", nodeExecErrPrefix, err)
+		if status == nil {
+			fmt.Fprint(os.Stderr, msg)
+		} else if _, werr := status.WriteString(msg); werr != nil {
+			fmt.Fprint(os.Stderr, msg)
+		}
 		os.Exit(nodeExecExitCode)
 	}
 }

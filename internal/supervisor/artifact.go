@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/samouraiworld/gno-node-supervisor/internal/oci"
@@ -87,6 +88,10 @@ type Store struct {
 	// Sandbox says how gnoland version runs. The zero value refuses every
 	// run: the binary never runs as root.
 	Sandbox VersionSandbox
+
+	// stuckRun: a run of gnoland version could not be stopped. Every later
+	// run is refused until the supervisor restarts.
+	stuckRun atomic.Bool
 }
 
 const bundleSuffix = ".bundle.json"

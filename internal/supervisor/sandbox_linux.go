@@ -174,23 +174,36 @@ func closeOnExecListed(first int) error {
 }
 
 // nodeExec is the node relay (see nodeCommand): it sets no_new_privs and
-// drops every capability, then executes args[0] with args, in its place.
-// With no_new_privs, execve gives a process no capability it does not
-// have: root would otherwise get its bounding set back, which a container
-// can only shrink with CAP_SETPCAP. Both apply to the calling thread, which
-// executes gnoland.
-func nodeExec(args []string) error {
-	if len(args) == 0 || !filepath.IsAbs(args[0]) {
-		return errors.New("usage: <absolute path of gnoland> [arguments]")
+// drops every capability, then executes args[1] with args[1:], in its
+// place. args[0] is the status descriptor, closed by a successful execve,
+// which nodeExec returns for the caller to report a failure on. With
+// no_new_privs, execve gives a process no capability it does not have:
+// root would otherwise get its bounding set back, which a container can
+// only shrink with CAP_SETPCAP. Both apply to the calling thread (the main
+// thread, locked in init), which executes gnoland.
+func nodeExec(args []string) (*os.File, error) {
+	if len(args) < 2 {
+		return nil, errors.New("usage: <status descriptor> <absolute path of gnoland> [arguments]")
+	}
+	fd, err := strconv.Atoi(args[0])
+	if err != nil || fd <= 2 {
+		return nil, fmt.Errorf("bad status descriptor %q", args[0])
+	}
+	if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
+		return nil, fmt.Errorf("status descriptor: %w", err)
+	}
+	status := os.NewFile(uintptr(fd), "status")
+	if !filepath.IsAbs(args[1]) {
+		return status, fmt.Errorf("%q is not an absolute path", args[1])
 	}
 	runtime.LockOSThread()
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
-		return fmt.Errorf("no_new_privs: %w", err)
+		return status, fmt.Errorf("no_new_privs: %w", err)
 	}
 	if err := dropCapabilities(); err != nil {
-		return err
+		return status, err
 	}
-	return unix.Exec(args[0], args, os.Environ())
+	return status, unix.Exec(args[1], args[1:], os.Environ())
 }
 
 // setNotDumpable keeps other processes of the user from tracing the

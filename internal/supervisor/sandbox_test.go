@@ -8,11 +8,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -255,6 +258,30 @@ func TestVersionSandboxFailureRefusesTheRelease(t *testing.T) {
 	require.ErrorContains(t, err, "operation not permitted")
 }
 
+func init() {
+	// The parent-death signal is the main thread's: read it there.
+	if os.Getenv(statusEnv) == "1" {
+		runtime.LockOSThread()
+	}
+	printStatus = func() int {
+		b, err := os.ReadFile("/proc/self/status")
+		if err != nil {
+			return 1
+		}
+		os.Stdout.Write(b)
+		var sig int32
+		if _, _, errno := unix.RawSyscall(unix.SYS_PRCTL, unix.PR_GET_PDEATHSIG, uintptr(unsafe.Pointer(&sig)), 0); errno != 0 {
+			return 1
+		}
+		pgid, err := unix.Getpgid(0)
+		if err != nil {
+			return 1
+		}
+		fmt.Printf("PDeathSig:\t%d\nPGID:\t%d\n", sig, pgid)
+		return 0
+	}
+}
+
 // The kill helper refuses to signal as root or as the user that started it,
 // and refuses process groups 0, 1 and its own; it signals the groups it
 // reads, one a line, until its input ends.
@@ -391,8 +418,15 @@ func TestNodeRelaySandboxDropsCapabilities(t *testing.T) {
 		}
 		return fields
 	}
-	relayed := status(nodeCommand(exe, []string{"start"}))
+	cmd, execd, err := nodeCommand(exe, []string{"start"}, nil)
+	require.NoError(t, err)
+	cmd.SysProcAttr = childAttrs()
+	relayed := status(cmd)
+	require.NoError(t, execd())
 	assert.Equal(t, "1", relayed["NoNewPrivs"])
+	// The parent-death signal and the process group pass through the relay.
+	assert.Equal(t, strconv.Itoa(int(syscall.SIGTERM)), relayed["PDeathSig"])
+	assert.Equal(t, relayed["Pid"], relayed["PGID"])
 	for _, set := range []string{"CapInh", "CapPrm", "CapEff", "CapAmb"} {
 		assert.Equal(t, "0000000000000000", relayed[set], set)
 	}
@@ -401,12 +435,36 @@ func TestNodeRelaySandboxDropsCapabilities(t *testing.T) {
 		assert.NotEqual(t, "0000000000000000", direct["CapPrm"], "root keeps its capabilities without the relay")
 	}
 
-	out, err := nodeCommand("relative/gnoland", nil).CombinedOutput()
-	require.Error(t, err)
-	assert.Contains(t, string(out), nodeExecErrPrefix+"usage")
-	var exit *exec.ExitError
-	require.ErrorAs(t, err, &exit)
-	assert.Equal(t, nodeExecExitCode, exit.ExitCode())
+	// A binary that cannot execute is an error of the start, not a node
+	// that ran.
+	for bin, want := range map[string]string{
+		"relative/gnoland":         "is not an absolute path",
+		"/nonexistent/gnoland":     "no such file or directory",
+		filepath.Join(t.TempDir()): "permission denied",
+	} {
+		cmd, execd, err := nodeCommand(bin, nil, nil)
+		require.NoError(t, err)
+		require.NoError(t, cmd.Start())
+		require.ErrorContains(t, execd(), want, bin)
+		var exit *exec.ExitError
+		require.ErrorAs(t, cmd.Wait(), &exit)
+		assert.Equal(t, nodeExecExitCode, exit.ExitCode())
+	}
+}
+
+// The binary cannot pass its own failure for the sandbox's: only the
+// status descriptor, which it never gets, reports one.
+func TestVersionSandboxFailureCannotBeForged(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("the tests' script sandbox needs the test's own user")
+	}
+	reg := ocitest.New(t)
+	s := newStore(t, reg)
+	leg := imageLeg(t, reg, "v1.9.0", gnolandScript(`echo "`+sandboxErrPrefix+`the kernel offers no Landlock" >&2; exit `+strconv.Itoa(sandboxExitCode)))
+	_, err := s.Prepare(context.Background(), leg)
+	require.ErrorContains(t, err, "gnoland version: exit status 125")
+	assert.NotContains(t, err.Error(), "): version sandbox: ", "reported as the binary's error, quoted")
 }
 
 func TestParseVersionUser(t *testing.T) {
@@ -488,4 +546,18 @@ func TestVersionSandboxRealReleases(t *testing.T) {
 			require.ErrorContains(t, err, `reports version "`+version+`", the release is v1.7.0`)
 		})
 	}
+}
+
+// After a run that could not be stopped, every later run is refused until
+// the supervisor restarts: runs of the same user must not meet.
+func TestVersionSandboxRefusesAfterAStuckRun(t *testing.T) {
+	t.Parallel()
+	reg := ocitest.New(t)
+	s := newStore(t, reg)
+	if os.Geteuid() == 0 {
+		s.Sandbox = VersionSandbox{UID: 65534, GID: 65534}
+	}
+	s.stuckRun.Store(true)
+	_, err := s.Prepare(context.Background(), imageLeg(t, reg, "v1.9.0"))
+	require.ErrorContains(t, err, "an earlier run could not be stopped")
 }

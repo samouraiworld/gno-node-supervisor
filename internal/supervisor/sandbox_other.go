@@ -12,8 +12,18 @@ import (
 
 var errNoSandbox = errors.New("the version sandbox needs Linux")
 
-func (sb VersionSandbox) command(*os.File, bool) *exec.Cmd {
-	return exec.Command(sandboxSelf, sandboxArg)
+type statusPipe struct{}
+
+func (p *statusPipe) read() <-chan string {
+	c := make(chan string, 1)
+	c <- ""
+	return c
+}
+
+func (p *statusPipe) close() {}
+
+func (sb VersionSandbox) command(*os.File, bool) (*exec.Cmd, *statusPipe, error) {
+	return exec.Command(sandboxSelf, sandboxArg), &statusPipe{}, nil
 }
 
 type killer struct{}
@@ -22,7 +32,7 @@ func (sb VersionSandbox) startKiller(time.Duration) (*killer, error) { return ni
 
 func (k *killer) kill(int) error { return errNoSandbox }
 
-func (k *killer) close() {}
+func (k *killer) close() bool { return true }
 
 func killerLife(timeout time.Duration) time.Duration { return timeout }
 

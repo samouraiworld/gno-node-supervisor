@@ -25,10 +25,15 @@ func (sb VersionSandbox) sameUser() bool {
 }
 
 // command returns the helper's command, which runs bin version (or, for a
-// dry run, applies the sandbox and exits).
-func (sb VersionSandbox) command(bin *os.File, dryRun bool) *exec.Cmd {
+// dry run, applies the sandbox and exits), and the status pipe the helper
+// reports a failure on (descriptor 4, closed when the binary executes).
+func (sb VersionSandbox) command(bin *os.File, dryRun bool) (*exec.Cmd, *statusPipe, error) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
 	cmd := exec.Command(sandboxSelf, append([]string{sandboxArg}, sb.helperArgs(dryRun).encode()...)...)
-	cmd.ExtraFiles = []*os.File{bin}
+	cmd.ExtraFiles = []*os.File{bin, w}
 	cmd.Dir = "/"
 	// The helper's runtime, and gnoland's, start a thread per CPU: two
 	// keep the run far below the container's process limit.
@@ -38,7 +43,28 @@ func (sb VersionSandbox) command(bin *os.File, dryRun bool) *exec.Cmd {
 	// it).
 	cmd.SysProcAttr = sandboxAttrs()
 	sb.setCredential(cmd)
-	return cmd
+	return cmd, &statusPipe{r: r, w: w}, nil
+}
+
+// statusPipe carries the version helper's failure, if any.
+type statusPipe struct{ r, w *os.File }
+
+// read closes the write end (the helper holds its own copy), then returns
+// what the helper wrote, once it exited or executed the binary.
+func (p *statusPipe) read() <-chan string {
+	p.w.Close()
+	c := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(io.LimitReader(p.r, 1<<10))
+		p.r.Close()
+		c <- string(b)
+	}()
+	return c
+}
+
+func (p *statusPipe) close() {
+	p.w.Close()
+	p.r.Close()
 }
 
 func (sb VersionSandbox) setCredential(cmd *exec.Cmd) {
@@ -60,7 +86,9 @@ type killer struct {
 	cmd     *exec.Cmd // nil: the supervisor signals the group itself
 	in      *os.File  // the helper's input: one process group a line
 	replies chan string
+	done    chan struct{} // closed by close: the reader stops
 	exited  chan error
+	stderr  *cappedBuffer
 }
 
 // startKiller starts the kill helper when the run is another user's. The
@@ -96,19 +124,29 @@ func (sb VersionSandbox) startKiller(life time.Duration) (*killer, error) {
 		outR.Close()
 		return nil, fmt.Errorf("kill helper: %w", err)
 	}
-	k := &killer{cmd: cmd, in: inW, replies: make(chan string, 1), exited: make(chan error, 1)}
+	k := &killer{cmd: cmd, in: inW, replies: make(chan string, 1), done: make(chan struct{}), exited: make(chan error, 1), stderr: stderr}
 	go func() {
+		defer outR.Close()
 		defer close(k.replies)
 		sc := bufio.NewScanner(io.LimitReader(outR, 64<<10))
 		for sc.Scan() {
-			k.replies <- sc.Text()
+			select {
+			case k.replies <- sc.Text():
+			case <-k.done:
+				return
+			}
 		}
-		outR.Close()
 	}()
 	go func() { k.exited <- cmd.Wait() }()
-	if reply, err := k.reply(); err != nil || reply != killReady {
-		k.close()
-		return nil, fmt.Errorf("kill helper did not start: %q %w (%q)", reply, err, stderr.String())
+	reply, err := k.reply()
+	if err == nil && reply != killReady {
+		err = fmt.Errorf("replied %q", reply)
+	}
+	if err != nil {
+		if k.close() {
+			return nil, fmt.Errorf("kill helper did not start: %w (%q)", err, stderr.String())
+		}
+		return nil, fmt.Errorf("kill helper did not start: %w", err)
 	}
 	return k, nil
 }
@@ -140,6 +178,11 @@ func (k *killer) kill(pgid int) error {
 		}
 		return nil
 	}
+	// A reply that came after its request timed out is stale.
+	select {
+	case <-k.replies:
+	default:
+	}
 	if _, err := fmt.Fprintf(k.in, "%d\n", pgid); err != nil {
 		return fmt.Errorf("kill helper: %w", err)
 	}
@@ -155,15 +198,19 @@ func (k *killer) kill(pgid int) error {
 
 // close ends the kill helper: it exits when its input closes. The
 // supervisor may not be able to signal it (another user); a helper that
-// does not exit at once ends at its own deadline.
-func (k *killer) close() {
+// does not exit at once ends at its own deadline. It says whether the
+// helper exited (its error output is complete then).
+func (k *killer) close() bool {
 	if k.cmd == nil {
-		return
+		return true
 	}
 	k.in.Close()
+	close(k.done)
 	select {
 	case <-k.exited:
+		return true
 	case <-time.After(killHelperTimeout):
+		return false
 	}
 }
 

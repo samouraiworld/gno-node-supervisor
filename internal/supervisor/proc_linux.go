@@ -4,7 +4,12 @@ package supervisor
 
 import (
 	"errors"
+	"fmt"
+	"io"
+	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -30,8 +35,28 @@ func sandboxAttrs() *syscall.SysProcAttr {
 // then executes bin in its place (same process). A supervisor given
 // CAP_SETUID and CAP_SETGID for the version sandbox does not pass them to
 // gnoland: root would otherwise get its bounding set back on execve.
-func nodeCommand(bin string, args []string) *exec.Cmd {
-	return exec.Command(sandboxSelf, append([]string{nodeExecArg, bin}, args...)...)
+// files are passed as descriptors 3 on. Call started after cmd.Start,
+// whether it succeeded or not: it returns once gnoland executes, or the
+// relay's error, and releases the status pipe.
+func nodeCommand(bin string, args []string, files []*os.File) (cmd *exec.Cmd, started func() error, err error) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	fd := 3 + len(files)
+	cmd = exec.Command(sandboxSelf, append([]string{nodeExecArg, strconv.Itoa(fd), bin}, args...)...)
+	cmd.ExtraFiles = append(append([]*os.File{}, files...), w)
+	started = func() error {
+		// The relay holds the write end until execve closes it.
+		w.Close()
+		defer r.Close()
+		b, _ := io.ReadAll(io.LimitReader(r, 1<<10))
+		if len(b) > 0 {
+			return fmt.Errorf("node relay: %s", strings.TrimSpace(strings.TrimPrefix(string(b), nodeExecErrPrefix)))
+		}
+		return nil
+	}
+	return cmd, started, nil
 }
 
 // waitExited returns once the process pid has exited, without reaping it:

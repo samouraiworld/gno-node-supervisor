@@ -3,6 +3,7 @@
 package supervisor
 
 import (
+	"os"
 	"os/exec"
 	"syscall"
 )
@@ -18,7 +19,11 @@ func sandboxAttrs() *syscall.SysProcAttr {
 }
 
 // nodeCommand runs gnoland directly: the node relay is Linux only.
-func nodeCommand(bin string, args []string) *exec.Cmd { return exec.Command(bin, args...) }
+func nodeCommand(bin string, args []string, files []*os.File) (*exec.Cmd, func() error, error) {
+	cmd := exec.Command(bin, args...)
+	cmd.ExtraFiles = files
+	return cmd, func() error { return nil }, nil
+}
 
 // waitExited: the version sandbox, which needs it, is Linux only.
 func waitExited(int) error { return nil }

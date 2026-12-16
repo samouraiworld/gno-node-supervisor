@@ -132,9 +132,10 @@ func TestPrepareConcurrently(t *testing.T) {
 	reg := ocitest.New(t)
 	leg := imageLeg(t, reg, "v1.0.0")
 	s := newStore(t, reg)
-	other := *s
+	other := newStore(t, reg)
+	other.Dir = s.Dir
 	errs := make(chan error, 2)
-	for _, st := range []*Store{s, &other} {
+	for _, st := range []*Store{s, other} {
 		go func() {
 			_, err := st.Prepare(context.Background(), leg)
 			errs <- err
