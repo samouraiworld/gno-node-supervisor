@@ -45,7 +45,18 @@ func newStore(t *testing.T, reg *ocitest.Registry) *Store {
 	c := oci.NewClient()
 	c.BaseURL = reg.URL
 	c.Backoff = time.Millisecond
-	return &Store{Dir: t.TempDir(), Platform: "linux/amd64", Client: c, Log: discard}
+	return &Store{Dir: t.TempDir(), Platform: "linux/amd64", Client: c, Log: discard, Sandbox: testSandbox()}
+}
+
+// testSandbox runs gnoland version as the test's own user (tests cannot
+// change user), without Landlock (the fake binaries are shell scripts),
+// and without a process limit (RLIMIT_NPROC counts every process of the
+// user). The seccomp filter and the other limits apply.
+func testSandbox() VersionSandbox {
+	return VersionSandbox{
+		UID: uint32(os.Getuid()), GID: uint32(os.Getgid()),
+		WithoutLandlock: true, MaxProcs: ^uint64(0), allowSameUser: true,
+	}
 }
 
 func TestPrepareCachesAndVerifies(t *testing.T) {
@@ -179,7 +190,7 @@ func TestPrepareChecksBinaryVersion(t *testing.T) {
 		"build metadata not semver":          {version: "v1.9.0", script: `echo "gnoland version: v1.9.0+not!semver"`, want: `reports version "v1.9.0+not!semver"`, cached: true},
 		"missing binary":                     {version: "v1.9.0", want: "no regular file /usr/bin/gnoland"},
 		"not an executable format":           {version: "v1.9.0", raw: "\x7fELF but not really", want: "exec format error"},
-		"empty environment and directory":    {version: "v1.9.0", script: `[ -z "$HOME$GNOROOT$USER" ] && [ -z "$(ls -A)" ] && echo "gnoland version: v1.9.0"`},
+		"empty environment, runs in /":       {version: "v1.9.0", script: `[ -z "$HOME$GNOROOT$USER" ] && [ "$(pwd)" = / ] && echo "gnoland version: v1.9.0"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -283,17 +294,17 @@ func TestPrepareCancelledBeforeVersion(t *testing.T) {
 func TestPrepareChecksTheCacheWithoutRunningIt(t *testing.T) {
 	t.Parallel()
 	reg := ocitest.New(t)
-	runs := filepath.Join(t.TempDir(), "runs")
-	leg := imageLeg(t, reg, "v1.9.0", gnolandScript(`echo run >> `+runs+`; echo "gnoland version: v1.9.0"`))
+	// One directory per run: the sandbox lets the binary write no byte
+	// into a file (RLIMIT_FSIZE 0).
+	runs := t.TempDir()
+	run := `mktemp -d -p ` + runs + ` >/dev/null; `
+	leg := imageLeg(t, reg, "v1.9.0", gnolandScript(run+`echo "gnoland version: v1.9.0"`))
 	s := newStore(t, reg)
 	ctx := context.Background()
 	countRuns := func() int {
-		b, err := os.ReadFile(runs)
-		if errors.Is(err, os.ErrNotExist) {
-			return 0
-		}
+		entries, err := os.ReadDir(runs)
 		require.NoError(t, err)
-		return strings.Count(string(b), "run\n")
+		return len(entries)
 	}
 
 	art, err := s.Prepare(ctx, leg)
@@ -304,7 +315,7 @@ func TestPrepareChecksTheCacheWithoutRunningIt(t *testing.T) {
 	assert.Equal(t, 1, countRuns(), "a cache hit does not run the binary")
 
 	// A tag that points at the same digest for another release is refused.
-	other := imageLeg(t, reg, "v1.8.1", gnolandScript(`echo run >> `+runs+`; echo "gnoland version: v1.9.0"`))
+	other := imageLeg(t, reg, "v1.8.1", gnolandScript(run+`echo "gnoland version: v1.9.0"`))
 	require.Equal(t, *leg.Entry.Image.Digest, *other.Entry.Image.Digest)
 	_, err = s.Prepare(ctx, other)
 	require.ErrorContains(t, err, `reports version "v1.9.0", the release is v1.8.1`)
@@ -395,4 +406,67 @@ func TestPrepareSignedLeg(t *testing.T) {
 	s.Verify = nil
 	_, err = s.Prepare(ctx, fetched)
 	require.ErrorContains(t, err, "no signature verifier")
+}
+
+// A run that changes the release tree it is checked against is refused,
+// and nothing is cached. (Without Landlock, as the test's own user, the
+// fake can add and remove files in the tree; the sandbox's user and
+// Landlock prevent it in production, the hash proves it.)
+func TestPrepareRefusesATreeChangedByTheRun(t *testing.T) {
+	t.Parallel()
+	reg := ocitest.New(t)
+	for name, change := range map[string]string{
+		"file added":      `touch "$d/added"`,
+		"file removed":    `rm "$d/gnovm/stdlibs/std/std.gno"`,
+		"directory added": `mkdir "$d/gnovm/added"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newStore(t, reg)
+			script := `for d in ` + s.Dir + `/.pull-*/rootfs/gnoroot; do ` + change + `; done; echo "gnoland version: v1.9.0"`
+			leg := imageLeg(t, reg, "v1.9.0", gnolandScript(script),
+				ocitest.File{Name: "gnoroot/gnovm/stdlibs/std/std.gno", Body: "package std"})
+			_, err := s.Prepare(context.Background(), leg)
+			require.ErrorContains(t, err, "the release's files changed while gnoland version ran")
+			require.ErrorContains(t, err, "v1.9.0 (sha256:")
+			entries, err := os.ReadDir(s.Dir)
+			require.NoError(t, err)
+			for _, e := range entries {
+				assert.True(t, strings.HasSuffix(e.Name(), ".lock"), "nothing cached: %s", e.Name())
+			}
+		})
+	}
+}
+
+// Prepare removes the working directories earlier supervisors left in the
+// cache (.version-*), and nothing else: not other entries, not what a
+// .version-* symbolic link points to.
+func TestPrepareRemovesLeftoverVersionDirs(t *testing.T) {
+	t.Parallel()
+	reg := ocitest.New(t)
+	s := newStore(t, reg)
+	outside := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "keep"), []byte("x"), 0o600))
+	mk := func(name string) string {
+		p := filepath.Join(s.Dir, name)
+		require.NoError(t, os.MkdirAll(p, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(p, "f"), []byte("x"), 0o600))
+		return p
+	}
+	require.NoError(t, os.MkdirAll(s.Dir, 0o700))
+	leftovers := []string{mk(".version-123"), mk(".version-abc"), filepath.Join(s.Dir, ".version-file"), filepath.Join(s.Dir, ".version-link")}
+	require.NoError(t, os.WriteFile(leftovers[2], nil, 0o600))
+	require.NoError(t, os.Symlink(outside, leftovers[3]))
+	kept := []string{mk(".pull-1"), mk("version-1"), mk("x.version-1"), filepath.Join(outside, "keep")}
+
+	_, err := s.Prepare(context.Background(), imageLeg(t, reg, "v1.9.0"))
+	require.NoError(t, err)
+	for _, p := range leftovers {
+		_, err := os.Lstat(p)
+		assert.ErrorIs(t, err, os.ErrNotExist, p)
+	}
+	for _, p := range kept {
+		_, err := os.Lstat(p)
+		assert.NoError(t, err, p)
+	}
 }

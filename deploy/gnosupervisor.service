@@ -28,6 +28,7 @@ ExecStart=/usr/local/bin/gnosupervisor run \
     --data-dir /var/lib/gnoland \
     --cache-dir /var/cache/gnosupervisor \
     --log-format json \
+    --version-check-same-user \
     -- --log-level info
 EnvironmentFile=-/etc/gnosupervisor/env
 Restart=on-failure
@@ -43,6 +44,9 @@ ProtectHome=true
 ReadWritePaths=/var/lib/gnoland /var/cache/gnosupervisor
 PrivateTmp=true
 PrivateDevices=true
+# No capability: the release check runs a release's binary before any switch
+# as this user (--version-check-same-user), under Landlock (required) and a
+# seccomp filter.
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 UMask=0077

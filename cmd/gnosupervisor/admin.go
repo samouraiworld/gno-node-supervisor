@@ -194,6 +194,7 @@ backups.`,
 
 type initCfg struct {
 	dataDirCfg
+	versionCheck              versionCheckCfg
 	ledger, genesis, cacheDir string
 	platform, registry        string
 	policy, version           string
@@ -201,6 +202,7 @@ type initCfg struct {
 
 func (c *initCfg) RegisterFlags(fs *flag.FlagSet) {
 	c.dataDirCfg.RegisterFlags(fs)
+	c.versionCheck.RegisterFlags(fs)
 	fs.StringVar(&c.ledger, "ledger", "", "path to the chain's upgrades.json (required)")
 	fs.StringVar(&c.genesis, "genesis", "genesis.json", "genesis file the ledger records")
 	fs.StringVar(&c.cacheDir, "cache-dir", "gnosupervisor-cache", "where release images are extracted")
@@ -243,6 +245,10 @@ func execInit(ctx context.Context, c *initCfg, io commands.IO) error {
 	}
 	if !platformRE.MatchString(c.platform) {
 		return fmt.Errorf("--platform %q is not os/arch", c.platform)
+	}
+	sandbox, err := c.versionCheck.sandbox()
+	if err != nil {
+		return err
 	}
 	dataDir, err := filepath.Abs(c.dataDir)
 	if err != nil {
@@ -302,7 +308,7 @@ func execInit(ctx context.Context, c *initCfg, io commands.IO) error {
 			return err
 		}
 		sw := supervisor.Switch{Height: h, From: leg.Version, Version: version, Image: verifier.Policy.Repository, Digest: digest, At: time.Now().UTC(), Init: true}
-		store := &supervisor.Store{Dir: cacheDir, Platform: c.platform, Client: client, Log: log, Verify: verifier.Verify}
+		store := &supervisor.Store{Dir: cacheDir, Platform: c.platform, Client: client, Log: log, Verify: verifier.Verify, Sandbox: sandbox}
 		l := supervisor.ReleaseLeg(sw)
 		l.Bundle = bundle
 		if _, err := store.Prepare(ctx, l); err != nil {

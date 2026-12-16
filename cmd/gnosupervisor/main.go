@@ -21,6 +21,10 @@ import (
 const ExitStopped = 3
 
 func main() {
+	// Before anything else: the supervisor runs itself as the sandbox of
+	// the release check (see internal/supervisor/sandbox.go).
+	supervisor.RunSandboxHelper()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

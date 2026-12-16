@@ -97,7 +97,7 @@ func TestRealChainReplay(t *testing.T) {
 	cfg := Config{
 		Plan:        plan,
 		Node:        node,
-		Artifacts:   &Store{Dir: t.TempDir(), Platform: "linux/amd64", Client: client, Log: slogTo(logs)},
+		Artifacts:   &Store{Dir: t.TempDir(), Platform: "linux/amd64", Client: client, Log: slogTo(logs), Sandbox: testSandbox()},
 		DataDir:     dataDir,
 		Genesis:     env["GENESIS"],
 		ExtraArgs:   []string{"--skip-genesis-sig-verification", "--log-level", "info"},
