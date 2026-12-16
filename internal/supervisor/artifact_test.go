@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -132,9 +133,10 @@ func TestPrepareConcurrently(t *testing.T) {
 	reg := ocitest.New(t)
 	leg := imageLeg(t, reg, "v1.0.0")
 	s := newStore(t, reg)
-	other := *s
+	other := newStore(t, reg)
+	other.Dir = s.Dir
 	errs := make(chan error, 2)
-	for _, st := range []*Store{s, &other} {
+	for _, st := range []*Store{s, other} {
 		go func() {
 			_, err := st.Prepare(context.Background(), leg)
 			errs <- err
@@ -183,7 +185,8 @@ func TestPrepareChecksBinaryVersion(t *testing.T) {
 		"unknown subcommand":                 {version: "v1.9.0", script: `echo "flag provided but not defined" >&2; exit 1`, want: "exit status 1"},
 		"timeout":                            {version: "v1.9.0", script: `sleep 30; echo "gnoland version: v1.9.0"`, want: "did not finish within 300ms", short: true},
 		"timeout with a child holding pipes": {version: "v1.9.0", script: `sleep 30 & sleep 30`, want: "did not finish within 300ms", short: true},
-		"exit with a child holding pipes":    {version: "v1.9.0", script: `sleep 30 & echo "gnoland version: v1.9.0"`, want: "WaitDelay"},
+		// The group is killed once the leader exits: the pipes close.
+		"exit with a child holding pipes":    {version: "v1.9.0", script: `sleep 30 & echo "gnoland version: v1.9.0"`},
 		"output too large":                   {version: "v1.9.0", script: `echo "gnoland version: v1.9.0"; head -c 10000 /dev/zero`, want: "printed more than 4096 bytes"},
 		"endless output, stopped at the cap": {version: "v1.9.0", script: `yes`, want: "printed more than 4096 bytes"},
 		"stderr quoted, bounded":             {version: "v1.9.0", script: `yes x | head -c 1000 >&2; exit 1`, want: `(stderr: "x\nx\n`},
@@ -321,26 +324,40 @@ func TestPrepareChecksTheCacheWithoutRunningIt(t *testing.T) {
 	require.ErrorContains(t, err, `reports version "v1.9.0", the release is v1.8.1`)
 	assert.Equal(t, 1, countRuns())
 
-	// A record written before the check: the binary runs once, and the
-	// record keeps what it printed.
+	// A record written before the sandboxed check (no version, or a version
+	// from a run as root, which could have rewritten the tree and the
+	// record): the artifact is pulled again and checked in the sandbox,
+	// once.
 	record := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(art.Binary)))), manifestFile)
-	var rec artifactRecord
-	b, err := os.ReadFile(record)
-	require.NoError(t, err)
-	require.NoError(t, json.Unmarshal(b, &rec))
+	readRecord := func() artifactRecord {
+		var rec artifactRecord
+		b, err := os.ReadFile(record)
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(b, &rec))
+		return rec
+	}
+	rec := readRecord()
 	assert.Equal(t, "v1.9.0", rec.BinaryVersion)
-	rec.BinaryVersion = ""
-	b, err = json.Marshal(rec)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(record, b, 0o644))
-	served := reg.Total.Load()
-	_, err = s.Prepare(ctx, other)
-	require.ErrorContains(t, err, `reports version "v1.9.0", the release is v1.8.1`)
-	assert.Equal(t, 2, countRuns())
-	_, err = s.Prepare(ctx, leg)
-	require.NoError(t, err)
-	assert.Equal(t, 2, countRuns())
-	assert.Equal(t, served, reg.Total.Load(), "no pull")
+	assert.True(t, rec.Sandboxed)
+	n := countRuns()
+	for _, old := range []artifactRecord{
+		{Version: rec.Version, Image: rec.Image, Digest: rec.Digest, Platform: rec.Platform, Tree: rec.Tree},
+		{Version: rec.Version, Image: rec.Image, Digest: rec.Digest, Platform: rec.Platform, Tree: rec.Tree, BinaryVersion: "v1.9.0"},
+	} {
+		b, err := json.Marshal(old)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(record, b, 0o644))
+		served := reg.Total.Load()
+		_, err = s.Prepare(ctx, leg)
+		require.NoError(t, err)
+		n++
+		assert.Equal(t, n, countRuns(), "the binary ran again")
+		assert.Greater(t, reg.Total.Load(), served, "pulled again")
+		assert.True(t, readRecord().Sandboxed)
+		_, err = s.Prepare(ctx, leg)
+		require.NoError(t, err)
+		assert.Equal(t, n, countRuns(), "once")
+	}
 }
 
 // A signed leg (source A) runs only with a signature bundle the verifier
@@ -469,4 +486,48 @@ func TestPrepareRemovesLeftoverVersionDirs(t *testing.T) {
 		_, err := os.Lstat(p)
 		assert.NoError(t, err, p)
 	}
+}
+
+// A cached artifact pulled again (here: one cached before the sandboxed
+// check) is replaced only once the new pull is complete: a failed pull
+// leaves it in place, refused all the same, and a later attempt succeeds.
+func TestPrepareReplacesOnlyAfterACompletePull(t *testing.T) {
+	t.Parallel()
+	reg := ocitest.New(t)
+	var broken atomic.Bool
+	reg.Tamper = func(path string, _ int, body []byte) []byte {
+		if broken.Load() && strings.Contains(path, "/blobs/") {
+			return append([]byte("x"), body...)
+		}
+		return body
+	}
+	leg := imageLeg(t, reg, "v1.9.0")
+	s := newStore(t, reg)
+	ctx := context.Background()
+	art, err := s.Prepare(ctx, leg)
+	require.NoError(t, err)
+	dir := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(art.Binary))))
+	record := filepath.Join(dir, manifestFile)
+	b, err := os.ReadFile(record)
+	require.NoError(t, err)
+	var rec artifactRecord
+	require.NoError(t, json.Unmarshal(b, &rec))
+	rec.Sandboxed = false
+	b, err = json.Marshal(rec)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(record, b, 0o644))
+
+	broken.Store(true)
+	_, err = s.Prepare(ctx, leg)
+	require.Error(t, err)
+	assert.FileExists(t, art.Binary, "the cached tree stays until a pull completes")
+	assert.FileExists(t, record)
+
+	broken.Store(false)
+	_, err = s.Prepare(ctx, leg)
+	require.NoError(t, err)
+	b, err = os.ReadFile(record)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(b, &rec))
+	assert.True(t, rec.Sandboxed)
 }

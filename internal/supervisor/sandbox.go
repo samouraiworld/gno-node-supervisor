@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // The supervisor runs gnoland version on a release it has not started yet,
@@ -22,30 +24,42 @@ import (
 // directory, the keys, the supervisor's environment or the network.
 //
 // The supervisor stops a run that outlives its timeout through a second
-// helper (os.Args[1] == sandboxKillArg), started as the same user, that
-// kills the run's process group: root without CAP_KILL cannot signal a
-// process of another user, and the run cannot leave its group.
+// helper (os.Args[1] == sandboxKillArg), started as the same user before
+// the run, that kills the run's process group on request: root without
+// CAP_KILL cannot signal a process of another user, and the run cannot
+// leave its group. Started first, the helper needs no new process when the
+// run has used up the user's process limit or the container's.
 //
 // A supervisor that cannot switch user (a container that runs it as a
 // non-root user: Docker gives such a user no capability) runs the binary
 // as its own user instead (VersionSandbox.SameUser). Landlock is then
 // required: the user owns the data directory.
+//
+// gnoland itself, the node, runs through a third helper (os.Args[1] ==
+// nodeExecArg, see nodeCommand), which gives it no capability.
 const (
-	sandboxArg       = "__gnosupervisor-version-sandbox"
-	sandboxKillArg   = "__gnosupervisor-version-kill"
-	sandboxExitCode  = 125
-	sandboxErrPrefix = "gnosupervisor version sandbox: "
-	sandboxSelf      = "/proc/self/exe"
+	sandboxArg        = "__gnosupervisor-version-sandbox"
+	sandboxStatusFD   = 4 // the version helper reports why it failed here
+	sandboxKillArg    = "__gnosupervisor-version-kill"
+	nodeExecArg       = "__gnosupervisor-node-exec"
+	sandboxExitCode   = 125
+	nodeExecExitCode  = 127
+	sandboxErrPrefix  = "gnosupervisor version sandbox: "
+	nodeExecErrPrefix = "gnosupervisor node relay: "
+	sandboxSelf       = "/proc/self/exe"
 )
 
 // Limits of the sandbox. gnoland version needs about 1 GiB of address
 // space (the Go runtime reserves it at start, v1.8.1 and v1.9.0 alike) and
-// a thread per CPU.
+// a few threads: GOMAXPROCS=2 keeps them to a handful whatever the CPUs.
+// The process limit stays far below a container's (512 in the Ansible
+// role), which the node shares.
 const (
-	DefaultVersionMaxProcs  = 512
+	DefaultVersionMaxProcs  = 64
 	DefaultVersionMaxMemory = 2 << 30
 	versionMaxFiles         = 64
 	versionMaxCPUSeconds    = 60
+	versionGoMaxProcs       = "GOMAXPROCS=2"
 )
 
 // VersionSandbox says how the sandbox runs gnoland version.
@@ -63,8 +77,9 @@ type VersionSandbox struct {
 	// read. Off, a kernel without Landlock refuses every release.
 	WithoutLandlock bool
 	// MaxProcs bounds the processes and threads of UID (RLIMIT_NPROC: it
-	// counts every task of that user; the binary itself may start threads,
-	// not processes). Zero means DefaultVersionMaxProcs. Not with SameUser.
+	// counts every task of that user on the host, the kill helper's
+	// included; the binary itself may start threads, not processes). Zero
+	// means DefaultVersionMaxProcs. Not with SameUser.
 	MaxProcs uint64
 	// MaxMemory bounds the address space of the binary, in bytes
 	// (RLIMIT_AS). Zero means DefaultVersionMaxMemory.
@@ -100,6 +115,7 @@ type helperArgs struct {
 	procs    uint64 // 0: no RLIMIT_NPROC
 	mem      uint64
 	noFork   bool
+	scripts  bool // run a #! script too, not only an ELF executable (tests)
 	dryRun   bool // apply everything, then exit 0 instead of executing
 }
 
@@ -110,13 +126,13 @@ func (h helperArgs) encode() []string {
 		}
 		return "0"
 	}
-	return []string{b(h.landlock), strconv.FormatUint(h.procs, 10), strconv.FormatUint(h.mem, 10), b(h.noFork), b(h.dryRun)}
+	return []string{b(h.landlock), strconv.FormatUint(h.procs, 10), strconv.FormatUint(h.mem, 10), b(h.noFork), b(h.scripts), b(h.dryRun)}
 }
 
 func decodeHelperArgs(args []string) (helperArgs, error) {
 	var h helperArgs
-	if len(args) != 5 {
-		return h, errors.New("usage: <landlock> <max processes> <max address space> <no fork> <dry run>")
+	if len(args) != 6 {
+		return h, errors.New("usage: <landlock> <max processes> <max address space> <no fork> <scripts> <dry run>")
 	}
 	flag := func(s string) (bool, error) {
 		switch s {
@@ -140,16 +156,19 @@ func decodeHelperArgs(args []string) (helperArgs, error) {
 	if h.noFork, err = flag(args[3]); err != nil {
 		return h, err
 	}
-	if h.dryRun, err = flag(args[4]); err != nil {
+	if h.scripts, err = flag(args[4]); err != nil {
+		return h, err
+	}
+	if h.dryRun, err = flag(args[5]); err != nil {
 		return h, err
 	}
 	return h, nil
 }
 
 func (sb VersionSandbox) helperArgs(dryRun bool) helperArgs {
-	// gnoland version starts no process: none may (tests' shell scripts
-	// aside).
-	h := helperArgs{landlock: !sb.WithoutLandlock, procs: sb.MaxProcs, mem: sb.MaxMemory, noFork: !sb.allowSameUser, dryRun: dryRun}
+	// gnoland version starts no process: none may, and it is an ELF
+	// executable (tests' shell scripts aside).
+	h := helperArgs{landlock: !sb.WithoutLandlock, procs: sb.MaxProcs, mem: sb.MaxMemory, noFork: !sb.allowSameUser, scripts: sb.allowSameUser, dryRun: dryRun}
 	if h.procs == 0 {
 		h.procs = DefaultVersionMaxProcs
 	}
@@ -179,11 +198,33 @@ func ParseVersionUser(s string) (uid, gid uint32, err error) {
 	return uint32(u64), uint32(g64), nil
 }
 
+// isHelper says the process was started as one of the helpers.
+func isHelper() bool {
+	if len(os.Args) < 2 {
+		return false
+	}
+	switch os.Args[1] {
+	case sandboxArg, sandboxKillArg, nodeExecArg:
+		return true
+	}
+	return false
+}
+
+func init() {
+	// A helper keeps the main thread: the parent-death signal the
+	// supervisor set is the main thread's alone (a thread the runtime
+	// starts has none), and the helper executes gnoland from that thread.
+	// Locked in init, main runs on the main thread.
+	if isHelper() {
+		runtime.LockOSThread()
+	}
+}
+
 // RunSandboxHelper runs the version sandbox's helpers when the process was
 // started as one, and does not return then. Call it first in main (and in
 // TestMain), before anything else runs.
 func RunSandboxHelper() {
-	if len(os.Args) < 2 {
+	if !isHelper() {
 		return
 	}
 	switch os.Args[1] {
@@ -195,19 +236,42 @@ func RunSandboxHelper() {
 		if err == nil { // a dry run
 			os.Exit(0)
 		}
-		fmt.Fprintf(os.Stderr, "%s%v\n", sandboxErrPrefix, err)
+		// On the status descriptor, which the binary never gets: what it
+		// prints cannot pass for a sandbox failure.
+		msg := fmt.Sprintf("%s%v\n", sandboxErrPrefix, err)
+		if _, werr := os.NewFile(sandboxStatusFD, "status").WriteString(msg); werr != nil {
+			fmt.Fprint(os.Stderr, msg)
+		}
 		os.Exit(sandboxExitCode)
 	case sandboxKillArg:
 		// It runs as the sandbox's user: not dumpable, so the run cannot
-		// reach its memory through /proc.
+		// reach its memory or its descriptors through /proc.
 		if err := setNotDumpable(); err != nil {
 			fmt.Fprintf(os.Stderr, "%s%v\n", sandboxErrPrefix, err)
 			os.Exit(sandboxExitCode)
 		}
-		if err := sandboxKill(os.Args[2:]); err != nil {
+		parent, life, err := parseKillArgs(os.Args[2:])
+		if err == nil {
+			// A helper the supervisor cannot signal (another user) ends
+			// on its own.
+			time.AfterFunc(life, func() { os.Exit(0) })
+			err = sandboxKill(parent, os.Stdin, os.Stdout)
+		}
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s%v\n", sandboxErrPrefix, err)
 			os.Exit(sandboxExitCode)
 		}
 		os.Exit(0)
+	case nodeExecArg:
+		// It returns only on failure, which it reports on the status
+		// descriptor (see nodeCommand).
+		status, err := nodeExec(os.Args[2:])
+		msg := fmt.Sprintf("%s%v\n", nodeExecErrPrefix, err)
+		if status == nil {
+			fmt.Fprint(os.Stderr, msg)
+		} else if _, werr := status.WriteString(msg); werr != nil {
+			fmt.Fprint(os.Stderr, msg)
+		}
+		os.Exit(nodeExecExitCode)
 	}
 }

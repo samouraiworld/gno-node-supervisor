@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"time"
 	"unsafe"
 
@@ -34,6 +37,12 @@ func sandboxExec(h helperArgs) error {
 		return errors.New("refusing to run gnoland version as root")
 	}
 
+	// The supervisor started it as the leader of its own process group,
+	// which the supervisor kills at the timeout.
+	if pgid, err := unix.Getpgid(0); err != nil || pgid != unix.Getpid() {
+		return fmt.Errorf("not the leader of its own process group (%d, %w)", pgid, err)
+	}
+
 	var st unix.Stat_t
 	if err := unix.Fstat(sandboxBinFD, &st); err != nil {
 		return fmt.Errorf("descriptor %d: %w", sandboxBinFD, err)
@@ -42,14 +51,20 @@ func sandboxExec(h helperArgs) error {
 		return fmt.Errorf("descriptor %d is not a regular file", sandboxBinFD)
 	}
 	// No descriptor but the output and the binary reaches the binary.
-	if err := unix.CloseRange(sandboxBinFD+1, math.MaxUint32, unix.CLOSE_RANGE_CLOEXEC); err != nil &&
-		!errors.Is(err, unix.ENOSYS) && !errors.Is(err, unix.EINVAL) {
-		return fmt.Errorf("close_range: %w", err)
+	if err := closeOnExecFrom(sandboxBinFD + 1); err != nil {
+		return err
 	}
-	// The binary does not keep its own descriptor, unless it is a script:
-	// the kernel hands an interpreter the script as /dev/fd/3.
-	head := make([]byte, 2)
-	if n, _ := unix.Pread(sandboxBinFD, head, 0); n != 2 || string(head) != "#!" {
+	// gnoland is an ELF executable. The tests' scripts keep their own
+	// descriptor: the kernel hands an interpreter the script as /dev/fd/3.
+	head := make([]byte, 4)
+	n, _ := unix.Pread(sandboxBinFD, head, 0)
+	switch {
+	case n == 4 && string(head) == "\x7fELF":
+	case h.scripts && n >= 2 && string(head[:2]) == "#!":
+	default:
+		return fmt.Errorf("the binary is not an ELF executable (it starts with %q)", head[:max(n, 0)])
+	}
+	if string(head) == "\x7fELF" {
 		if _, err := unix.FcntlInt(sandboxBinFD, unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
 			return fmt.Errorf("fcntl: %w", err)
 		}
@@ -59,7 +74,7 @@ func sandboxExec(h helperArgs) error {
 	if err != nil {
 		return fmt.Errorf("seccomp: %w", err)
 	}
-	exec, err := prepareExecveat(sandboxBinFD, []string{"gnoland", "version"})
+	exec, err := prepareExecveat(sandboxBinFD, []string{"gnoland", "version"}, []string{versionGoMaxProcs})
 	if err != nil {
 		return err
 	}
@@ -101,9 +116,8 @@ func sandboxExec(h helperArgs) error {
 }
 
 // prepareExecveat returns a function that executes the file open on fd,
-// with argv and an empty environment. Everything it needs is allocated
-// here.
-func prepareExecveat(fd int, argv []string) (func() error, error) {
+// with argv and env. Everything it needs is allocated here.
+func prepareExecveat(fd int, argv, env []string) (func() error, error) {
 	empty, err := unix.BytePtrFromString("")
 	if err != nil {
 		return nil, err
@@ -114,12 +128,82 @@ func prepareExecveat(fd int, argv []string) (func() error, error) {
 			return nil, err
 		}
 	}
-	envp := []*byte{nil}
+	envp := make([]*byte, len(env)+1)
+	for i, e := range env {
+		if envp[i], err = unix.BytePtrFromString(e); err != nil {
+			return nil, err
+		}
+	}
 	return func() error {
 		_, _, errno := unix.RawSyscall6(unix.SYS_EXECVEAT, uintptr(fd), uintptr(unsafe.Pointer(empty)),
 			uintptr(unsafe.Pointer(&argvp[0])), uintptr(unsafe.Pointer(&envp[0])), unix.AT_EMPTY_PATH, 0)
 		return errno
 	}, nil
+}
+
+// closeOnExecFrom marks every descriptor from first on close-on-exec:
+// close_range, or, on a kernel older than 5.11, each descriptor
+// /proc/self/fd lists.
+func closeOnExecFrom(first int) error {
+	err := unix.CloseRange(uint(first), math.MaxUint32, unix.CLOSE_RANGE_CLOEXEC)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, unix.ENOSYS) && !errors.Is(err, unix.EINVAL) {
+		return fmt.Errorf("close_range: %w", err)
+	}
+	return closeOnExecListed(first)
+}
+
+func closeOnExecListed(first int) error {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return fmt.Errorf("no close_range, and cannot list the descriptors: %w", err)
+	}
+	for _, e := range entries {
+		fd, err := strconv.Atoi(e.Name())
+		if err != nil || fd < first {
+			continue
+		}
+		// The directory's own descriptor is closed by now: EBADF.
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC); err != nil && !errors.Is(err, unix.EBADF) {
+			return fmt.Errorf("fcntl %d: %w", fd, err)
+		}
+	}
+	return nil
+}
+
+// nodeExec is the node relay (see nodeCommand): it sets no_new_privs and
+// drops every capability, then executes args[1] with args[1:], in its
+// place. args[0] is the status descriptor, closed by a successful execve,
+// which nodeExec returns for the caller to report a failure on. With
+// no_new_privs, execve gives a process no capability it does not have:
+// root would otherwise get its bounding set back, which a container can
+// only shrink with CAP_SETPCAP. Both apply to the calling thread (the main
+// thread, locked in init), which executes gnoland.
+func nodeExec(args []string) (*os.File, error) {
+	if len(args) < 2 {
+		return nil, errors.New("usage: <status descriptor> <absolute path of gnoland> [arguments]")
+	}
+	fd, err := strconv.Atoi(args[0])
+	if err != nil || fd <= 2 {
+		return nil, fmt.Errorf("bad status descriptor %q", args[0])
+	}
+	if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
+		return nil, fmt.Errorf("status descriptor: %w", err)
+	}
+	status := os.NewFile(uintptr(fd), "status")
+	if !filepath.IsAbs(args[1]) {
+		return status, fmt.Errorf("%q is not an absolute path", args[1])
+	}
+	runtime.LockOSThread()
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		return status, fmt.Errorf("no_new_privs: %w", err)
+	}
+	if err := dropCapabilities(); err != nil {
+		return status, err
+	}
+	return status, unix.Exec(args[1], args[1:], os.Environ())
 }
 
 // setNotDumpable keeps other processes of the user from tracing the
@@ -182,13 +266,13 @@ func setLimits(procs, mem uint64) error {
 			// more: a race-enabled test build runs without this limit.
 			continue
 		}
-		// A limit only goes down: one above the inherited hard limit keeps
-		// that.
+		// A limit only goes down: one above an inherited limit, soft or
+		// hard, keeps that.
 		var cur unix.Rlimit
 		if err := unix.Getrlimit(l.resource, &cur); err != nil {
 			return fmt.Errorf("%s: %w", l.name, err)
 		}
-		v := min(l.value, cur.Max)
+		v := min(l.value, cur.Cur, cur.Max)
 		if err := unix.Setrlimit(l.resource, &unix.Rlimit{Cur: v, Max: v}); err != nil {
 			return fmt.Errorf("%s: %w", l.name, err)
 		}
@@ -267,19 +351,24 @@ func installSeccomp(prog []unix.SockFilter) error {
 
 // seccompDenied are refused, with EPERM, on every architecture the filter
 // supports (seccompDeniedArch adds the calls one architecture has):
-//   - sockets: no network (the binary shares the node's network namespace);
+//   - sockets: no network (the binary shares the node's network namespace),
+//     nor any use of a socket it would have inherited;
 //   - a new process group or session: the supervisor stops the run through
 //     its group;
 //   - another process's memory, file descriptors, scheduling, priority or
 //     signals through tkill or a pidfd (a process of the same user, the
 //     node's with --version-check-same-user, is otherwise in reach);
 //   - file metadata Landlock does not cover: mode, owner, times, extended
-//     attributes, truncation by path;
+//     attributes (setxattrat and removexattrat from Linux 6.13 too),
+//     truncation by path;
 //   - System V and POSIX IPC, whose memory outlives the run;
 //   - user, group and capability changes, namespaces, io_uring, BPF,
 //     keyrings.
 var seccompDenied = []uint32{
-	unix.SYS_SOCKET, unix.SYS_SOCKETPAIR,
+	unix.SYS_SOCKET, unix.SYS_SOCKETPAIR, unix.SYS_CONNECT, unix.SYS_BIND, unix.SYS_LISTEN,
+	unix.SYS_ACCEPT, unix.SYS_ACCEPT4, unix.SYS_SENDTO, unix.SYS_SENDMSG, unix.SYS_SENDMMSG,
+	unix.SYS_RECVFROM, unix.SYS_RECVMSG, unix.SYS_RECVMMSG, unix.SYS_SHUTDOWN,
+	unix.SYS_GETSOCKOPT, unix.SYS_SETSOCKOPT, unix.SYS_GETSOCKNAME, unix.SYS_GETPEERNAME,
 	unix.SYS_SETSID, unix.SYS_SETPGID,
 	unix.SYS_PTRACE, unix.SYS_PROCESS_VM_READV, unix.SYS_PROCESS_VM_WRITEV,
 	unix.SYS_PIDFD_OPEN, unix.SYS_PIDFD_GETFD, unix.SYS_PIDFD_SEND_SIGNAL, unix.SYS_TKILL,
@@ -291,6 +380,7 @@ var seccompDenied = []uint32{
 	unix.SYS_UTIMENSAT, unix.SYS_TRUNCATE,
 	unix.SYS_SETXATTR, unix.SYS_LSETXATTR, unix.SYS_FSETXATTR,
 	unix.SYS_REMOVEXATTR, unix.SYS_LREMOVEXATTR, unix.SYS_FREMOVEXATTR,
+	unix.SYS_SETXATTRAT, unix.SYS_REMOVEXATTRAT,
 	unix.SYS_SHMGET, unix.SYS_SHMAT, unix.SYS_SHMCTL, unix.SYS_MSGGET, unix.SYS_MSGSND,
 	unix.SYS_MSGRCV, unix.SYS_MSGCTL, unix.SYS_SEMGET, unix.SYS_SEMOP, unix.SYS_SEMTIMEDOP,
 	unix.SYS_SEMCTL, unix.SYS_MQ_OPEN, unix.SYS_MQ_UNLINK,
@@ -315,9 +405,9 @@ const cloneNamespaces = unix.CLONE_NEWNS | unix.CLONE_NEWUSER | unix.CLONE_NEWNE
 	unix.CLONE_NEWIPC | unix.CLONE_NEWUTS | unix.CLONE_NEWCGROUP
 
 // seccompProgram builds the filter for the running architecture. Besides
-// seccompDenied, it refuses clone with a namespace flag (clone3, whose flags
-// it cannot read, with ENOSYS: the Go runtime and C libraries fall back to
-// clone), a signal to any process but pid, the run itself (kill: also its
+// seccompDenied, it refuses clone with a namespace flag or any of the high
+// 32 flag bits (clone3, whose flags it cannot read, with ENOSYS: the Go
+// runtime and C libraries fall back to clone), a signal to any process but pid, the run itself (kill: also its
 // own group, 0 or -pid), prlimit64 on another process, PR_SET_PDEATHSIG,
 // and fcntlDenied and ioctlDenied. With noFork, clone must create a thread, not a process. It
 // kills the process on a call from another architecture's ABI.
@@ -327,10 +417,11 @@ func seccompProgram(pid int, noFork bool) ([]unix.SockFilter, error) {
 		return nil, err
 	}
 	const (
-		offNr   = 0
-		offArch = 4
-		offArg0 = 16 // low 32 bits of args[0], little-endian
-		offArg1 = 24 // low 32 bits of args[1]
+		offNr     = 0
+		offArch   = 4
+		offArg0   = 16 // low 32 bits of args[0], little-endian
+		offArg0Hi = 20
+		offArg1   = 24 // low 32 bits of args[1]
 	)
 	self := uint32(pid)
 	var p bpf
@@ -380,6 +471,8 @@ func seccompProgram(pid int, noFork bool) ([]unix.SockFilter, error) {
 	p.ret(unix.SECCOMP_RET_ALLOW)
 
 	p.label("clone")
+	p.load(offArg0Hi)
+	p.jeq(0, "", "deny")
 	p.load(offArg0)
 	p.jset(cloneNamespaces, "deny", "")
 	if noFork {

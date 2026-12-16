@@ -359,6 +359,9 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 	} else {
 		log.Info("release check sandbox ready", "same_user", sandbox.SameUser, "uid", sandbox.UID, "gid", sandbox.GID, "landlock", !sandbox.WithoutLandlock)
 	}
+	if !sandbox.SameUser && (sandbox.UID == sharedNobody || sandbox.GID == sharedNobody) {
+		log.Warn("the release check runs as nobody, which other processes on the host may share: set --version-check-user to a uid and gid of its own", "uid", sandbox.UID, "gid", sandbox.GID)
+	}
 
 	return supervisor.Run(ctx, supervisor.Config{
 		Plan:        plan,

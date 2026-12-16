@@ -3,7 +3,7 @@
 # deployments (cap_drop ALL, no-new-privileges, read-only root fs):
 #
 #   1. as root with CAP_SETUID and CAP_SETGID only, like the gnosupervisor
-#      Ansible role: the sandbox switches to 65534:65534 and stops a run
+#      Ansible role: the sandbox switches to another user and stops a run
 #      through the kill helper;
 #   2. as uid 65532 with no capability, like deploy/compose.yml: the sandbox
 #      runs the binary as that user (--version-check-same-user).
@@ -49,4 +49,4 @@ run() {
 echo "== as root, CAP_SETUID and CAP_SETGID"
 run --user 0:0 --cap-add SETUID --cap-add SETGID "$IMAGE" -test.v -test.count=1 -test.run 'Sandbox'
 echo "== as uid 65532, no capability"
-run --user 65532:65532 "$IMAGE" -test.v -test.count=1 -test.run 'TestVersionSandboxSameUser|TestCheckVersionSandbox|TestVersionSandboxRealReleases'
+run --user 65532:65532 "$IMAGE" -test.v -test.count=1 -test.run 'TestVersionSandboxSameUser|TestCheckVersionSandbox|TestVersionSandboxRealReleases|TestVersionHelperRefuses|TestNodeRelay'

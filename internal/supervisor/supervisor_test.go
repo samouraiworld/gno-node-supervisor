@@ -33,6 +33,7 @@ import (
 // wrong app hash would.
 const (
 	fakeEnv      = "GNOSUPERVISOR_FAKE_GNOLAND"
+	statusEnv    = "GNOSUPERVISOR_TEST_STATUS"
 	fakeChainEnv = "GNOSUPERVISOR_FAKE_CHAIN"
 )
 
@@ -70,8 +71,17 @@ type fakeRange struct {
 	Versions []string
 }
 
+// printStatus prints what TestNodeRelaySandboxDropsCapabilities checks
+// (sandbox_test.go, Linux only).
+var printStatus func() int
+
 func TestMain(m *testing.M) {
 	RunSandboxHelper()
+	if os.Getenv(statusEnv) == "1" && printStatus != nil {
+		// TestNodeRelaySandboxDropsCapabilities: what the node would run
+		// with.
+		os.Exit(printStatus())
+	}
 	if os.Getenv(fakeEnv) == "1" {
 		os.Exit(fakeGnoland(os.Args[1:]))
 	}

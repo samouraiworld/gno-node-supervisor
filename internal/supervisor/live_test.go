@@ -80,6 +80,11 @@ func newLiveHarness(t *testing.T, chain fakeChain) (*harness, *fakeReleases) {
 	h.cfg.PollInterval = 5 * time.Millisecond
 	h.cfg.StuckAfter = 50 * time.Millisecond
 	h.cfg.HaltConfirmAfter = 50 * time.Millisecond
+	if raceBuild {
+		// gnoland starts through the node relay: two race-enabled test
+		// binaries start before the fake node refuses a start at the halt.
+		h.cfg.HaltConfirmAfter = 500 * time.Millisecond
+	}
 	h.cfg.SwitchWaitAlert = time.Hour
 	return h, rel
 }
