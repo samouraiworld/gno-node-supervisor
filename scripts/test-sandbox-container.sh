@@ -49,4 +49,4 @@ run() {
 echo "== as root, CAP_SETUID and CAP_SETGID"
 run --user 0:0 --cap-add SETUID --cap-add SETGID "$IMAGE" -test.v -test.count=1 -test.run 'Sandbox'
 echo "== as uid 65532, no capability"
-run --user 65532:65532 "$IMAGE" -test.v -test.count=1 -test.run 'TestVersionSandboxSameUser|TestCheckVersionSandbox|TestVersionSandboxRealReleases'
+run --user 65532:65532 "$IMAGE" -test.v -test.count=1 -test.run 'TestVersionSandboxSameUser|TestCheckVersionSandbox|TestVersionSandboxRealReleases|TestVersionHelperRefuses|TestNodeRelay'

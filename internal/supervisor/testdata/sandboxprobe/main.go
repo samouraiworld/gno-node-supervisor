@@ -58,6 +58,18 @@ func main() {
 		}
 		check(fmt.Sprintf("socket(%d) refused", family), errors.Is(err, syscall.EPERM), err)
 	}
+	// Nor any use of a socket it would have inherited: the filter refuses
+	// the call before the kernel looks at the descriptor.
+	for name, nr := range map[string]uintptr{
+		"connect": syscall.SYS_CONNECT, "bind": syscall.SYS_BIND, "listen": syscall.SYS_LISTEN,
+		"accept4": syscall.SYS_ACCEPT4, "sendto": syscall.SYS_SENDTO, "sendmsg": syscall.SYS_SENDMSG,
+		"recvfrom": syscall.SYS_RECVFROM, "recvmsg": syscall.SYS_RECVMSG,
+	} {
+		_, _, errno := syscall.RawSyscall6(nr, ^uintptr(0), 0, 0, 0, 0, 0)
+		check(name+" refused", errno == syscall.EPERM, errno)
+	}
+	// The environment is GOMAXPROCS=2 only.
+	check("environment", strings.Join(os.Environ(), " ") == "GOMAXPROCS=2", os.Environ())
 	// The run stays in its process group.
 	_, err := syscall.Setsid()
 	check("setsid refused", errors.Is(err, syscall.EPERM), err)
@@ -103,7 +115,7 @@ func main() {
 		limits["RLIMIT_NPROC"] = struct {
 			res  int
 			want uint64
-		}{6 /* RLIMIT_NPROC */, 512}
+		}{6 /* RLIMIT_NPROC */, 64}
 	}
 	for name, l := range limits {
 		var rl syscall.Rlimit
@@ -137,6 +149,16 @@ func main() {
 	check("PR_SET_PDEATHSIG refused", errno == syscall.EPERM, errno)
 	_, _, errno = syscall.RawSyscall6(syscall.SYS_MSGSND, 0, 0, 0, 0, 0, 0)
 	check("msgsnd refused", errno == syscall.EPERM, errno)
+	// setxattrat and removexattrat (Linux 6.13; the same number on amd64
+	// and arm64): refused by the filter, older kernel or not.
+	for name, nr := range map[string]uintptr{"setxattrat": 463, "removexattrat": 466} {
+		_, _, errno = syscall.RawSyscall6(nr, ^uintptr(0), 0, 0, 0, 0, 0)
+		check(name+" refused", errno == syscall.EPERM, errno)
+	}
+	// A clone flag in the high 32 bits: refused (CLONE_THREAD without
+	// CLONE_SIGHAND would be EINVAL past the filter).
+	_, _, errno = syscall.RawSyscall6(syscall.SYS_CLONE, 1<<32|syscall.CLONE_THREAD, 0, 0, 0, 0, 0)
+	check("clone high flags refused", errno == syscall.EPERM, errno)
 	err = syscall.Setuid(os.Getuid())
 	check("setuid refused", errors.Is(err, syscall.EPERM), err)
 	// No capability, the lowest priority.

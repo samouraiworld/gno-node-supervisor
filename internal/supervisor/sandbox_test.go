@@ -4,12 +4,13 @@ package supervisor
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -255,15 +256,157 @@ func TestVersionSandboxFailureRefusesTheRelease(t *testing.T) {
 }
 
 // The kill helper refuses to signal as root or as the user that started it,
-// and refuses process groups 0 and 1.
-func TestSandboxKillRefuses(t *testing.T) {
+// and refuses process groups 0, 1 and its own; it signals the groups it
+// reads, one a line, until its input ends.
+func TestSandboxKill(t *testing.T) {
 	t.Parallel()
-	require.ErrorContains(t, sandboxKill([]string{"1", "1000"}), "bad process group")
-	require.ErrorContains(t, sandboxKill([]string{"0", "1000"}), "bad process group")
-	require.ErrorContains(t, sandboxKill([]string{"-5", "1000"}), "bad process group")
-	require.ErrorContains(t, sandboxKill([]string{"12345", ""}), "bad uid")
-	require.ErrorContains(t, sandboxKill([]string{"12345", strconv.Itoa(os.Getuid())}), "refusing to signal")
-	require.ErrorContains(t, VersionSandbox{}.kill(1), "refusing to signal process group 1")
+	for _, args := range [][]string{{"1000"}, {"", "1000"}, {"1000", "0"}, {"1000", "x"}} {
+		_, _, err := parseKillArgs(args)
+		require.Error(t, err, args)
+	}
+	parent, life, err := parseKillArgs([]string{"1000", "1500"})
+	require.NoError(t, err)
+	assert.Equal(t, 1000, parent)
+	assert.Equal(t, 1500*time.Millisecond, life)
+	require.ErrorContains(t, sandboxKill(os.Getuid(), strings.NewReader(""), new(strings.Builder)), "refusing to signal")
+	if os.Getuid() == 0 {
+		t.Skip("the helper refuses root")
+	}
+
+	// A process group of the test's own user, to kill.
+	victim := exec.Command("sleep", "60")
+	victim.SysProcAttr = sandboxAttrs()
+	require.NoError(t, victim.Start())
+	t.Cleanup(func() { _ = victim.Process.Kill(); _ = victim.Wait() })
+
+	in := fmt.Sprintf("0\n1\n-5\nx\n%d\n%d\n", syscall.Getpgrp(), victim.Process.Pid)
+	var out strings.Builder
+	require.NoError(t, sandboxKill(os.Getuid()+1, strings.NewReader(in), &out))
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	require.Len(t, lines, 7, out.String())
+	assert.Equal(t, killReady, lines[0])
+	for _, l := range lines[1:6] {
+		assert.Contains(t, l, "bad process group")
+	}
+	assert.Equal(t, "ok", lines[6])
+	err = victim.Wait()
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit)
+	assert.Equal(t, syscall.SIGKILL, exit.Sys().(syscall.WaitStatus).Signal())
+
+	// The supervisor's side refuses the same groups.
+	k := &killer{}
+	require.ErrorContains(t, k.kill(1), "refusing to signal process group 1")
+	require.ErrorContains(t, k.kill(syscall.Getpgrp()), "refusing to signal process group")
+}
+
+// A run's leader stays unreaped once waitExited returns: its process group
+// number cannot be reused until cmd.Wait.
+func TestWaitExitedKeepsTheLeader(t *testing.T) {
+	t.Parallel()
+	cmd := exec.Command("true")
+	cmd.SysProcAttr = sandboxAttrs()
+	require.NoError(t, cmd.Start())
+	require.NoError(t, waitExited(cmd.Process.Pid))
+	// A zombie still holds its pid (and its group): signal 0 finds it.
+	require.NoError(t, syscall.Kill(-cmd.Process.Pid, 0))
+	require.NoError(t, cmd.Wait())
+	require.ErrorIs(t, syscall.Kill(-cmd.Process.Pid, 0), syscall.ESRCH)
+}
+
+// On a kernel without close_range, the helper marks every descriptor it
+// finds in /proc/self/fd close-on-exec.
+func TestCloseOnExecListed(t *testing.T) {
+	fd, err := syscall.Open("/dev/null", syscall.O_RDONLY, 0) // no O_CLOEXEC
+	require.NoError(t, err)
+	defer syscall.Close(fd)
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+	require.NoError(t, err)
+	require.Zero(t, flags&unix.FD_CLOEXEC)
+	require.NoError(t, closeOnExecListed(fd))
+	flags, err = unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+	require.NoError(t, err)
+	assert.NotZero(t, flags&unix.FD_CLOEXEC)
+}
+
+// helperRun runs the version helper on file with h, and returns its error
+// output.
+func helperRun(t *testing.T, file string, h helperArgs, attrs *syscall.SysProcAttr) (string, error) {
+	t.Helper()
+	f, err := os.Open(file)
+	require.NoError(t, err)
+	defer f.Close()
+	cmd := exec.Command(sandboxSelf, append([]string{sandboxArg}, h.encode()...)...)
+	cmd.ExtraFiles = []*os.File{f}
+	cmd.SysProcAttr = attrs
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// The helper runs an ELF executable only (a test's script aside), and only
+// as the leader of its own process group.
+func TestVersionHelperRefuses(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("the helper refuses root first")
+	}
+	script := filepath.Join(t.TempDir(), "gnoland")
+	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\necho 'gnoland version: v1.9.0'\n"), 0o755))
+	h := helperArgs{mem: DefaultVersionMaxMemory, noFork: true, dryRun: true}
+	if raceBuild {
+		h.mem = ^uint64(0)
+	}
+
+	out, err := helperRun(t, script, h, sandboxAttrs())
+	require.Error(t, err)
+	assert.Contains(t, out, `not an ELF executable (it starts with "#!/b")`)
+
+	_, err = helperRun(t, sandboxSelf, h, sandboxAttrs())
+	require.NoError(t, err, "an ELF executable passes")
+	h.scripts = true
+	_, err = helperRun(t, script, h, sandboxAttrs())
+	require.NoError(t, err, "a script passes in tests")
+
+	out, err = helperRun(t, sandboxSelf, h, nil)
+	require.Error(t, err)
+	assert.Contains(t, out, "not the leader of its own process group")
+}
+
+// gnoland, the node, runs with no_new_privs and no capability (the relay):
+// a supervisor given CAP_SETUID and CAP_SETGID, as root, does not pass them
+// on (scripts/test-sandbox-container.sh runs this as root).
+func TestNodeRelaySandboxDropsCapabilities(t *testing.T) {
+	t.Parallel()
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	status := func(cmd *exec.Cmd) map[string]string {
+		cmd.Env = append(os.Environ(), statusEnv+"=1")
+		out, err := cmd.Output()
+		require.NoError(t, err)
+		fields := map[string]string{}
+		for _, l := range strings.Split(string(out), "\n") {
+			if k, v, ok := strings.Cut(l, ":"); ok {
+				fields[k] = strings.TrimSpace(v)
+			}
+		}
+		return fields
+	}
+	relayed := status(nodeCommand(exe, []string{"start"}))
+	assert.Equal(t, "1", relayed["NoNewPrivs"])
+	for _, set := range []string{"CapInh", "CapPrm", "CapEff", "CapAmb"} {
+		assert.Equal(t, "0000000000000000", relayed[set], set)
+	}
+	if os.Geteuid() == 0 {
+		direct := status(exec.Command(exe, "start"))
+		assert.NotEqual(t, "0000000000000000", direct["CapPrm"], "root keeps its capabilities without the relay")
+	}
+
+	out, err := nodeCommand("relative/gnoland", nil).CombinedOutput()
+	require.Error(t, err)
+	assert.Contains(t, string(out), nodeExecErrPrefix+"usage")
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit)
+	assert.Equal(t, nodeExecExitCode, exit.ExitCode())
 }
 
 func TestParseVersionUser(t *testing.T) {

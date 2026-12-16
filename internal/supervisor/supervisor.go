@@ -607,7 +607,7 @@ func (c Config) runChild(ctx context.Context, l *live, leg Leg, art Artifact) (i
 		"--genesis", c.Genesis,
 		"--gnoroot-dir", art.GnoRoot,
 	}, c.ExtraArgs...)
-	cmd := exec.Command(art.Binary, args...)
+	cmd := nodeCommand(art.Binary, args)
 	cmd.Env = append(os.Environ(), "GNOROOT="+art.GnoRoot)
 	cmd.Stdout, cmd.Stderr = c.Stdout, c.Stderr
 	if c.LockFile != nil {

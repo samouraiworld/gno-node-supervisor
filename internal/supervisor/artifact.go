@@ -59,6 +59,10 @@ type artifactRecord struct {
 	Platform      string `json:"platform"`
 	Tree          string `json:"tree"`
 	BinaryVersion string `json:"binary_version,omitempty"`
+	// Sandboxed: the version check ran in the version sandbox. Earlier
+	// supervisors ran the binary as root, which could have rewritten the
+	// tree and this record alike: such an artifact is pulled again.
+	Sandboxed bool `json:"sandboxed,omitempty"`
 }
 
 // Store prepares artifacts into a cache directory.
@@ -124,18 +128,12 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 		GnoRoot: filepath.Join(final, "rootfs", imageGnoRoot),
 	}
 
-	switch rec, err := verifyArtifact(final, leg, s.Platform); {
+	rec, err := verifyArtifact(final, leg, s.Platform)
+	if err == nil && !rec.Sandboxed {
+		err = errors.New("cached before the sandboxed release check")
+	}
+	switch {
 	case err == nil:
-		if rec.BinaryVersion == "" {
-			// Cached before the supervisor ran the binary: run it now, and
-			// record what it printed.
-			if rec.BinaryVersion, err = s.checkedVersion(ctx, filepath.Join(final, "rootfs"), rec.Tree); err != nil {
-				return Artifact{}, fmt.Errorf("%s (%s): %w", leg.Version, digest, err)
-			}
-			if err := writeRecord(final, rec); err != nil {
-				return Artifact{}, err
-			}
-		}
 		// Different release tags can share a digest and its cached tree;
 		// the binary reports one version, so only that tag passes.
 		if err := checkBinaryVersion(rec.BinaryVersion, leg.Version); err != nil {
@@ -171,13 +169,14 @@ func (s *Store) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
 	if err != nil {
 		return Artifact{}, fmt.Errorf("%s (%s): %w", leg.Version, digest, err)
 	}
-	rec := artifactRecord{
+	rec = artifactRecord{
 		Version:       leg.Version,
 		Image:         leg.Entry.Image.Ref,
 		Digest:        digest,
 		Platform:      s.Platform,
 		Tree:          tree,
 		BinaryVersion: reported,
+		Sandboxed:     true,
 	}
 	if err := writeRecord(tmp, rec); err != nil {
 		return Artifact{}, err

@@ -183,7 +183,8 @@ func TestPrepareChecksBinaryVersion(t *testing.T) {
 		"unknown subcommand":                 {version: "v1.9.0", script: `echo "flag provided but not defined" >&2; exit 1`, want: "exit status 1"},
 		"timeout":                            {version: "v1.9.0", script: `sleep 30; echo "gnoland version: v1.9.0"`, want: "did not finish within 300ms", short: true},
 		"timeout with a child holding pipes": {version: "v1.9.0", script: `sleep 30 & sleep 30`, want: "did not finish within 300ms", short: true},
-		"exit with a child holding pipes":    {version: "v1.9.0", script: `sleep 30 & echo "gnoland version: v1.9.0"`, want: "WaitDelay"},
+		// The group is killed once the leader exits: the pipes close.
+		"exit with a child holding pipes":    {version: "v1.9.0", script: `sleep 30 & echo "gnoland version: v1.9.0"`},
 		"output too large":                   {version: "v1.9.0", script: `echo "gnoland version: v1.9.0"; head -c 10000 /dev/zero`, want: "printed more than 4096 bytes"},
 		"endless output, stopped at the cap": {version: "v1.9.0", script: `yes`, want: "printed more than 4096 bytes"},
 		"stderr quoted, bounded":             {version: "v1.9.0", script: `yes x | head -c 1000 >&2; exit 1`, want: `(stderr: "x\nx\n`},
@@ -321,26 +322,40 @@ func TestPrepareChecksTheCacheWithoutRunningIt(t *testing.T) {
 	require.ErrorContains(t, err, `reports version "v1.9.0", the release is v1.8.1`)
 	assert.Equal(t, 1, countRuns())
 
-	// A record written before the check: the binary runs once, and the
-	// record keeps what it printed.
+	// A record written before the sandboxed check (no version, or a version
+	// from a run as root, which could have rewritten the tree and the
+	// record): the artifact is pulled again and checked in the sandbox,
+	// once.
 	record := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(art.Binary)))), manifestFile)
-	var rec artifactRecord
-	b, err := os.ReadFile(record)
-	require.NoError(t, err)
-	require.NoError(t, json.Unmarshal(b, &rec))
+	readRecord := func() artifactRecord {
+		var rec artifactRecord
+		b, err := os.ReadFile(record)
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(b, &rec))
+		return rec
+	}
+	rec := readRecord()
 	assert.Equal(t, "v1.9.0", rec.BinaryVersion)
-	rec.BinaryVersion = ""
-	b, err = json.Marshal(rec)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(record, b, 0o644))
-	served := reg.Total.Load()
-	_, err = s.Prepare(ctx, other)
-	require.ErrorContains(t, err, `reports version "v1.9.0", the release is v1.8.1`)
-	assert.Equal(t, 2, countRuns())
-	_, err = s.Prepare(ctx, leg)
-	require.NoError(t, err)
-	assert.Equal(t, 2, countRuns())
-	assert.Equal(t, served, reg.Total.Load(), "no pull")
+	assert.True(t, rec.Sandboxed)
+	n := countRuns()
+	for _, old := range []artifactRecord{
+		{Version: rec.Version, Image: rec.Image, Digest: rec.Digest, Platform: rec.Platform, Tree: rec.Tree},
+		{Version: rec.Version, Image: rec.Image, Digest: rec.Digest, Platform: rec.Platform, Tree: rec.Tree, BinaryVersion: "v1.9.0"},
+	} {
+		b, err := json.Marshal(old)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(record, b, 0o644))
+		served := reg.Total.Load()
+		_, err = s.Prepare(ctx, leg)
+		require.NoError(t, err)
+		n++
+		assert.Equal(t, n, countRuns(), "the binary ran again")
+		assert.Greater(t, reg.Total.Load(), served, "pulled again")
+		assert.True(t, readRecord().Sandboxed)
+		_, err = s.Prepare(ctx, leg)
+		require.NoError(t, err)
+		assert.Equal(t, n, countRuns(), "once")
+	}
 }
 
 // A signed leg (source A) runs only with a signature bundle the verifier

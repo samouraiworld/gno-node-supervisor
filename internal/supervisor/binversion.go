@@ -26,10 +26,10 @@ const (
 
 // binaryVersion runs `bin version` in the version sandbox (see sandbox.go)
 // and returns the version it prints. The binary runs as an unprivileged
-// user, with an empty environment, no input, no file but its own, no
-// network, bounded processes and memory, in its own process group, which is
-// killed when the timeout ends; its output is bounded. Any failure is an
-// error: the caller refuses the release.
+// user, with an empty environment (GOMAXPROCS aside), no input, no file but
+// its own, no network, bounded processes and memory, in its own process
+// group, which is killed when the timeout ends; its output is bounded. Any
+// failure is an error: the caller refuses the release.
 func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	fi, err := os.Lstat(bin)
 	if err != nil || !fi.Mode().IsRegular() {
@@ -54,6 +54,11 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	if timeout <= 0 {
 		timeout = defaultVersionTimeout
 	}
+	k, err := s.Sandbox.startKiller(killerLife(timeout))
+	if err != nil {
+		return "", fmt.Errorf("version sandbox: %w", err)
+	}
+	defer k.close()
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -63,44 +68,9 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	cmd := s.Sandbox.command(f, false)
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.WaitDelay = time.Second // a process left holding the output pipes
-	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("version sandbox: %w", err)
-	}
-	// The run leads its own process group (childAttrs), which it cannot
-	// leave: killing the group stops it and anything it started.
-	pgid := cmd.Process.Pid
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err = <-done:
-	case <-runCtx.Done():
-		// A kill that fails (the helper did not start, say) is retried. A
-		// run that cannot be stopped is left behind, reported: the release
-		// is refused all the same.
-		err = errStopped
-		for attempt := 1; ; attempt++ {
-			kerr := s.Sandbox.kill(pgid)
-			select {
-			case <-done:
-			case <-time.After(time.Second):
-				if attempt < maxKillAttempts {
-					s.Log.Warn("version sandbox: the run did not stop; retrying", "binary", bin, "err", kerr)
-					continue
-				}
-				// Its output is still being copied: not read here.
-				s.Log.Error("version sandbox: cannot stop the run", "binary", bin, "pgid", pgid, "err", kerr)
-				return "", fmt.Errorf("version sandbox: cannot stop the run past its timeout: %w", kerr)
-			}
-			break // done
-		}
-	}
-	// A run that could fork (tests' shell scripts) may have left processes
-	// in its group, holding the output pipes past WaitDelay, say. In
-	// production the run starts none, and the group's number may already be
-	// someone else's.
-	var killErr error
-	if s.Sandbox.allowSameUser {
-		killErr = s.Sandbox.kill(pgid)
+	err, killErr := s.runSandboxed(runCtx, cmd, k, bin)
+	if errors.Is(err, errCannotStop) {
+		return "", err
 	}
 
 	switch {
@@ -111,13 +81,69 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
 		return "", fmt.Errorf("gnoland version did not finish within %s", timeout)
 	case sandboxFailed(err, stderr.String()):
-		return "", fmt.Errorf("version sandbox: %s", truncate(strings.TrimSpace(strings.TrimPrefix(stderr.String(), sandboxErrPrefix)), stderrInError))
+		return "", fmt.Errorf("version sandbox: %q", truncate(strings.TrimSpace(strings.TrimPrefix(stderr.String(), sandboxErrPrefix)), stderrInError))
 	case err != nil:
 		return "", fmt.Errorf("gnoland version: %w (stderr: %q)", err, truncate(stderr.String(), stderrInError))
 	case killErr != nil:
 		return "", fmt.Errorf("version sandbox: stopping the run: %w", killErr)
 	}
 	return parseVersionOutput(stdout.String())
+}
+
+// runSandboxed starts cmd, a version sandbox helper, and waits for it to
+// exit; when ctx ends first, it kills the run's process group through k.
+// It returns the run's error (errStopped if killed) and, for a run that
+// may fork (tests), the error of killing what it left in its group.
+//
+// The run leads its own process group, which it cannot leave. Until the
+// leader is reaped (cmd.Wait, last), the group's number cannot be given to
+// another group: waitExited waits without reaping.
+func (s *Store) runSandboxed(ctx context.Context, cmd *exec.Cmd, k *killer, bin string) (err, killErr error) {
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("version sandbox: %w", err), nil
+	}
+	pgid := cmd.Process.Pid
+	exited := make(chan struct{})
+	go func() {
+		if err := waitExited(pgid); err != nil {
+			s.Log.Warn("version sandbox: waiting for the run", "binary", bin, "err", err)
+		}
+		close(exited)
+	}()
+	stopped := false
+	select {
+	case <-exited:
+	case <-ctx.Done():
+		// A kill that fails is retried. A run that cannot be stopped is
+		// left behind, reported: the release is refused all the same.
+		stopped = true
+		for attempt := 1; ; attempt++ {
+			kerr := k.kill(pgid)
+			select {
+			case <-exited:
+			case <-time.After(time.Second):
+				if attempt < maxKillAttempts {
+					s.Log.Warn("version sandbox: the run did not stop; retrying", "binary", bin, "err", kerr)
+					continue
+				}
+				// Its output is still being copied: not read here.
+				s.Log.Error("version sandbox: cannot stop the run", "binary", bin, "pgid", pgid, "err", kerr)
+				return fmt.Errorf("%w: %w", errCannotStop, kerr), nil
+			}
+			break // exited
+		}
+	}
+	// A run that could fork (tests' shell scripts) may have left processes
+	// in its group, holding the output pipes past WaitDelay, say. In
+	// production the run starts none.
+	if s.Sandbox.allowSameUser {
+		killErr = k.kill(pgid)
+	}
+	err = cmd.Wait()
+	if stopped {
+		err = errStopped
+	}
+	return err, killErr
 }
 
 // CheckVersionSandbox applies the version sandbox once, without running a
@@ -129,39 +155,36 @@ func (s *Store) CheckVersionSandbox(ctx context.Context) error {
 	if err := s.Sandbox.check(); err != nil {
 		return err
 	}
-	// The helper needs a regular file on descriptor 3; the dry run executes
-	// nothing.
+	// The helper needs a regular file on descriptor 3, an ELF executable:
+	// the dry run executes nothing.
 	f, err := os.Open(sandboxSelf)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	k, err := s.Sandbox.startKiller(killerLife(defaultVersionTimeout))
+	if err != nil {
+		return fmt.Errorf("version sandbox: %w", err)
+	}
+	defer k.close()
 	ctx, cancel := context.WithTimeout(ctx, defaultVersionTimeout)
 	defer cancel()
 	stderr := &cappedBuffer{max: versionOutputMax}
 	cmd := s.Sandbox.command(f, true)
 	cmd.Stdout, cmd.Stderr = stderr, stderr
 	cmd.WaitDelay = time.Second
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("version sandbox: %w", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err = <-done:
-	case <-ctx.Done():
-		_ = s.Sandbox.kill(cmd.Process.Pid)
-		select {
-		case err = <-done:
-		case <-time.After(time.Second):
-			return errors.New("version sandbox: the dry run did not stop")
-		}
-	}
+	err, killErr := s.runSandboxed(ctx, cmd, k, sandboxSelf)
 	switch {
+	case errors.Is(err, errCannotStop):
+		return err
+	case errors.Is(err, errStopped):
+		return fmt.Errorf("version sandbox: the dry run did not finish within %s", defaultVersionTimeout)
 	case sandboxFailed(err, stderr.String()):
-		return fmt.Errorf("version sandbox: %s", truncate(strings.TrimSpace(strings.TrimPrefix(stderr.String(), sandboxErrPrefix)), stderrInError))
+		return fmt.Errorf("version sandbox: %q", truncate(strings.TrimSpace(strings.TrimPrefix(stderr.String(), sandboxErrPrefix)), stderrInError))
 	case err != nil:
 		return fmt.Errorf("version sandbox: %w (%q)", err, truncate(stderr.String(), stderrInError))
+	case killErr != nil:
+		return fmt.Errorf("version sandbox: stopping the dry run: %w", killErr)
 	}
 	return nil
 }
@@ -169,7 +192,10 @@ func (s *Store) CheckVersionSandbox(ctx context.Context) error {
 // maxKillAttempts bounds the attempts to stop a run past its timeout.
 const maxKillAttempts = 10
 
-var errStopped = errors.New("stopped at the timeout")
+var (
+	errStopped    = errors.New("stopped at the timeout")
+	errCannotStop = errors.New("version sandbox: cannot stop the run past its timeout")
+)
 
 // sandboxFailed says the helper failed before running the binary.
 func sandboxFailed(err error, stderr string) bool {
