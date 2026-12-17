@@ -4,14 +4,22 @@
 #
 # Build from the repository root:
 #   docker build -f deploy/Dockerfile -t gnosupervisor .
+#
+# The build stage runs on the builder's platform and cross-compiles for the
+# target (linux/amd64 or linux/arm64, the platforms the release check's
+# seccomp filter supports); the final stage runs no command, so a
+# multi-platform build needs no emulation.
 
-FROM golang:1.26.1-bookworm@sha256:ab3d6955bbc813a0f3fdf220c1d817dd89c0b3f283777db8ece4a32fe7858edd AS build
+FROM --platform=$BUILDPLATFORM golang:1.26.1-bookworm@sha256:ab3d6955bbc813a0f3fdf220c1d817dd89c0b3f283777db8ece4a32fe7858edd AS build
+ARG TARGETOS
+ARG TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-	CGO_ENABLED=0 go build -trimpath -o /out/gnosupervisor ./cmd/gnosupervisor
+	CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
+	go build -trimpath -o /out/gnosupervisor ./cmd/gnosupervisor
 # The cache directory must be owned by the supervisor's user and writable by
 # no one else (the supervisor checks); the data directory holds the node's
 # keys. Named volumes copy this ownership and mode on first use.

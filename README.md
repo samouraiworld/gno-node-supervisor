@@ -152,9 +152,33 @@ GNOSUPERVISOR_IMAGE=gnosupervisor LEDGER=$PWD/upgrades.json GENESIS=$PWD/genesis
     docker compose -f deploy/compose.yml up
 ```
 
-In production, pin the image by digest (`GNOSUPERVISOR_IMAGE=<image>@sha256:…`): the supervisor decides which binary runs the node. No image is published yet.
+In production, pin the image by digest (`GNOSUPERVISOR_IMAGE=<image>@sha256:…`): the supervisor decides which binary runs the node.
 
 [`deploy/compose.yml`](deploy/compose.yml) runs a non-signing node; its `--lazy` creates the node's config and keys on first start and must not be used on a validator. Its restart policy, `on-failure:5`, is an exception to gno's `misc/deployments/mainnet.gno.land/VALIDATOR.md` ("no restart policy"), which exists because Docker would bring an old gnoland back after a halt: here Docker restarts the supervisor, which reads the release to run from the data volume. [`deploy/gnosupervisor.service`](deploy/gnosupervisor.service) is a systemd unit; it does not restart on exit code 3. Set `stop_grace_period` above `--stop-timeout` (60 s by default; Docker's default grace period is 10 s). Replay on a non-signing node; the lock does not stop a second machine signing with the same key.
+
+### Published images
+
+Each release tag from `v0.2.1` on is published as `ghcr.io/samouraiworld/gno-node-supervisor:<tag>`, for linux/amd64 and linux/arm64, by [`.github/workflows/release.yml`](.github/workflows/release.yml). There is no `latest` tag, and a published tag is never pushed again. The workflow runs when an annotated tag `v*` on `main`'s first-parent history is pushed: `git tag -a`, push the tag, then create the GitHub release from it right away (a release created with a new tag in the web form makes a lightweight tag, which the workflow refuses; the release-notes job, the last one, finds no release if it runs before the release exists: re-run that job). If a run fails, use "Re-run failed jobs", not "Re-run all jobs": a new build gives a new digest. It pushes the image by digest, signs that digest with a keyless [cosign](https://github.com/sigstore/cosign) signature (GitHub OIDC, logged in the public Rekor transparency log), attaches a build provenance attestation and an SBOM, and only then sets the release tag. The digest and the commands below, filled in, are in the workflow run's summary and in the release notes.
+
+Pin the image index's digest (the one the release notes give), never the tag, and verify it when you pin it. The signature binds the image to this workflow, run by the push of the release tag, at the tag's commit. Use cosign 3 or later (the signature is stored as a Sigstore bundle):
+
+```shell
+TAG=v0.2.1
+IMAGE=ghcr.io/samouraiworld/gno-node-supervisor@sha256:<digest>
+git fetch --force origin main "refs/tags/${TAG}:refs/tags/${TAG}"   # in a clone of this repository
+COMMIT=$(git rev-parse "$TAG^{commit}")
+git rev-list --first-parent origin/main | grep -qx "$COMMIT"   # the signed commit is one main held
+cosign verify "$IMAGE" \
+    --certificate-identity "https://github.com/samouraiworld/gno-node-supervisor/.github/workflows/release.yml@refs/tags/$TAG" \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    --certificate-github-workflow-trigger push \
+    --certificate-github-workflow-sha "$COMMIT"
+gh attestation verify "oci://$IMAGE" --repo samouraiworld/gno-node-supervisor \
+    --cert-identity "https://github.com/samouraiworld/gno-node-supervisor/.github/workflows/release.yml@refs/tags/$TAG" \
+    --source-digest "$COMMIT" --deny-self-hosted-runners
+```
+
+The workflow's own checks (annotated tag, on `main`) run from the tagged commit's copy of the workflow, so they cannot stop someone who can push a tag on a commit whose workflow drops them. The repository's rulesets narrow who can: only admins create, move or delete `v*` tags, and `main` changes only through squash or merge pull requests. The `rev-list` check above is the verifier's own proof that the signed commit is one `main` held, not a commit from inside a merged branch. What a valid signature proves, then: this repository's release workflow built the image from that commit of `main`, on a GitHub-hosted runner, when a maintainer pushed the tag; it does not prove that anyone but that maintainer reviewed the release.
 
 ## Tests
 
