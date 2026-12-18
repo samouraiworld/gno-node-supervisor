@@ -562,8 +562,8 @@ func TestVersionSandboxRefusesAfterAStuckRun(t *testing.T) {
 	require.ErrorContains(t, err, "an earlier run could not be stopped")
 }
 
-// A run that waits for the version lock while another run is marked stuck
-// is refused once it holds the lock: the mark is read under the lock.
+// A run that waits for the version lock while the run holding it is marked
+// stuck gives up: that run may keep the lock for ever.
 func TestVersionSandboxReadsTheStuckMarkUnderTheLock(t *testing.T) {
 	t.Parallel()
 	for name, run := range map[string]func(s *Store, bin string) error{
@@ -590,9 +590,15 @@ func TestVersionSandboxReadsTheStuckMarkUnderTheLock(t *testing.T) {
 				t.Fatalf("the run did not wait for the lock: %v", err)
 			default:
 			}
+			// The stuck run keeps the lock: the waiting run gives up.
 			s.stuckRun.Store(true)
+			select {
+			case err := <-done:
+				require.ErrorContains(t, err, "an earlier run could not be stopped")
+			case <-time.After(5 * time.Second):
+				t.Fatal("the run still waits for the lock of a run that cannot be stopped")
+			}
 			require.NoError(t, lock.Close())
-			require.ErrorContains(t, <-done, "an earlier run could not be stopped")
 		})
 	}
 }

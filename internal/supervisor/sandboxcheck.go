@@ -40,9 +40,9 @@ func (c *Config) checkVersionSandbox(ctx context.Context, at string) {
 	c.Metrics.VersionSandbox(err == nil)
 	raise, recovered := c.sandboxState.record(err != nil, c.sandboxRepeat())
 	if err != nil {
-		note := "every release is refused until this is fixed"
+		note := "the release check most likely refuses every release until this is fixed"
 		if at == sandboxAtSwitch {
-			note = "the release starting now was checked before; every later release is refused until this is fixed"
+			note = "the release starting now was checked before; the release check most likely refuses every later release until this is fixed"
 		}
 		c.Log.Error("the release check cannot run: every release will be refused until this is fixed", "at", at, "err", err)
 		if raise {

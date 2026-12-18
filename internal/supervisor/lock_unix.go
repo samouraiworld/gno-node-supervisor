@@ -58,6 +58,12 @@ var ErrLocked = errors.New("locked")
 // lockPath takes an exclusive lock on path, creating it, and waits for it
 // until ctx is done. Closing the file releases it.
 func lockPath(ctx context.Context, path string) (*os.File, error) {
+	return lockPathUnless(ctx, path, nil)
+}
+
+// lockPathUnless is lockPath, which also gives up waiting with the error
+// stop returns (nil: wait on).
+func lockPathUnless(ctx context.Context, path string, stop func() error) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
@@ -70,6 +76,12 @@ func lockPath(ctx context.Context, path string) (*os.File, error) {
 		if !errors.Is(err, syscall.EWOULDBLOCK) {
 			f.Close()
 			return nil, fmt.Errorf("lock %s: %w", path, err)
+		}
+		if stop != nil {
+			if err := stop(); err != nil {
+				f.Close()
+				return nil, err
+			}
 		}
 		select {
 		case <-ctx.Done():

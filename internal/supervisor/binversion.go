@@ -364,7 +364,9 @@ func (s *Store) versionLock(ctx context.Context) (*os.File, error) {
 	if err := checkPrivateDir(s.Dir); err != nil {
 		return nil, fmt.Errorf("cache directory: %w", err)
 	}
-	return lockPath(ctx, filepath.Join(s.Dir, versionLockFile))
+	// A run that cannot be stopped keeps the lock until it exits, which may
+	// be never: a run waiting for it gives up once one is marked.
+	return lockPathUnless(ctx, filepath.Join(s.Dir, versionLockFile), s.checkNotStuck)
 }
 
 func truncate(s string, n int) string {

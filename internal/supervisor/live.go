@@ -291,8 +291,6 @@ func (l *live) prepare(running string, p Pending) {
 	l.prepKey = key
 	l.prepMu.Unlock()
 
-	// Beside the preparation, which it does not delay.
-	l.prepWG.Go(func() { l.c.checkVersionSandbox(ctx, sandboxAtHalt) })
 	l.prepWG.Go(func() {
 		defer func() {
 			l.prepMu.Lock()
@@ -306,6 +304,11 @@ func (l *live) prepare(running string, p Pending) {
 				return // the halt was cancelled or changed meanwhile
 			}
 			err := l.prepareOnce(ctx, running, p)
+			if attempt == 1 {
+				// After the first attempt, which it must not delay (both
+				// take the version lock).
+				l.c.checkVersionSandbox(ctx, sandboxAtHalt)
+			}
 			if err == nil || ctx.Err() != nil {
 				return
 			}
@@ -332,9 +335,10 @@ func (l *live) recheck(running string, p Pending) {
 	if l.c.Artifacts == nil || p.Digest == "" {
 		return
 	}
-	l.prepWG.Go(func() { l.c.checkVersionSandbox(l.ctx, sandboxAtHalt) })
 	l.prepWG.Go(func() {
-		if l.recheckOnce(l.ctx, p) == nil || l.ctx.Err() != nil {
+		err := l.recheckOnce(l.ctx, p)
+		l.c.checkVersionSandbox(l.ctx, sandboxAtHalt) // after the check, which it must not delay
+		if err == nil || l.ctx.Err() != nil {
 			return
 		}
 		if cur := l.pending(); cur != nil && !cur.Ready {

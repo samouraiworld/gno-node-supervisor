@@ -141,6 +141,9 @@ func Run(ctx context.Context, c Config) error {
 	// (halt-not-ready, before the halt) until the sandbox works.
 	c.sandboxState = &sandboxState{}
 	c.checkVersionSandbox(ctx, sandboxAtStart)
+	if ctx.Err() != nil {
+		return nil
+	}
 	st, err := LoadState(c.DataDir)
 	if err != nil {
 		return err
