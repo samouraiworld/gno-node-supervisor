@@ -74,7 +74,7 @@ Heal raises the following alerts. A lasting condition is raised again every 30 m
 | `validator-missing-signatures` | `--role validator`: `--missed-blocks-alert` (20) consecutive blocks without our signature |
 | `validator-not-in-set` | `--role validator`: the node's key is not in the validator set of the latest block checked; it signs nothing (alert only) |
 
-The halt and switch alerts of milestone 2 (`halt-scheduled`, `halt-ready`, `switching`, `switch-done`, `switch-failed`, and the others) go to the webhook too, and so does `version-sandbox-failed`: the self-test of the release check's sandbox failed (`at=start`, `at=halt` while a halt's release is prepared, `at=switch`), so every release is refused until it is fixed (README, Artifacts). At a switch it is an alert only: the release starting then was checked before.
+The halt and switch alerts of milestone 2 (`halt-scheduled`, `halt-ready`, `switching`, `switch-done`, `switch-failed`, and the others) go to the webhook too, and so does `version-sandbox-failed`: the self-test of the release check's sandbox failed (`at=start`, `at=halt` while a halt's release is prepared, `at=switch`), so every release is refused until it is fixed (README, Artifacts); raised again every 30 minutes while it lasts. At a switch it is an alert only: the release starting then was checked before.
 
 The signature check reads the validator address from `/status`, never from a key file. It then reads each new block's commit (`/commit`), and the validator set (`/validators`) when the address is missing from the commit. It works with a remote signer (tmkms), where gnoland keeps syncing while the signer is unreachable. A block whose validator set lacks the address is no miss; while the latest block checked lacks it, `validator-not-in-set` is raised instead (a key that left the set, or a node started with the wrong key).
 
@@ -91,7 +91,7 @@ The signature check reads the validator address from `/status`, never from a key
 | `gnosupervisor_heal_condition{condition}`, `gnosupervisor_heal_blocked` | the heal class, and whether the halt guard holds heal back |
 | `gnosupervisor_heal_restarts_total{reason}`, `gnosupervisor_heal_budget_left` | restarts by reason (a condition, or `crash`), restarts left |
 | `gnosupervisor_alerts_total{event}`, `gnosupervisor_validator_missed_blocks`, `gnosupervisor_validator_in_set` | alerts, consecutive missed signatures, whether the node's key is in the validator set (`--role validator`) |
-| `gnosupervisor_version_sandbox_ok` | 1 if the last self-test of the release check's sandbox passed, 0 if it failed |
+| `gnosupervisor_version_sandbox_ok` | 1 if the last self-test of the release check's sandbox passed, 0 if it failed (served once the first test ends; `gnosupervisor_validator_in_set` likewise once the first block is checked) |
 | `gnosupervisor_restore_step{step}`, `gnosupervisor_restores_total{result}`, `gnosupervisor_restore_budget_left` | the snapshot restore ([`restore.md`](restore.md)) |
 
 ## Replacing the Ansible autoheal, node by node

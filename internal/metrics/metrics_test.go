@@ -101,3 +101,18 @@ func TestServeReadOnly(t *testing.T) {
 	cancel()
 	require.NoError(t, <-done)
 }
+
+// The validator-set and sandbox gauges are served only once known.
+func TestMetricsServedOnceKnown(t *testing.T) {
+	t.Parallel()
+	m := New()
+	out := scrape(t, m)
+	assert.NotContains(t, out, "gnosupervisor_validator_in_set")
+	assert.NotContains(t, out, "gnosupervisor_version_sandbox_ok")
+	m.InValidatorSet(false)
+	m.VersionSandbox(true)
+	m.VersionSandbox(true) // registered once
+	out = scrape(t, m)
+	assert.Contains(t, out, "gnosupervisor_validator_in_set 0")
+	assert.Contains(t, out, "gnosupervisor_version_sandbox_ok 1")
+}

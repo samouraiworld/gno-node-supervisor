@@ -610,16 +610,39 @@ func checkSandbox(t *testing.T, s *Store) error {
 	return err
 }
 
-// Run as the sandbox runs a release, the supervisor's binary prints the
-// self-test's version.
-func TestSelfTestRunPrintsItsVersion(t *testing.T) {
+// Run as the sandbox runs a release, but outside the sandbox, the
+// supervisor's binary reports no version: the self-test passes only inside
+// it (TestCheckVersionSandbox).
+func TestSelfTestRunOutsideTheSandboxFails(t *testing.T) {
 	t.Parallel()
 	cmd := exec.Command(os.Args[0], "version")
 	cmd.Args[0] = "gnoland"
 	cmd.Env = []string{versionGoMaxProcs}
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
 	out, err := cmd.Output()
+	require.Error(t, err)
+	assert.Empty(t, out)
+	// What is missing depends on where the test runs (a container has
+	// no_new_privs and a seccomp filter of its own).
+	assert.Contains(t, stderr.String(), "gnosupervisor self-test: the sandbox is incomplete: ")
+}
+
+// After a run that could not be stopped, which keeps the version lock until
+// it exits, a later run fails at once instead of waiting for the lock.
+func TestVersionSandboxStuckRunFailsWithoutWaiting(t *testing.T) {
+	t.Parallel()
+	s := &Store{Dir: t.TempDir(), Log: discard, Sandbox: testSandbox()}
+	if os.Geteuid() == 0 {
+		s.Sandbox = VersionSandbox{UID: 65534, GID: 65534, WithoutLandlock: true}
+	}
+	lock, err := s.versionLock(context.Background())
 	require.NoError(t, err)
-	v, err := parseVersionOutput(string(out))
-	require.NoError(t, err)
-	assert.Equal(t, selfTestVersion, v)
+	defer lock.Close()
+	s.stuckRun.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = s.CheckVersionSandbox(ctx)
+	require.ErrorContains(t, err, "an earlier run could not be stopped")
+	require.NoError(t, ctx.Err(), "the self-test waited for the lock")
 }

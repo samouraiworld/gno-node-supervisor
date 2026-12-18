@@ -242,7 +242,12 @@ func init() {
 func RunSandboxHelper() {
 	if isSelfTestRun() {
 		// The version sandbox's self-test (CheckVersionSandbox) ran this
-		// binary as it runs a release's.
+		// binary as it runs a release's: it reports a version only from
+		// inside the sandbox.
+		if err := selfTestConfined(); err != nil {
+			fmt.Fprintf(os.Stderr, "gnosupervisor self-test: the sandbox is incomplete: %v\n", err)
+			os.Exit(1)
+		}
 		fmt.Println(versionPrefix + selfTestVersion)
 		os.Exit(0)
 	}

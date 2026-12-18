@@ -21,6 +21,9 @@ import (
 // ignores every call, so the supervisor needs no check.
 type Metrics struct {
 	reg *prometheus.Registry
+	// Gauges with no value until the first result: registered then, so
+	// that no 0 is served for a state not known yet.
+	inSetOnce, sandboxOnce sync.Once
 
 	mu      sync.Mutex
 	version string
@@ -117,7 +120,7 @@ func New() *Metrics {
 	}
 	m.reg.MustRegister(m.running, m.targetVersion, m.pendingHalt, m.supState, m.childUp, m.height,
 		m.blockAge, m.condition, m.healRestarts, m.budgetLeft, m.healBlocked, m.alerts, m.missedBlocks,
-		m.inSet, m.sandboxOK, m.restoreStep, m.restores, m.restoresLeft)
+		m.restoreStep, m.restores, m.restoresLeft)
 	return m
 }
 
@@ -243,11 +246,8 @@ func (m *Metrics) InValidatorSet(in bool) {
 	if m == nil {
 		return
 	}
-	if in {
-		m.inSet.Set(1)
-	} else {
-		m.inSet.Set(0)
-	}
+	m.inSetOnce.Do(func() { m.reg.MustRegister(m.inSet) })
+	m.inSet.Set(boolValue(in))
 }
 
 // VersionSandbox records the result of the sandbox self-test.
@@ -255,11 +255,15 @@ func (m *Metrics) VersionSandbox(ok bool) {
 	if m == nil {
 		return
 	}
-	if ok {
-		m.sandboxOK.Set(1)
-	} else {
-		m.sandboxOK.Set(0)
+	m.sandboxOnce.Do(func() { m.reg.MustRegister(m.sandboxOK) })
+	m.sandboxOK.Set(boolValue(ok))
+}
+
+func boolValue(b bool) float64 {
+	if b {
+		return 1
 	}
+	return 0
 }
 
 // Handler serves the metrics.

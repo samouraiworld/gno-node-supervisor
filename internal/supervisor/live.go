@@ -291,6 +291,8 @@ func (l *live) prepare(running string, p Pending) {
 	l.prepKey = key
 	l.prepMu.Unlock()
 
+	// Beside the preparation, which it does not delay.
+	l.prepWG.Go(func() { l.c.checkVersionSandbox(ctx, sandboxAtHalt) })
 	l.prepWG.Go(func() {
 		defer func() {
 			l.prepMu.Lock()
@@ -299,7 +301,6 @@ func (l *live) prepare(running string, p Pending) {
 			}
 			l.prepMu.Unlock()
 		}()
-		l.c.checkVersionSandbox(ctx, sandboxAtHalt)
 		for attempt := 1; ; attempt++ {
 			if cur := l.pending(); cur == nil || prepKey(*cur) != key {
 				return // the halt was cancelled or changed meanwhile
@@ -331,8 +332,8 @@ func (l *live) recheck(running string, p Pending) {
 	if l.c.Artifacts == nil || p.Digest == "" {
 		return
 	}
+	l.prepWG.Go(func() { l.c.checkVersionSandbox(l.ctx, sandboxAtHalt) })
 	l.prepWG.Go(func() {
-		l.c.checkVersionSandbox(l.ctx, sandboxAtHalt)
 		if l.recheckOnce(l.ctx, p) == nil || l.ctx.Err() != nil {
 			return
 		}
@@ -592,7 +593,8 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 		}
 	}
 
-	c.checkVersionSandbox(ctx, sandboxAtSwitch)
+	// In the background: the release was checked; the switch does not wait.
+	l.prepWG.Go(func() { c.checkVersionSandbox(l.ctx, sandboxAtSwitch) })
 
 	if c.PrepareOnly && !p.Approved {
 		err := l.update(func(st *State) bool {

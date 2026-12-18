@@ -785,13 +785,18 @@ func TestVersionSandboxTestedAtStartHaltAndSwitch(t *testing.T) {
 
 	assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60", "start v1.3.0 75"}, h.runs(t), h.logs.String())
 	logs := h.logs.String()
-	assert.Equal(t, 1, strings.Count(logs, "alert=version-sandbox-failed at=start"), logs)
-	assert.GreaterOrEqual(t, strings.Count(logs, "alert=version-sandbox-failed at=halt"), 1, logs)
+	failed := func(at string) int {
+		return strings.Count(logs, `msg="the release check cannot run: every release will be refused until this is fixed" at=`+at+" ")
+	}
+	assert.Equal(t, 1, failed("start"), logs)
+	assert.GreaterOrEqual(t, failed("halt"), 1, logs)
 	// The ledger's halts at 30 and 60, and the live halt at 75.
-	assert.Equal(t, 3, strings.Count(logs, "alert=version-sandbox-failed at=switch"), logs)
-	assert.Contains(t, logs, "the release check cannot run")
+	assert.Equal(t, 3, failed("switch"), logs)
 	assert.NotContains(t, logs, "release check sandbox ready")
-	assert.Equal(t, int32(strings.Count(logs, "alert=version-sandbox-failed")), calls.Load())
+	assert.Equal(t, int32(failed("start")+failed("halt")+failed("switch")), calls.Load())
+	// Raised once: a lasting failure is raised again every AlertRepeat.
+	assert.Equal(t, 1, strings.Count(logs, "alert=version-sandbox-failed"), logs)
+	assert.Contains(t, logs, "alert=version-sandbox-failed at=start")
 
 	// Passing: the start logs the line a deployment's readiness check waits
 	// for, and nothing is raised.

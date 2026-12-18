@@ -122,6 +122,7 @@ type Config struct {
 	// the start's "release check sandbox ready" log line.
 	VersionSandboxCheck func(context.Context) (executed bool, err error)
 	VersionSandboxInfo  []any
+	sandboxState        *sandboxState
 	// NodeName, Role and ChainID label the alerts.
 	NodeName, Role, ChainID string
 
@@ -138,6 +139,7 @@ type Config struct {
 func Run(ctx context.Context, c Config) error {
 	// The node runs all the same: preparation refuses every release
 	// (halt-not-ready, before the halt) until the sandbox works.
+	c.sandboxState = &sandboxState{}
 	c.checkVersionSandbox(ctx, sandboxAtStart)
 	st, err := LoadState(c.DataDir)
 	if err != nil {
@@ -357,7 +359,8 @@ func Run(ctx context.Context, c Config) error {
 				c.Log.Warn("gnoland exited at the halt height with an unexpected code; switching release",
 					"version", leg.Version, "halt_height", after, "exit_code", code)
 			}
-			c.checkVersionSandbox(ctx, sandboxAtSwitch)
+			// In the background: the next release does not wait for it.
+			prefetch.Go(func() { c.checkVersionSandbox(ctx, sandboxAtSwitch) })
 			failures = 0
 			continue
 		case !leg.Last() && after > leg.Range.To:
