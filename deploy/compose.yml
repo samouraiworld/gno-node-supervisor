@@ -39,7 +39,10 @@ services:
     # data volume (its state file and the node's height), never from the
     # image, so a restart cannot bring an old gnoland back after a halt. A
     # stop the operator must lift (exit code 3: a failed switch, a
-    # prepare-only halt) stays stopped after the capped retries.
+    # prepare-only halt) stays stopped after the capped retries. On SIGTERM
+    # the supervisor exits with code 143, not 0: Docker starts it again after
+    # a reboot or a restart of dockerd. docker compose stop keeps it stopped
+    # until then; docker compose down keeps it stopped for good.
     restart: on-failure:5
     # Above the supervisor's --stop-timeout (60 s), so gnoland can flush its
     # state before Docker kills the container.

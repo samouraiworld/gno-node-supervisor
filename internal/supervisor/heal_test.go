@@ -376,9 +376,21 @@ func TestCheckSignatures(t *testing.T) {
 	missFrom = 1000
 	c.checkSignatures(context.Background(), rep, sig, sample(14))
 	assert.Zero(t, sig.missed)
+	assert.Empty(t, al.named("validator-not-in-set"))
 	p.signed = func(int64) (bool, bool) { return false, false }
 	c.checkSignatures(context.Background(), rep, sig, sample(20))
 	assert.Zero(t, sig.missed)
+	// Out of the set is an alert of its own, raised once per AlertRepeat.
+	require.Len(t, al.named("validator-not-in-set"), 1)
+	assert.Equal(t, int64(19), al.named("validator-not-in-set")[0].Height)
+	c.checkSignatures(context.Background(), rep, sig, sample(21))
+	assert.Len(t, al.named("validator-not-in-set"), 1)
+	// Back in the set: cleared, and raised again the next time.
+	p.signed = func(int64) (bool, bool) { return true, true }
+	c.checkSignatures(context.Background(), rep, sig, sample(22))
+	p.signed = func(int64) (bool, bool) { return false, false }
+	c.checkSignatures(context.Background(), rep, sig, sample(23))
+	assert.Len(t, al.named("validator-not-in-set"), 2)
 
 	// Far behind: start again near the top, not from the history.
 	c.checkSignatures(context.Background(), rep, sig, sample(5000))

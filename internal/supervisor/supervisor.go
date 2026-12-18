@@ -116,6 +116,13 @@ type Config struct {
 	Alerts Alerter
 	// Metrics, nil when not served.
 	Metrics *metrics.Metrics
+	// VersionSandboxCheck tests the release check's sandbox
+	// (Store.CheckVersionSandbox) at start, before a halt and before a
+	// switch; nil tests nothing. VersionSandboxInfo are the arguments of
+	// the start's "release check sandbox ready" log line.
+	VersionSandboxCheck func(context.Context) (executed bool, err error)
+	VersionSandboxInfo  []any
+	sandboxState        *sandboxState
 	// NodeName, Role and ChainID label the alerts.
 	NodeName, Role, ChainID string
 
@@ -130,6 +137,13 @@ type Config struct {
 // the plan which release runs the next block, so a restarted supervisor
 // resumes from the data directory, never from its own memory.
 func Run(ctx context.Context, c Config) error {
+	// The node runs all the same: preparation refuses every release
+	// (halt-not-ready, before the halt) until the sandbox works.
+	c.sandboxState = &sandboxState{}
+	c.checkVersionSandbox(ctx, sandboxAtStart)
+	if ctx.Err() != nil {
+		return nil
+	}
 	st, err := LoadState(c.DataDir)
 	if err != nil {
 		return err
@@ -348,6 +362,8 @@ func Run(ctx context.Context, c Config) error {
 				c.Log.Warn("gnoland exited at the halt height with an unexpected code; switching release",
 					"version", leg.Version, "halt_height", after, "exit_code", code)
 			}
+			// In the background: the next release does not wait for it.
+			prefetch.Go(func() { c.checkVersionSandbox(ctx, sandboxAtSwitch) })
 			failures = 0
 			continue
 		case !leg.Last() && after > leg.Range.To:
@@ -615,7 +631,7 @@ func (c Config) runChild(ctx context.Context, l *live, leg Leg, art Artifact) (i
 	if perr != nil {
 		return -1, childEvent{}, perr
 	}
-	cmd.Env = append(os.Environ(), "GNOROOT="+art.GnoRoot)
+	cmd.Env = append(nodeEnv(os.Environ()), "GNOROOT="+art.GnoRoot)
 	cmd.Stdout, cmd.Stderr = c.Stdout, c.Stderr
 	cmd.SysProcAttr = childAttrs()
 
@@ -902,4 +918,20 @@ func (c Config) watchLive(ctx context.Context, l *live, leg Leg, events chan<- c
 			stallWarned = true
 		}
 	}
+}
+
+// supervisorEnvPrefix names the supervisor's own environment variables
+// (GNOSUPERVISOR_WEBHOOK_URL, say): none reaches gnoland.
+const supervisorEnvPrefix = "GNOSUPERVISOR_"
+
+// nodeEnv is the environment gnoland runs with: the supervisor's, without
+// its own variables.
+func nodeEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, supervisorEnvPrefix) {
+			out = append(out, kv)
+		}
+	}
+	return out
 }

@@ -4,11 +4,11 @@ IMAGE ?= gnosupervisor:dev
 
 .PHONY: install
 install:
-	go install ./cmd/gnosupervisor
+	CGO_ENABLED=0 go install ./cmd/gnosupervisor
 
 .PHONY: build
 build:
-	go build -o build/gnosupervisor ./cmd/gnosupervisor
+	CGO_ENABLED=0 go build -o build/gnosupervisor ./cmd/gnosupervisor
 
 .PHONY: lint
 lint:
