@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/logo-gno-node-supervisor-512.png" alt="gno-node-supervisor logo" width="256">
+</p>
+
 # gno-node-supervisor
 
 `gnosupervisor` runs a gnoland node across the coordinated upgrades recorded in a chain's upgrade ledger (gno's [`misc/deployments/<chain>/upgrades.json`](https://github.com/gnolang/gno/tree/master/misc/deployments)). It starts `gnoland start` on the release that runs the node's next block. When that release stops at its range's halt height, the supervisor starts the next release on the same data directory. A node joining from genesis replays the whole history with one command.
