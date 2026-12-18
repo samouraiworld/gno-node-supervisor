@@ -116,6 +116,12 @@ type Config struct {
 	Alerts Alerter
 	// Metrics, nil when not served.
 	Metrics *metrics.Metrics
+	// VersionSandboxCheck tests the release check's sandbox
+	// (Store.CheckVersionSandbox) at start, before a halt and before a
+	// switch; nil tests nothing. VersionSandboxInfo are the arguments of
+	// the start's "release check sandbox ready" log line.
+	VersionSandboxCheck func(context.Context) (executed bool, err error)
+	VersionSandboxInfo  []any
 	// NodeName, Role and ChainID label the alerts.
 	NodeName, Role, ChainID string
 
@@ -130,6 +136,9 @@ type Config struct {
 // the plan which release runs the next block, so a restarted supervisor
 // resumes from the data directory, never from its own memory.
 func Run(ctx context.Context, c Config) error {
+	// The node runs all the same: preparation refuses every release
+	// (halt-not-ready, before the halt) until the sandbox works.
+	c.checkVersionSandbox(ctx, sandboxAtStart)
 	st, err := LoadState(c.DataDir)
 	if err != nil {
 		return err
@@ -348,6 +357,7 @@ func Run(ctx context.Context, c Config) error {
 				c.Log.Warn("gnoland exited at the halt height with an unexpected code; switching release",
 					"version", leg.Version, "halt_height", after, "exit_code", code)
 			}
+			c.checkVersionSandbox(ctx, sandboxAtSwitch)
 			failures = 0
 			continue
 		case !leg.Last() && after > leg.Range.To:

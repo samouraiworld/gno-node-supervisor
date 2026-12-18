@@ -203,6 +203,17 @@ func ParseVersionUser(s string) (uid, gid uint32, err error) {
 // initial environment through /proc. A process it starts is dumpable again.
 func SetNotDumpable() error { return setNotDumpable() }
 
+// selfTestVersion is the version the supervisor's binary prints when the
+// version sandbox's self-test runs it.
+const selfTestVersion = "gnosupervisor-sandbox-self-test"
+
+// isSelfTestRun says the process runs as the sandbox runs a release:
+// `gnoland version`, with the sandbox's environment only.
+func isSelfTestRun() bool {
+	return len(os.Args) == 2 && os.Args[0] == "gnoland" && os.Args[1] == "version" &&
+		strings.Join(os.Environ(), "\x00") == versionGoMaxProcs
+}
+
 // isHelper says the process was started as one of the helpers.
 func isHelper() bool {
 	if len(os.Args) < 2 {
@@ -229,6 +240,12 @@ func init() {
 // started as one, and does not return then. Call it first in main (and in
 // TestMain), before anything else runs.
 func RunSandboxHelper() {
+	if isSelfTestRun() {
+		// The version sandbox's self-test (CheckVersionSandbox) ran this
+		// binary as it runs a release's.
+		fmt.Println(versionPrefix + selfTestVersion)
+		os.Exit(0)
+	}
 	if !isHelper() {
 		return
 	}

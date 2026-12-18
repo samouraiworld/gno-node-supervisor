@@ -299,6 +299,7 @@ func (l *live) prepare(running string, p Pending) {
 			}
 			l.prepMu.Unlock()
 		}()
+		l.c.checkVersionSandbox(ctx, sandboxAtHalt)
 		for attempt := 1; ; attempt++ {
 			if cur := l.pending(); cur == nil || prepKey(*cur) != key {
 				return // the halt was cancelled or changed meanwhile
@@ -331,6 +332,7 @@ func (l *live) recheck(running string, p Pending) {
 		return
 	}
 	l.prepWG.Go(func() {
+		l.c.checkVersionSandbox(l.ctx, sandboxAtHalt)
 		if l.recheckOnce(l.ctx, p) == nil || l.ctx.Err() != nil {
 			return
 		}
@@ -589,6 +591,8 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 		case <-time.After(wait):
 		}
 	}
+
+	c.checkVersionSandbox(ctx, sandboxAtSwitch)
 
 	if c.PrepareOnly && !p.Approved {
 		err := l.update(func(st *State) bool {

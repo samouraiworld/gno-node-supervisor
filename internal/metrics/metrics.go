@@ -43,6 +43,7 @@ type Metrics struct {
 	alerts        *prometheus.CounterVec
 	missedBlocks  prometheus.Gauge
 	inSet         prometheus.Gauge
+	sandboxOK     prometheus.Gauge
 	restoreStep   *prometheus.GaugeVec
 	restores      *prometheus.CounterVec
 	restoresLeft  prometheus.Gauge
@@ -101,6 +102,9 @@ func New() *Metrics {
 		inSet: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "gnosupervisor_validator_in_set", Help: "1 while the node's key is in the validator set of the latest block checked, 0 while it is not (--role validator).",
 		}),
+		sandboxOK: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "gnosupervisor_version_sandbox_ok", Help: "1 if the last self-test of the release check's sandbox passed, 0 if it failed.",
+		}),
 		restoreStep: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "gnosupervisor_restore_step", Help: "The step of the snapshot restore in progress (1 for the current one; none while no restore runs).",
 		}, []string{"step"}),
@@ -113,7 +117,7 @@ func New() *Metrics {
 	}
 	m.reg.MustRegister(m.running, m.targetVersion, m.pendingHalt, m.supState, m.childUp, m.height,
 		m.blockAge, m.condition, m.healRestarts, m.budgetLeft, m.healBlocked, m.alerts, m.missedBlocks,
-		m.inSet, m.restoreStep, m.restores, m.restoresLeft)
+		m.inSet, m.sandboxOK, m.restoreStep, m.restores, m.restoresLeft)
 	return m
 }
 
@@ -243,6 +247,18 @@ func (m *Metrics) InValidatorSet(in bool) {
 		m.inSet.Set(1)
 	} else {
 		m.inSet.Set(0)
+	}
+}
+
+// VersionSandbox records the result of the sandbox self-test.
+func (m *Metrics) VersionSandbox(ok bool) {
+	if m == nil {
+		return
+	}
+	if ok {
+		m.sandboxOK.Set(1)
+	} else {
+		m.sandboxOK.Set(0)
 	}
 }
 

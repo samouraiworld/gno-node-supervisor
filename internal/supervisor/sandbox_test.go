@@ -131,7 +131,7 @@ func TestVersionSandboxSameUser(t *testing.T) {
 	reg := ocitest.New(t)
 	s := newStore(t, reg)
 	s.Sandbox = VersionSandbox{SameUser: true}
-	require.NoError(t, s.CheckVersionSandbox(context.Background()))
+	require.NoError(t, checkSandbox(t, s))
 	_, err := s.Prepare(context.Background(), probeImage(t, reg, "sameuser"))
 	require.NoError(t, err, "the probe found the sandbox incomplete")
 }
@@ -144,19 +144,19 @@ func TestCheckVersionSandbox(t *testing.T) {
 	if os.Geteuid() == 0 {
 		s.Sandbox = VersionSandbox{UID: 65534, GID: 65534, WithoutLandlock: true}
 	}
-	require.NoError(t, s.CheckVersionSandbox(context.Background()))
+	require.NoError(t, checkSandbox(t, s))
 	if landlockABI() > 0 {
 		s.Sandbox.WithoutLandlock = false
-		require.NoError(t, s.CheckVersionSandbox(context.Background()))
+		require.NoError(t, checkSandbox(t, s))
 	}
 	s.Sandbox = VersionSandbox{}
-	require.ErrorContains(t, s.CheckVersionSandbox(context.Background()), "no unprivileged user is configured")
+	require.ErrorContains(t, checkSandbox(t, s), "no unprivileged user is configured")
 	if os.Geteuid() != 0 {
 		s.Sandbox = VersionSandbox{UID: uint32(os.Getuid() + 1), GID: uint32(os.Getgid() + 1)}
-		require.ErrorContains(t, s.CheckVersionSandbox(context.Background()), "operation not permitted")
+		require.ErrorContains(t, checkSandbox(t, s), "operation not permitted")
 	} else {
 		s.Sandbox = VersionSandbox{UID: 65534, GID: 65534}
-		require.NoError(t, s.CheckVersionSandbox(context.Background()))
+		require.NoError(t, checkSandbox(t, s))
 	}
 }
 
@@ -566,23 +566,22 @@ func TestVersionSandboxRefusesAfterAStuckRun(t *testing.T) {
 // is refused once it holds the lock: the mark is read under the lock.
 func TestVersionSandboxReadsTheStuckMarkUnderTheLock(t *testing.T) {
 	t.Parallel()
-	s := &Store{Dir: t.TempDir(), Log: discard, Sandbox: testSandbox()}
-	if os.Geteuid() == 0 {
-		s.Sandbox = VersionSandbox{UID: 65534, GID: 65534, WithoutLandlock: true}
-	}
-	bin := filepath.Join(t.TempDir(), "gnoland")
-	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\necho 'gnoland version: v1.9.0'\n"), 0o755))
-
-	for name, run := range map[string]func() error{
-		"release":   func() error { _, err := s.binaryVersion(context.Background(), bin); return err },
-		"self-test": func() error { return s.CheckVersionSandbox(context.Background()) },
+	for name, run := range map[string]func(s *Store, bin string) error{
+		"release":   func(s *Store, bin string) error { _, err := s.binaryVersion(context.Background(), bin); return err },
+		"self-test": func(s *Store, _ string) error { _, err := s.CheckVersionSandbox(context.Background()); return err },
 	} {
 		t.Run(name, func(t *testing.T) {
-			s.stuckRun.Store(false)
+			t.Parallel()
+			s := &Store{Dir: t.TempDir(), Log: discard, Sandbox: testSandbox()}
+			if os.Geteuid() == 0 {
+				s.Sandbox = VersionSandbox{UID: 65534, GID: 65534, WithoutLandlock: true}
+			}
+			bin := filepath.Join(t.TempDir(), "gnoland")
+			require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\necho 'gnoland version: v1.9.0'\n"), 0o755))
 			lock, err := s.versionLock(context.Background())
 			require.NoError(t, err)
 			done := make(chan error, 1)
-			go func() { done <- run() }()
+			go func() { done <- run(s, bin) }()
 			// The run waits for the lock; meanwhile the run that holds it
 			// cannot be stopped.
 			time.Sleep(500 * time.Millisecond)
@@ -596,4 +595,31 @@ func TestVersionSandboxReadsTheStuckMarkUnderTheLock(t *testing.T) {
 			require.ErrorContains(t, <-done, "an earlier run could not be stopped")
 		})
 	}
+}
+
+// checkSandbox runs the sandbox self-test; when it passes, it ran the
+// binary if the test binary is static (CGO_ENABLED=0, no -race).
+func checkSandbox(t *testing.T, s *Store) error {
+	t.Helper()
+	executed, err := s.CheckVersionSandbox(context.Background())
+	if err == nil {
+		static, serr := selfIsStatic()
+		require.NoError(t, serr)
+		assert.Equal(t, static, executed, "the self-test runs the binary when it is static")
+	}
+	return err
+}
+
+// Run as the sandbox runs a release, the supervisor's binary prints the
+// self-test's version.
+func TestSelfTestRunPrintsItsVersion(t *testing.T) {
+	t.Parallel()
+	cmd := exec.Command(os.Args[0], "version")
+	cmd.Args[0] = "gnoland"
+	cmd.Env = []string{versionGoMaxProcs}
+	out, err := cmd.Output()
+	require.NoError(t, err)
+	v, err := parseVersionOutput(string(out))
+	require.NoError(t, err)
+	assert.Equal(t, selfTestVersion, v)
 }

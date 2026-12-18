@@ -359,13 +359,6 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 			return src.VerifyDigest(ctx, digest, version)
 		},
 	}
-	// The node runs all the same: preparation refuses every release
-	// (halt-not-ready, before the halt) until the sandbox works.
-	if err := store.CheckVersionSandbox(ctx); err != nil {
-		log.Error("the release check cannot run: every release will be refused until this is fixed", "err", err)
-	} else {
-		log.Info("release check sandbox ready", "same_user", sandbox.SameUser, "uid", sandbox.UID, "gid", sandbox.GID, "landlock", !sandbox.WithoutLandlock)
-	}
 	if !sandbox.SameUser && (sandbox.UID == sharedNobody || sandbox.GID == sharedNobody) {
 		log.Warn("the release check runs as nobody, which other processes on the host may share: set --version-check-user to a uid and gid of its own", "uid", sandbox.UID, "gid", sandbox.GID)
 	}
@@ -413,8 +406,11 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		Alerts:   alerts,
 		Metrics:  m,
 		NodeName: c.nodeName,
-		Role:     c.role,
-		ChainID:  plan.ChainID(),
+
+		VersionSandboxCheck: store.CheckVersionSandbox,
+		VersionSandboxInfo:  []any{"same_user", sandbox.SameUser, "uid", sandbox.UID, "gid", sandbox.GID, "landlock", !sandbox.WithoutLandlock},
+		Role:                c.role,
+		ChainID:             plan.ChainID(),
 
 		Stdout: io.Out(),
 		Stderr: io.Err(),

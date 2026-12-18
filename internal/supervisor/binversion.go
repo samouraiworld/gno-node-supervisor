@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"context"
+	"debug/elf"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -41,6 +43,14 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	if fi.Mode().Perm()&0o100 == 0 {
 		return "", fmt.Errorf("/%s is not executable", imageBinary)
 	}
+	return s.sandboxedVersion(ctx, bin, func() (*os.File, error) {
+		return os.OpenFile(bin, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	})
+}
+
+// sandboxedVersion runs `bin version` in the version sandbox, bin opened by
+// open once the version lock is held, and returns the version it prints.
+func (s *Store) sandboxedVersion(ctx context.Context, bin string, open func() (*os.File, error)) (string, error) {
 	if err := s.Sandbox.check(); err != nil {
 		return "", err
 	}
@@ -60,7 +70,7 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	f, err := os.OpenFile(bin, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := open()
 	if err != nil {
 		return "", err
 	}
@@ -194,12 +204,51 @@ func (s *Store) runSandboxed(ctx context.Context, cmd *exec.Cmd, status *statusP
 	return <-failed, err, killErr
 }
 
-// CheckVersionSandbox applies the version sandbox once, without running a
-// binary: a supervisor that cannot (it lacks CAP_SETUID, the kernel has no
-// Landlock) learns it when it starts, not at the next release. It stops
-// before the execveat, so a policy that refuses only that is found at the
-// first release. A release is refused all the same.
-func (s *Store) CheckVersionSandbox(ctx context.Context) error {
+// CheckVersionSandbox tests the version sandbox: a supervisor that cannot
+// apply it (it lacks CAP_SETUID, the kernel has no Landlock, a policy
+// refuses the execveat) learns it when it starts and before a halt, not at
+// the switch. It applies the sandbox once without running a binary, then,
+// unless executed is false, runs the supervisor's own binary in it as it
+// runs a release's: `gnoland version` through execveat, under every limit,
+// which must print selfTestOutput. A dynamically linked supervisor (cgo)
+// cannot run under Landlock, which a static gnoland can: it stops at the
+// dry run (executed false).
+func (s *Store) CheckVersionSandbox(ctx context.Context) (executed bool, err error) {
+	if err := s.dryRunVersionSandbox(ctx); err != nil {
+		return false, err
+	}
+	if static, err := selfIsStatic(); err != nil || !static {
+		return false, err
+	}
+	v, err := s.sandboxedVersion(ctx, sandboxSelf, func() (*os.File, error) { return os.Open(sandboxSelf) })
+	if err != nil {
+		return true, fmt.Errorf("self-test: %w", err)
+	}
+	if v != selfTestVersion {
+		return true, fmt.Errorf("self-test: the run printed version %q, not %q", v, selfTestVersion)
+	}
+	return true, nil
+}
+
+// selfIsStatic says the supervisor's binary has no program interpreter
+// (PT_INTERP): a static binary, which runs with no file but its own.
+var selfIsStatic = sync.OnceValues(func() (bool, error) {
+	f, err := elf.Open(sandboxSelf)
+	if err != nil {
+		return false, fmt.Errorf("self-test: %w", err)
+	}
+	defer f.Close()
+	for _, p := range f.Progs {
+		if p.Type == elf.PT_INTERP {
+			return false, nil
+		}
+	}
+	return true, nil
+})
+
+// dryRunVersionSandbox applies the version sandbox once and stops before
+// the execveat.
+func (s *Store) dryRunVersionSandbox(ctx context.Context) error {
 	if err := s.Sandbox.check(); err != nil {
 		return err
 	}

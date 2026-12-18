@@ -768,3 +768,38 @@ func TestLiveConfirmedSameReleaseHaltPassed(t *testing.T) {
 	assert.Equal(t, []string{"start v1.2.0 80"}, h.runs(t))
 	assert.Nil(t, h.state(t).Pending)
 }
+
+// The release check's sandbox is tested at start, before the halt and at
+// each switch. A failure raises version-sandbox-failed and changes nothing
+// else: the switches go on.
+func TestVersionSandboxTestedAtStartHaltAndSwitch(t *testing.T) {
+	chain := liveChain()
+	chain.StayAt = liveHalt
+	h, _ := newLiveHarness(t, chain)
+	var calls atomic.Int32
+	h.cfg.VersionSandboxCheck = func(context.Context) (bool, error) {
+		calls.Add(1)
+		return true, errors.New("landlock refused")
+	}
+	require.NoError(t, h.run(t, chain.Tip))
+
+	assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60", "start v1.3.0 75"}, h.runs(t), h.logs.String())
+	logs := h.logs.String()
+	assert.Equal(t, 1, strings.Count(logs, "alert=version-sandbox-failed at=start"), logs)
+	assert.GreaterOrEqual(t, strings.Count(logs, "alert=version-sandbox-failed at=halt"), 1, logs)
+	// The ledger's halts at 30 and 60, and the live halt at 75.
+	assert.Equal(t, 3, strings.Count(logs, "alert=version-sandbox-failed at=switch"), logs)
+	assert.Contains(t, logs, "the release check cannot run")
+	assert.NotContains(t, logs, "release check sandbox ready")
+	assert.Equal(t, int32(strings.Count(logs, "alert=version-sandbox-failed")), calls.Load())
+
+	// Passing: the start logs the line a deployment's readiness check waits
+	// for, and nothing is raised.
+	h2, _ := newLiveHarness(t, chain)
+	h2.cfg.VersionSandboxCheck = func(context.Context) (bool, error) { return true, nil }
+	h2.cfg.VersionSandboxInfo = []any{"same_user", true}
+	require.NoError(t, h2.run(t, chain.Tip))
+	logs = h2.logs.String()
+	assert.Equal(t, 1, strings.Count(logs, `msg="release check sandbox ready" same_user=true self_test_executed=true`), logs)
+	assert.NotContains(t, logs, "version-sandbox-failed")
+}
