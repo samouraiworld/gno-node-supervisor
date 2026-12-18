@@ -198,6 +198,11 @@ func ParseVersionUser(s string) (uid, gid uint32, err error) {
 	return uint32(u64), uint32(g64), nil
 }
 
+// SetNotDumpable keeps other processes of the supervisor's user, gnoland
+// among them, from tracing the supervisor or reading its memory and its
+// initial environment through /proc. A process it starts is dumpable again.
+func SetNotDumpable() error { return setNotDumpable() }
+
 // isHelper says the process was started as one of the helpers.
 func isHelper() bool {
 	if len(os.Args) < 2 {

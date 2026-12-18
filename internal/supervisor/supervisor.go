@@ -615,7 +615,7 @@ func (c Config) runChild(ctx context.Context, l *live, leg Leg, art Artifact) (i
 	if perr != nil {
 		return -1, childEvent{}, perr
 	}
-	cmd.Env = append(os.Environ(), "GNOROOT="+art.GnoRoot)
+	cmd.Env = append(nodeEnv(os.Environ()), "GNOROOT="+art.GnoRoot)
 	cmd.Stdout, cmd.Stderr = c.Stdout, c.Stderr
 	cmd.SysProcAttr = childAttrs()
 
@@ -902,4 +902,20 @@ func (c Config) watchLive(ctx context.Context, l *live, leg Leg, events chan<- c
 			stallWarned = true
 		}
 	}
+}
+
+// supervisorEnvPrefix names the supervisor's own environment variables
+// (GNOSUPERVISOR_WEBHOOK_URL, say): none reaches gnoland.
+const supervisorEnvPrefix = "GNOSUPERVISOR_"
+
+// nodeEnv is the environment gnoland runs with: the supervisor's, without
+// its own variables.
+func nodeEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, supervisorEnvPrefix) {
+			out = append(out, kv)
+		}
+	}
+	return out
 }

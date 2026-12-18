@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,9 +35,14 @@ import (
 // floor before it; and it fails a block its version does not run, as a
 // wrong app hash would.
 const (
-	fakeEnv      = "GNOSUPERVISOR_FAKE_GNOLAND"
-	statusEnv    = "GNOSUPERVISOR_TEST_STATUS"
-	fakeChainEnv = "GNOSUPERVISOR_FAKE_CHAIN"
+	// Not GNOSUPERVISOR_*: the supervisor keeps those from gnoland.
+	fakeEnv      = "SUPERVISORTEST_FAKE_GNOLAND"
+	statusEnv    = "SUPERVISORTEST_STATUS"
+	readEnvEnv   = "SUPERVISORTEST_READ_ENV"
+	fakeChainEnv = "SUPERVISORTEST_FAKE_CHAIN"
+	// fakeWebhook is set for every supervisor test that runs the fake
+	// gnoland, which refuses to start when it gets it.
+	fakeWebhook = "https://alerts.invalid/hook"
 )
 
 type fakeChain struct {
@@ -85,6 +93,11 @@ func TestMain(m *testing.M) {
 	if os.Getenv(fakeEnv) == "1" {
 		os.Exit(fakeGnoland(os.Args[1:]))
 	}
+	if mode := os.Getenv(readEnvEnv); mode != "" {
+		// TestSetNotDumpable: can a child read this process's
+		// environment?
+		os.Exit(readOwnEnvFromChild(mode == "not-dumpable"))
+	}
 	code := m.Run()
 	for _, f := range testCleanups {
 		f()
@@ -109,6 +122,12 @@ func fakeGnoland(args []string) int {
 	var chain fakeChain
 	if err := json.Unmarshal([]byte(os.Getenv(fakeChainEnv)), &chain); err != nil {
 		return 65
+	}
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "GNOSUPERVISOR_") {
+			fmt.Fprintf(os.Stderr, "the supervisor passed %s to gnoland\n", kv)
+			return 67
+		}
 	}
 	vb, err := os.ReadFile(filepath.Join(*gnoroot, "VERSION"))
 	if err != nil || os.Getenv("GNOROOT") != *gnoroot {
@@ -311,6 +330,7 @@ func newHarness(t *testing.T, chain fakeChain) *harness {
 	require.NoError(t, err)
 	t.Setenv(fakeEnv, "1")
 	t.Setenv(fakeChainEnv, string(data))
+	t.Setenv("GNOSUPERVISOR_WEBHOOK_URL", fakeWebhook)
 
 	dataDir := t.TempDir()
 	logs := &syncBuffer{}
@@ -592,4 +612,53 @@ func TestRunKillsAChildThatIgnoresSIGTERM(t *testing.T) {
 	require.NoError(t, h.run(t, chain.Tip))
 	assert.Less(t, time.Since(start), 20*time.Second)
 	assert.Contains(t, h.logs.String(), "gnoland did not stop in time; killing it")
+}
+
+// gnoland gets the supervisor's environment without its own variables.
+func TestNodeEnv(t *testing.T) {
+	t.Parallel()
+	env := []string{"HOME=/root", "GNOSUPERVISOR_WEBHOOK_URL=https://alerts.invalid/hook", "PATH=/usr/bin",
+		"GNOSUPERVISOR_ANYTHING=x", "GNOSUPERVISOR_=", "MY_GNOSUPERVISOR_X=kept"}
+	assert.Equal(t, []string{"HOME=/root", "PATH=/usr/bin", "MY_GNOSUPERVISOR_X=kept"}, nodeEnv(env))
+}
+
+// readOwnEnvFromChild has a child process of the same user read this
+// process's /proc/<pid>/environ: 0 if it could, 1 if it could not.
+func readOwnEnvFromChild(notDumpable bool) int {
+	if notDumpable {
+		if err := SetNotDumpable(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+	}
+	if err := exec.Command("cat", fmt.Sprintf("/proc/%d/environ", os.Getpid())).Run(); err != nil {
+		return 1
+	}
+	return 0
+}
+
+// The supervisor is not dumpable: gnoland, a process of the same user when
+// the supervisor is not root, cannot read its initial environment, which
+// may hold the webhook URL.
+func TestSetNotDumpable(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux only")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any process's environment")
+	}
+	run := func(mode string) int {
+		cmd := exec.Command(os.Args[0], "-test.run=^$")
+		cmd.Env = append(os.Environ(), readEnvEnv+"="+mode)
+		err := cmd.Run()
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return ee.ExitCode()
+		}
+		require.NoError(t, err)
+		return 0
+	}
+	require.Equal(t, 0, run("dumpable"), "a child of the same user should read a dumpable process's environment")
+	require.Equal(t, 1, run("not-dumpable"))
 }

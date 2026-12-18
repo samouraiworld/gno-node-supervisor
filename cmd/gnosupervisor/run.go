@@ -146,6 +146,12 @@ and --gnoroot-dir, which the supervisor sets.`,
 }
 
 func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) error {
+	// gnoland runs as the supervisor's user when the supervisor is not
+	// root (deploy/compose.yml): it must not read the supervisor's memory,
+	// nor its initial environment, through /proc.
+	if err := supervisor.SetNotDumpable(); err != nil {
+		return err
+	}
 	if c.ledger == "" {
 		return errors.New("--ledger is required")
 	}
@@ -311,7 +317,8 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 
 	var alerts supervisor.Alerter
 	url := os.Getenv(alert.EnvWebhookURL)
-	// Not passed on to gnoland, whose environment is the supervisor's.
+	// gnoland gets no GNOSUPERVISOR_* variable (see the supervisor's
+	// nodeEnv); unset here as well.
 	if err := os.Unsetenv(alert.EnvWebhookURL); err != nil {
 		return err
 	}
