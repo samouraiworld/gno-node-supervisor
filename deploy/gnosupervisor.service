@@ -5,7 +5,9 @@
 # from the data directory (its state file and the node's height): it cannot
 # bring an old gnoland back after a halt. Exit code 3 is a stop the operator
 # lifts (gnosupervisor resume, or gnosupervisor switch in prepare-only mode;
-# with --heal, also a crash loop): systemd must not restart on it.
+# with --heal, also a crash loop): systemd must not restart on it. A stop on
+# SIGTERM exits with code 143 (130 on SIGINT), which systemctl stop must not
+# count a failure.
 #
 # Heal (--heal, docs/heal.md) restarts a stuck node: disable the node's other
 # healer (the Ansible autoheal timer) first. Alerts go to the webhook in
@@ -34,6 +36,7 @@ EnvironmentFile=-/etc/gnosupervisor/env
 Restart=on-failure
 RestartSec=10s
 RestartPreventExitStatus=3
+SuccessExitStatus=130 143
 # The supervisor stops gnoland itself (SIGTERM, then SIGKILL after
 # --stop-timeout, 60 s): give it longer, and signal only the supervisor.
 KillMode=mixed
