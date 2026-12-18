@@ -44,9 +44,6 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	if err := s.Sandbox.check(); err != nil {
 		return "", err
 	}
-	if s.stuckRun.Load() {
-		return "", errors.New("version sandbox: an earlier run could not be stopped and may still be alive: restart the supervisor")
-	}
 	lock, err := s.versionLock(ctx)
 	if err != nil {
 		return "", err
@@ -55,6 +52,11 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	// by the goroutine that reaps it.
 	var held io.Closer = lock
 	defer func() { held.Close() }()
+	// Read under the lock: a run that cannot be stopped is marked while
+	// its lock is held, so a run that waited for the lock sees the mark.
+	if err := s.checkNotStuck(); err != nil {
+		return "", err
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -214,6 +216,9 @@ func (s *Store) CheckVersionSandbox(ctx context.Context) error {
 	}
 	var held io.Closer = lock
 	defer func() { held.Close() }()
+	if err := s.checkNotStuck(); err != nil {
+		return err
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	k, err := s.Sandbox.startKiller(killerLife(defaultVersionTimeout))
@@ -243,6 +248,15 @@ func (s *Store) CheckVersionSandbox(ctx context.Context) error {
 		return fmt.Errorf("version sandbox: %w (%q)", err, truncate(stderr.String(), stderrInError))
 	case killErr != nil:
 		return fmt.Errorf("version sandbox: stopping the dry run: %w", killErr)
+	}
+	return nil
+}
+
+// checkNotStuck refuses a run after one that could not be stopped: runs of
+// the same user must not meet. Call it with the version lock held.
+func (s *Store) checkNotStuck() error {
+	if s.stuckRun.Load() {
+		return errors.New("version sandbox: an earlier run could not be stopped and may still be alive: restart the supervisor")
 	}
 	return nil
 }

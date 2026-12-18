@@ -561,3 +561,39 @@ func TestVersionSandboxRefusesAfterAStuckRun(t *testing.T) {
 	_, err := s.Prepare(context.Background(), imageLeg(t, reg, "v1.9.0"))
 	require.ErrorContains(t, err, "an earlier run could not be stopped")
 }
+
+// A run that waits for the version lock while another run is marked stuck
+// is refused once it holds the lock: the mark is read under the lock.
+func TestVersionSandboxReadsTheStuckMarkUnderTheLock(t *testing.T) {
+	t.Parallel()
+	s := &Store{Dir: t.TempDir(), Log: discard, Sandbox: testSandbox()}
+	if os.Geteuid() == 0 {
+		s.Sandbox = VersionSandbox{UID: 65534, GID: 65534, WithoutLandlock: true}
+	}
+	bin := filepath.Join(t.TempDir(), "gnoland")
+	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\necho 'gnoland version: v1.9.0'\n"), 0o755))
+
+	for name, run := range map[string]func() error{
+		"release":   func() error { _, err := s.binaryVersion(context.Background(), bin); return err },
+		"self-test": func() error { return s.CheckVersionSandbox(context.Background()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s.stuckRun.Store(false)
+			lock, err := s.versionLock(context.Background())
+			require.NoError(t, err)
+			done := make(chan error, 1)
+			go func() { done <- run() }()
+			// The run waits for the lock; meanwhile the run that holds it
+			// cannot be stopped.
+			time.Sleep(500 * time.Millisecond)
+			select {
+			case err := <-done:
+				t.Fatalf("the run did not wait for the lock: %v", err)
+			default:
+			}
+			s.stuckRun.Store(true)
+			require.NoError(t, lock.Close())
+			require.ErrorContains(t, <-done, "an earlier run could not be stopped")
+		})
+	}
+}
