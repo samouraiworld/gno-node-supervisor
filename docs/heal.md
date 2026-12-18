@@ -57,7 +57,7 @@ Every alert is a log line `alert=<event>`. When `GNOSUPERVISOR_WEBHOOK_URL` is s
  "version":"v1.9.0","detail":"condition=behind-stuck for=10m2s","time":"2026-12-10T12:00:00Z"}
 ```
 
-The URL is read from the environment only, because it often carries a token. It is never logged, and the supervisor's errors leave it out. Alerts are queued and sent in the background with one retry, so a webhook that is down never holds the supervisor back. `--node-name` (default: the host name) and `--role` label every alert. They go to the webhook's operator with the validator address and error texts: set `--node-name` if the host name should not. The supervisor removes the variable from its environment once read, so gnoland never inherits it. A redirect from the webhook counts as a failed delivery and is not followed.
+The URL is read from the environment only, because it often carries a token. It is never logged, and the supervisor's errors leave it out. Alerts are queued and sent in the background with one retry, so a webhook that is down never holds the supervisor back. `--node-name` (default: the host name) and `--role` label every alert. They go to the webhook's operator with the validator address and error texts: set `--node-name` if the host name should not. The supervisor removes the variable from its environment once read, and gnoland gets no `GNOSUPERVISOR_*` variable. The supervisor is also not dumpable, so gnoland, which runs as the supervisor's user when that user is not root, cannot read the supervisor's initial environment through `/proc`. A redirect from the webhook counts as a failed delivery and is not followed.
 
 Heal raises the following alerts. A lasting condition is raised again every 30 minutes.
 
@@ -72,10 +72,11 @@ Heal raises the following alerts. A lasting condition is raised again every 30 m
 | `halt-unknown` | stuck, and the halt state is unknown: no restart |
 | `validator-down` | `--role validator`: gnoland has not run for `--downtime-alert-after` (5 min) |
 | `validator-missing-signatures` | `--role validator`: `--missed-blocks-alert` (20) consecutive blocks without our signature |
+| `validator-not-in-set` | `--role validator`: the node's key is not in the validator set of the latest block checked; it signs nothing (alert only) |
 
 The halt and switch alerts of milestone 2 (`halt-scheduled`, `halt-ready`, `switching`, `switch-done`, `switch-failed`, and the others) go to the webhook too.
 
-The signature check reads the validator address from `/status`, never from a key file. It then reads each new block's commit (`/commit`), and the validator set (`/validators`) when the address is missing from the commit. It works with a remote signer (tmkms), where gnoland keeps syncing while the signer is unreachable.
+The signature check reads the validator address from `/status`, never from a key file. It then reads each new block's commit (`/commit`), and the validator set (`/validators`) when the address is missing from the commit. It works with a remote signer (tmkms), where gnoland keeps syncing while the signer is unreachable. A block whose validator set lacks the address is no miss; while the latest block checked lacks it, `validator-not-in-set` is raised instead (a key that left the set, or a node started with the wrong key).
 
 ## Metrics
 
@@ -89,7 +90,7 @@ The signature check reads the validator address from `/status`, never from a key
 | `gnosupervisor_node_up`, `gnosupervisor_node_height`, `gnosupervisor_last_block_age_seconds` | the node |
 | `gnosupervisor_heal_condition{condition}`, `gnosupervisor_heal_blocked` | the heal class, and whether the halt guard holds heal back |
 | `gnosupervisor_heal_restarts_total{reason}`, `gnosupervisor_heal_budget_left` | restarts by reason (a condition, or `crash`), restarts left |
-| `gnosupervisor_alerts_total{event}`, `gnosupervisor_validator_missed_blocks` | alerts, consecutive missed signatures |
+| `gnosupervisor_alerts_total{event}`, `gnosupervisor_validator_missed_blocks`, `gnosupervisor_validator_in_set` | alerts, consecutive missed signatures, whether the node's key is in the validator set (`--role validator`) |
 | `gnosupervisor_restore_step{step}`, `gnosupervisor_restores_total{result}`, `gnosupervisor_restore_budget_left` | the snapshot restore ([`restore.md`](restore.md)) |
 
 ## Replacing the Ansible autoheal, node by node

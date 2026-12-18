@@ -42,6 +42,7 @@ type Metrics struct {
 	healBlocked   prometheus.Gauge
 	alerts        *prometheus.CounterVec
 	missedBlocks  prometheus.Gauge
+	inSet         prometheus.Gauge
 	restoreStep   *prometheus.GaugeVec
 	restores      *prometheus.CounterVec
 	restoresLeft  prometheus.Gauge
@@ -97,6 +98,9 @@ func New() *Metrics {
 		missedBlocks: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "gnosupervisor_validator_missed_blocks", Help: "Consecutive blocks whose commit lacks the node's validator signature.",
 		}),
+		inSet: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "gnosupervisor_validator_in_set", Help: "1 while the node's key is in the validator set of the latest block checked, 0 while it is not (--role validator).",
+		}),
 		restoreStep: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "gnosupervisor_restore_step", Help: "The step of the snapshot restore in progress (1 for the current one; none while no restore runs).",
 		}, []string{"step"}),
@@ -109,7 +113,7 @@ func New() *Metrics {
 	}
 	m.reg.MustRegister(m.running, m.targetVersion, m.pendingHalt, m.supState, m.childUp, m.height,
 		m.blockAge, m.condition, m.healRestarts, m.budgetLeft, m.healBlocked, m.alerts, m.missedBlocks,
-		m.restoreStep, m.restores, m.restoresLeft)
+		m.inSet, m.restoreStep, m.restores, m.restoresLeft)
 	return m
 }
 
@@ -228,6 +232,18 @@ func (m *Metrics) Missed(n int) {
 		return
 	}
 	m.missedBlocks.Set(float64(n))
+}
+
+// InValidatorSet records whether the node's key is in the validator set.
+func (m *Metrics) InValidatorSet(in bool) {
+	if m == nil {
+		return
+	}
+	if in {
+		m.inSet.Set(1)
+	} else {
+		m.inSet.Set(0)
+	}
 }
 
 // Handler serves the metrics.
