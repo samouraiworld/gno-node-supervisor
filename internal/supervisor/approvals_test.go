@@ -130,7 +130,7 @@ func TestLiveUnapprovedReleaseNeverRuns(t *testing.T) {
 			}))
 
 			logs := h.logs.String()
-			assert.Equal(t, 1, strings.Count(logs, "alert=halt-not-approved"), "alerted once, then logged at each retry")
+			assert.Equal(t, 2, strings.Count(logs, "alert=halt-not-approved"), "alerted once, once more at the halt, then logged at each retry")
 			if name == "other digest" {
 				assert.Contains(t, logs, "is approved at sha256:eee")
 			}

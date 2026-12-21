@@ -45,10 +45,12 @@ type live struct {
 	// checked is the release this run prepared or checked, under prepMu
 	// (checkedKey): the switch does not check it again.
 	checked string
-	// notApproved is the last halt-not-approved alert, under prepMu
-	// (prepFailed).
-	notApproved     string
-	notApprovedLast time.Time
+	// notApproved is when each halt-not-approved alert was last sent,
+	// under prepMu (prepFailed).
+	notApproved map[string]time.Time
+	// prepErr is the last failure of the background preparation running
+	// now, under prepMu: the switch, waiting for it, names its cause.
+	prepErr error
 
 	// restartedAt is the halt the running release was restarted past (its
 	// floor met already), under mu: it is not scheduled again.
@@ -78,6 +80,14 @@ func (l *live) wasChecked(p Pending) bool {
 	l.prepMu.Lock()
 	defer l.prepMu.Unlock()
 	return l.checked == checkedKey(p)
+}
+
+// lastPrepErr is the last failure of the background preparation, if one
+// runs.
+func (l *live) lastPrepErr() error {
+	l.prepMu.Lock()
+	defer l.prepMu.Unlock()
+	return l.prepErr
 }
 
 // preparing reports whether a background preparation for p runs.
@@ -307,7 +317,7 @@ func (l *live) prepare(running string, p Pending) {
 		defer func() {
 			l.prepMu.Lock()
 			if l.prepKey == key {
-				l.prepKey = ""
+				l.prepKey, l.prepErr = "", nil
 			}
 			l.prepMu.Unlock()
 		}()
@@ -327,6 +337,11 @@ func (l *live) prepare(running string, p Pending) {
 			if errors.Is(err, errHaltChanged) {
 				return
 			}
+			l.prepMu.Lock()
+			if l.prepKey == key {
+				l.prepErr = err
+			}
+			l.prepMu.Unlock()
 			wait := l.c.prepareBackoff(attempt)
 			l.prepFailed(false, err, "halt_height", p.Height, "floor", p.Floor, "err", err, "retry_in", wait)
 			select {
@@ -461,9 +476,13 @@ func (l *live) prepFailed(atHalt bool, err error, args ...any) {
 	}
 	key, now := fmt.Sprintf("%t %v", atHalt, err), time.Now()
 	l.prepMu.Lock()
-	quiet := l.notApproved == key && now.Sub(l.notApprovedLast) < notApprovedEvery
+	last, seen := l.notApproved[key]
+	quiet := seen && now.Sub(last) < notApprovedEvery
 	if !quiet {
-		l.notApproved, l.notApprovedLast = key, now
+		if l.notApproved == nil {
+			l.notApproved = map[string]time.Time{}
+		}
+		l.notApproved[key] = now
 	}
 	l.prepMu.Unlock()
 	if quiet {
@@ -602,6 +621,7 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 	if c.Releases == nil {
 		return fmt.Errorf("the chain halted at %d for %s, and no release source is configured", p.Height, p.Floor)
 	}
+	waiting := false
 	for {
 		// A release an earlier run marked ready is checked again before the
 		// switch is recorded (a supervisor started at the halt has not checked
@@ -627,13 +647,16 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 		}
 		// Make sure the release is in the cache and verified; at the halt, a
 		// node without it stays stopped while preparation is retried.
-		waiting := false
 		// A halt recorded for the release that ran then has no image: prepare
 		// one if the release that runs now does not meet the floor.
 		for attempt := 0; !p.Ready || p.Digest == ""; {
 			if l.preparing(*p) {
 				if !waiting {
-					c.alert("halt-not-ready", "halt_height", p.Height, "floor", p.Floor, "note", "the node stays stopped at the halt until its release is ready")
+					if err := l.lastPrepErr(); errors.Is(err, ErrNotApproved) {
+						l.prepFailed(true, err, "halt_height", p.Height, "floor", p.Floor, "err", err, "note", "the node stays stopped at the halt")
+					} else {
+						c.alert("halt-not-ready", "halt_height", p.Height, "floor", p.Floor, "note", "the node stays stopped at the halt until its release is ready")
+					}
 					waiting = true
 				}
 				// A background preparation runs: wait for it rather than race it.
