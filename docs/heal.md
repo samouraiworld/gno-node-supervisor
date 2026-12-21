@@ -73,6 +73,7 @@ Heal raises the following alerts. A lasting condition is raised again every 30 m
 | `validator-down` | `--role validator`: gnoland has not run for `--downtime-alert-after` (5 min) |
 | `validator-missing-signatures` | `--role validator`: `--missed-blocks-alert` (20) consecutive blocks without our signature |
 | `validator-not-in-set` | `--role validator`: the node's key is not in the validator set of the latest block checked; it signs nothing (alert only) |
+| `operator-hold` | the operator's hold (`gnosupervisor hold`) keeps gnoland stopped; raised once per hold. `validator-down` is not raised while it lasts |
 
 The halt and switch alerts of milestone 2 (`halt-scheduled`, `halt-ready`, `switching`, `switch-done`, `switch-failed`, and the others) go to the webhook too, and so does `version-sandbox-failed`: the self-test of the release check's sandbox failed (`at=start`, `at=halt` while a halt's release is prepared, `at=switch`), so the release check most likely refuses every release until it is fixed (README, Artifacts); raised again every 30 minutes while it lasts. At a switch it is an alert only: the release starting then was checked before.
 
@@ -84,7 +85,7 @@ The signature check reads the validator address from `/status`, never from a key
 
 | Metric | |
 | --- | --- |
-| `gnosupervisor_state{state}` | `running`, `waiting` (node stopped) or `heal-exhausted` |
+| `gnosupervisor_state{state}` | `running`, `waiting` (node stopped), `heal-exhausted` or `held` (the operator's hold keeps the node stopped) |
 | `gnosupervisor_running_version_info{version}`, `gnosupervisor_target_version_info{version}` | release running, release prepared for the pending halt |
 | `gnosupervisor_pending_halt_height` | the halt the chain scheduled (0: none) |
 | `gnosupervisor_node_up`, `gnosupervisor_node_height`, `gnosupervisor_last_block_age_seconds` | the node |

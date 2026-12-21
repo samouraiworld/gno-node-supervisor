@@ -37,7 +37,7 @@ func main() {
 		commands.NewEmptyConfig(),
 		commands.HelpExec,
 	)
-	cmd.AddSubCommands(newRunCmd(io), newStatusCmd(io), newSwitchCmd(io), newResumeCmd(io), newInitCmd(io), newRestoreCmd(io))
+	cmd.AddSubCommands(newRunCmd(io), newStatusCmd(io), newSwitchCmd(io), newResumeCmd(io), newInitCmd(io), newRestoreCmd(io), newHoldCmd(io), newUnholdCmd(io))
 	err := cmd.ParseAndRun(ctx, os.Args[1:])
 	code := exitCode(err, sig())
 	if code != 0 && err != nil && !errors.Is(err, flag.ErrHelp) && code < 128 {

@@ -525,6 +525,9 @@ func (c Config) watchDown(ctx context.Context, d *downtime) {
 		case <-t.C:
 		}
 		down, downFor := d.down()
+		if h, _ := ReadHold(c.DataDir); h != nil {
+			down = false // stopped by the operator's hold, which alerted operator-hold
+		}
 		if !down || downFor < c.Heal.DowntimeAlertAfter {
 			rep.clear("validator-down")
 			continue

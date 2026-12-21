@@ -44,11 +44,16 @@ func newStatusCmd(io commands.IO) *commands.Command {
 			if err != nil {
 				return err
 			}
-			out, err := json.MarshalIndent(statusOf(st, time.Now()), "", "  ")
+			out := statusOf(st, time.Now())
+			out.Hold, err = supervisor.ReadHold(cfg.dataDir)
+			if err != nil {
+				out.HoldErr = err.Error()
+			}
+			b, err := json.MarshalIndent(out, "", "  ")
 			if err != nil {
 				return err
 			}
-			io.Println(string(out))
+			io.Println(string(b))
 			return nil
 		},
 	)
@@ -59,6 +64,10 @@ func newStatusCmd(io commands.IO) *commands.Command {
 type status struct {
 	*supervisor.State
 	HealBudgetLeft *int `json:"heal_budget_left,omitempty"`
+	// Hold is the operator's hold (gnosupervisor hold), which is not in the
+	// state file.
+	Hold    *supervisor.Hold `json:"hold,omitempty"`
+	HoldErr string           `json:"hold_err,omitempty"`
 }
 
 func statusOf(st *supervisor.State, now time.Time) status {
@@ -373,6 +382,9 @@ func execRestore(ctx context.Context, cfg *restoreCfg, io commands.IO) error {
 	}
 	if r := st.Restoring; r != nil {
 		return fmt.Errorf("a restore of %s is in progress (step %s)", r.Snapshot, r.Step)
+	}
+	if h, _ := supervisor.ReadHold(dataDir); h != nil {
+		return errors.New("the operator's hold keeps gnoland stopped: run gnosupervisor unhold first")
 	}
 	req := supervisor.RestoreRequest{ForceNetworkStall: cfg.forceStall, At: time.Now().UTC()}
 	if err := supervisor.WriteRestoreRequest(dataDir, req); err != nil {

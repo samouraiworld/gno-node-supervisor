@@ -117,7 +117,7 @@ func CheckRestorePaths(dataDir string, db NodeDB) error {
 	}
 	keep := []string{data, filepath.Join(data, "secrets"), filepath.Join(data, "config"),
 		filepath.Join(data, StateFile), filepath.Join(data, LockFile), filepath.Join(data, RestoreRequestFile),
-		filepath.Join(data, HaltMarkerFile)}
+		filepath.Join(data, HaltMarkerFile), filepath.Join(data, HoldFile)}
 	for _, k := range db.KeepPaths() {
 		r, err := resolve(k)
 		if err != nil {

@@ -57,6 +57,7 @@ const (
 	StateRunning       = "running"
 	StateWaiting       = "waiting" // the node is stopped, the supervisor runs
 	StateHealExhausted = "heal-exhausted"
+	StateHeld          = "held" // the operator's hold keeps the node stopped
 )
 
 // New returns the metrics, registered on a fresh registry.

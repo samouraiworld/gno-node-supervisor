@@ -193,3 +193,38 @@ func TestResumeClearsRestores(t *testing.T) {
 	assert.Nil(t, got.Heal.Exhausted)
 	assert.Empty(t, got.Heal.Restores)
 }
+
+// hold and unhold work beside a running supervisor (they take no lock);
+// status shows the hold.
+func TestHoldAndUnhold(t *testing.T) {
+	dir := t.TempDir()
+	run := func(cmd func(commands.IO) *commands.Command, args ...string) error {
+		return cmd(commands.NewTestIO()).ParseAndRun(context.Background(), append([]string{"--data-dir", dir}, args...))
+	}
+	lock, err := supervisor.Lock(dir)
+	require.NoError(t, err)
+	defer lock.Close()
+
+	require.ErrorContains(t, run(newUnholdCmd), "no hold is set")
+	require.NoError(t, run(newHoldCmd, "--reason", "failover"))
+	h, err := supervisor.ReadHold(dir)
+	require.NoError(t, err)
+	require.NotNil(t, h)
+	assert.Equal(t, "failover", h.Reason)
+	require.NoError(t, run(newHoldCmd, "--reason", "other")) // kept
+	h, err = supervisor.ReadHold(dir)
+	require.NoError(t, err)
+	assert.Equal(t, "failover", h.Reason)
+	require.ErrorContains(t, run(newRestoreCmd), "unhold first")
+	tio := commands.NewTestIO()
+	out := &strings.Builder{}
+	tio.SetOut(commands.WriteNopCloser(out))
+	require.NoError(t, newStatusCmd(tio).ParseAndRun(context.Background(), []string{"--data-dir", dir}))
+	assert.Contains(t, out.String(), `"reason": "failover"`)
+
+	require.NoError(t, run(newUnholdCmd))
+	h, err = supervisor.ReadHold(dir)
+	require.NoError(t, err)
+	assert.Nil(t, h)
+	require.Error(t, run(newHoldCmd, "--data-dir", filepath.Join(dir, "missing")))
+}

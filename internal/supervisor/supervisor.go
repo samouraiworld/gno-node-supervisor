@@ -184,6 +184,14 @@ func Run(ctx context.Context, c Config) error {
 	// panicked: the halt the node exited at with code 2 (any panic) before.
 	var probed, panicked int64
 	for {
+		if c.waitHold(ctx, l) {
+			// Lifted: everything is read again from the data directory.
+			if ctx.Err() != nil {
+				return nil
+			}
+			failures = 0
+			continue
+		}
 		if r := l.restoring(); r != nil && (r.Step == RestoreDownload || r.Step == RestoreExtract || r.Step == RestoreCheck) {
 			// No watcher runs now: a restore it left before the swap (its
 			// child exited meanwhile) is dropped, the node untouched.
@@ -302,6 +310,9 @@ func Run(ctx context.Context, c Config) error {
 			}
 		}
 
+		if h, _ := ReadHold(c.DataDir); h != nil {
+			continue // set while the release was prepared: waitHold
+		}
 		c.Log.Info("starting gnoland", "version", leg.Version, "next_block", height+1,
 			"range_from", leg.Range.From, "range_to", leg.Range.To, "digest", art.Digest)
 		code, ev, err := c.runChild(ctx, l, leg, art)
@@ -340,6 +351,14 @@ func Run(ctx context.Context, c Config) error {
 			if err := l.rollbackRestore(ev.rollback); err != nil {
 				return err
 			}
+			failures = 0
+			continue
+		}
+		if ev.held && code != 2 {
+			// Stopped for the operator's hold. Code 2 (a panic, a halt among
+			// them) as it was stopped is handled as any exit, the hold
+			// waited for at the next iteration.
+			c.Log.Info("gnoland stopped for the operator's hold", "exit_code", code)
 			failures = 0
 			continue
 		}
@@ -618,6 +637,8 @@ type childEvent struct {
 	restore *restorePlan
 	// rollback: the restored node did not catch up in time; stopped.
 	rollback string
+	// held: the operator set a hold (HoldFile); stopped.
+	held bool
 }
 
 // runChild runs gnoland start on the data directory until it exits, or
@@ -681,6 +702,9 @@ func (c Config) runChild(ctx context.Context, l *live, leg Leg, art Artifact) (i
 	events := make(chan childEvent, 1)
 	watchCtx, stopWatch := context.WithCancel(ctx)
 	var watcher sync.WaitGroup
+	watcher.Go(func() {
+		c.watchHold(watchCtx, events)
+	})
 	switch {
 	case c.Live == nil:
 		// Nothing to watch with; a switch is confirmed by the process
