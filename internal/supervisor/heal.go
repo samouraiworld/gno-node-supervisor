@@ -432,6 +432,7 @@ type signatures struct {
 	last   int64 // the last height checked
 	missed int   // consecutive blocks without our signature
 	inSet  bool  // the node's key is in the validator set of block last
+	known  bool  // at least one block was checked: missed and inSet hold
 }
 
 // maxCommitsPerPoll bounds the commits read in one poll; a node far behind
@@ -451,7 +452,6 @@ func (c Config) checkSignatures(ctx context.Context, rep *repeater, sig *signatu
 	if sig.last == 0 || top-sig.last > maxCommitsPerPoll {
 		sig.last = top - 1
 	}
-	checked := false
 	for h := sig.last + 1; h <= top; h++ {
 		signed, inSet, err := c.Probe.Signed(ctx, h, s.Validator)
 		if err != nil {
@@ -463,9 +463,12 @@ func (c Config) checkSignatures(ctx context.Context, rep *repeater, sig *signatu
 		default:
 			sig.missed++
 		}
-		sig.last, sig.inSet, checked = h, inSet, true
+		sig.last, sig.inSet, sig.known = h, inSet, true
 	}
-	if !checked {
+	// No new block checked (a frozen height, a failed read): the state of
+	// the last block checked still holds, and its alerts are raised again
+	// every AlertRepeat.
+	if !sig.known {
 		return
 	}
 	c.Metrics.InValidatorSet(sig.inSet)

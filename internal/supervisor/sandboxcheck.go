@@ -37,7 +37,9 @@ func (c *Config) checkVersionSandbox(ctx context.Context, at string) {
 	if ctx.Err() != nil {
 		return
 	}
-	c.Metrics.VersionSandbox(err == nil)
+	// A dry run alone proves no exec: the gauge says 1 only after a binary
+	// ran in the sandbox.
+	c.Metrics.VersionSandbox(err == nil && executed)
 	raise, recovered := c.sandboxState.record(err != nil, c.sandboxRepeat())
 	if err != nil {
 		note := "the release check most likely refuses every release until this is fixed"

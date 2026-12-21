@@ -91,7 +91,7 @@ The signature check reads the validator address from `/status`, never from a key
 | `gnosupervisor_heal_condition{condition}`, `gnosupervisor_heal_blocked` | the heal class, and whether the halt guard holds heal back |
 | `gnosupervisor_heal_restarts_total{reason}`, `gnosupervisor_heal_budget_left` | restarts by reason (a condition, or `crash`), restarts left |
 | `gnosupervisor_alerts_total{event}`, `gnosupervisor_validator_missed_blocks`, `gnosupervisor_validator_in_set` | alerts, consecutive missed signatures, whether the node's key is in the validator set (`--role validator`) |
-| `gnosupervisor_version_sandbox_ok` | 1 if the last self-test of the release check's sandbox passed, 0 if it failed (served once the first test ends; `gnosupervisor_validator_in_set` likewise once the first block is checked) |
+| `gnosupervisor_version_sandbox_ok` | 1 if the last self-test of the release check's sandbox ran a binary and passed, 0 if it failed or stopped at the dry run (a dynamically linked supervisor) (served once the first test ends; `gnosupervisor_validator_in_set` likewise once the first block is checked) |
 | `gnosupervisor_restore_step{step}`, `gnosupervisor_restores_total{result}`, `gnosupervisor_restore_budget_left` | the snapshot restore ([`restore.md`](restore.md)) |
 
 ## Replacing the Ansible autoheal, node by node

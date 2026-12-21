@@ -29,6 +29,8 @@ type fakeProbe struct {
 	power  int64
 	// catching, when set, reports catching_up (block sync).
 	catching func() bool
+	// signedErr, when set, fails every read of a commit.
+	signedErr error
 }
 
 func (p *fakeProbe) Sample(context.Context) heal.Sample {
@@ -55,6 +57,9 @@ func (p *fakeProbe) Sample(context.Context) heal.Sample {
 func (p *fakeProbe) Signed(_ context.Context, h int64, _ string) (bool, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.signedErr != nil {
+		return false, false, p.signedErr
+	}
 	if p.signed == nil {
 		return true, true, nil
 	}
@@ -493,4 +498,38 @@ func TestHealOffWithVotingPowerStillAlerts(t *testing.T) {
 	p.power = 10
 	require.NoError(t, h.runUntil(t, after(h.logged("alert=network-stall"), 300*time.Millisecond)))
 	assert.Empty(t, al.named("role-mismatch"))
+}
+
+// A height that stops moving adds no block to check: the alerts already
+// raised are still raised again every AlertRepeat.
+func TestCheckSignaturesRepeatsAlertsOnAFrozenHeight(t *testing.T) {
+	al := &fakeAlerts{}
+	p := &fakeProbe{signed: func(int64) (bool, bool) { return false, true }}
+	c := Config{Probe: p, Alerts: al, Log: discard, Role: RoleValidator,
+		Heal: HealConfig{MissedBlocksAlert: 2, AlertRepeat: time.Millisecond}}
+	rep := newRepeater(&c)
+	sig := &signatures{}
+	sample := func(h int64) heal.Sample { return heal.Sample{Height: h, Validator: "g1me"} }
+
+	c.checkSignatures(context.Background(), rep, sig, sample(5))
+	c.checkSignatures(context.Background(), rep, sig, sample(8)) // 5, 6, 7 missed
+	require.Len(t, al.named("validator-missing-signatures"), 1)
+	time.Sleep(5 * time.Millisecond)
+	c.checkSignatures(context.Background(), rep, sig, sample(8)) // frozen
+	assert.Len(t, al.named("validator-missing-signatures"), 2, "reminded on a frozen height")
+
+	p.signed = func(int64) (bool, bool) { return false, false }
+	c.checkSignatures(context.Background(), rep, sig, sample(9))
+	require.Len(t, al.named("validator-not-in-set"), 1)
+	time.Sleep(5 * time.Millisecond)
+	c.checkSignatures(context.Background(), rep, sig, sample(9)) // frozen
+	assert.Len(t, al.named("validator-not-in-set"), 2, "reminded on a frozen height")
+
+	// No block checked yet: nothing is known, nothing is raised.
+	al2 := &fakeAlerts{}
+	c2 := c
+	c2.Alerts = al2
+	c2.Probe = &fakeProbe{signedErr: errors.New("down")}
+	c2.checkSignatures(context.Background(), newRepeater(&c2), &signatures{}, sample(9))
+	assert.Empty(t, al2.named("validator-not-in-set"))
 }

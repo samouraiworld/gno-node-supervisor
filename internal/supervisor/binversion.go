@@ -365,8 +365,18 @@ func (s *Store) versionLock(ctx context.Context) (*os.File, error) {
 		return nil, fmt.Errorf("cache directory: %w", err)
 	}
 	// A run that cannot be stopped keeps the lock until it exits, which may
-	// be never: a run waiting for it gives up once one is marked.
-	return lockPathUnless(ctx, filepath.Join(s.Dir, versionLockFile), s.checkNotStuck)
+	// be never: a run waiting for it gives up once one is marked. A lock
+	// held by another supervisor sharing the cache is waited for at most
+	// one run's bound, so that a wait plus a run stays within twice
+	// VersionTimeout; the caller retries later.
+	wait := s.versionTimeout()
+	waitCtx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	f, err := lockPathUnless(waitCtx, filepath.Join(s.Dir, versionLockFile), s.checkNotStuck)
+	if err != nil && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		return nil, fmt.Errorf("version sandbox: another run held the version lock past %s", wait)
+	}
+	return f, err
 }
 
 func truncate(s string, n int) string {

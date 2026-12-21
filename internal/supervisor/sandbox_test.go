@@ -652,3 +652,35 @@ func TestVersionSandboxStuckRunFailsWithoutWaiting(t *testing.T) {
 	require.ErrorContains(t, err, "an earlier run could not be stopped")
 	require.NoError(t, ctx.Err(), "the self-test waited for the lock")
 }
+
+// A run that waits for the version lock gives up once it has waited
+// VersionTimeout: a lock held by another supervisor sharing the cache must
+// not hold the release check for ever.
+func TestVersionLockWaitIsBounded(t *testing.T) {
+	t.Parallel()
+	for name, run := range map[string]func(s *Store, bin string) error{
+		"release":   func(s *Store, bin string) error { _, err := s.binaryVersion(context.Background(), bin); return err },
+		"self-test": func(s *Store, _ string) error { _, err := s.CheckVersionSandbox(context.Background()); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := &Store{Dir: t.TempDir(), Log: discard, Sandbox: testSandbox(), VersionTimeout: 300 * time.Millisecond}
+			if os.Geteuid() == 0 {
+				s.Sandbox = VersionSandbox{UID: 65534, GID: 65534, WithoutLandlock: true}
+			}
+			bin := filepath.Join(t.TempDir(), "gnoland")
+			require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\necho 'gnoland version: v1.9.0'\n"), 0o755))
+			lock, err := s.versionLock(context.Background())
+			require.NoError(t, err)
+			defer lock.Close()
+			done := make(chan error, 1)
+			go func() { done <- run(s, bin) }()
+			select {
+			case err := <-done:
+				require.ErrorContains(t, err, "another run held the version lock")
+			case <-time.After(5 * time.Second):
+				t.Fatal("the run still waits for the version lock past VersionTimeout")
+			}
+		})
+	}
+}
