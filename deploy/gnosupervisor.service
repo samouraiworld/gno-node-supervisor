@@ -14,8 +14,8 @@
 # carries a token, read from one of two places, not both (docs/heal.md,
 # Alerts): GNOSUPERVISOR_WEBHOOK_URL in the optional environment file below
 # (mode 0600), which gnoland cannot read; or a file of one line passed with
-# --webhook-url-file /etc/gnosupervisor/webhook-url (mode 0600, owned by root
-# or by the User below), which gnoland, run as that user, can read.
+# --webhook-url-file /etc/gnosupervisor/webhook-url (mode 0600, owned by the
+# User below), which gnoland, run as that user, can read.
 
 [Unit]
 Description=gno.land node under gnosupervisor

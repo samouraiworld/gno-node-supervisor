@@ -21,6 +21,13 @@ const PlannedRemovalFile = "gnosupervisor.planned-removal"
 // hide a key that left the set by mistake for good.
 const MaxPlannedRemoval = 30 * 24 * time.Hour
 
+// maxPlannedRemovalFile bounds PlannedRemovalFile, read at every poll.
+const maxPlannedRemovalFile = 4 << 10
+
+// plannedRemovalSkew is the clock difference allowed between the host
+// that wrote a planned removal and the supervisor.
+const plannedRemovalSkew = 5 * time.Minute
+
 // PlannedRemoval is the content of PlannedRemovalFile.
 type PlannedRemoval struct {
 	Reason string    `json:"reason,omitempty"`
@@ -42,6 +49,19 @@ func (p PlannedRemoval) check() error {
 	return nil
 }
 
+// checkNow checks p against the clock: set in the past, ending at most
+// MaxPlannedRemoval from now. A time the file gives is no bound: a file
+// set in 2099 would give a grace until then.
+func (p PlannedRemoval) checkNow(now time.Time) error {
+	switch {
+	case p.At.After(now.Add(plannedRemovalSkew)):
+		return errors.New("it was set in the future: check the clocks")
+	case p.Until.Sub(now) > MaxPlannedRemoval+plannedRemovalSkew:
+		return fmt.Errorf("a planned removal ends at most %v from now", MaxPlannedRemoval)
+	}
+	return nil
+}
+
 // WritePlannedRemoval records p, replacing a planned removal already
 // there: a grace can be extended or shortened.
 func WritePlannedRemoval(dataDir string, p PlannedRemoval) error {
@@ -58,7 +78,12 @@ func WritePlannedRemoval(dataDir string, p PlannedRemoval) error {
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp) // gone once renamed
-	_, err = f.Write(b)
+	// Readable by all: it holds no secret, and a supervisor that is not
+	// root reads a file root wrote (sudo gnosupervisor plan-removal).
+	err = f.Chmod(0o644)
+	if err == nil {
+		_, err = f.Write(b)
+	}
 	if err == nil {
 		err = f.Sync()
 	}
@@ -76,7 +101,8 @@ func WritePlannedRemoval(dataDir string, p PlannedRemoval) error {
 
 // ReadPlannedRemoval returns the operator's planned removal, expired or
 // not, or nil when there is none. A file that cannot be read, parsed or
-// trusted (see readOperatorFile) is an error: it gives no grace.
+// trusted (see readOperatorFile), set in the future or ending more than
+// MaxPlannedRemoval from now is an error: it gives no grace.
 func ReadPlannedRemoval(dataDir string) (*PlannedRemoval, error) {
 	path := filepath.Join(dataDir, PlannedRemovalFile)
 	b, err := readOperatorFile(path)
@@ -86,11 +112,17 @@ func ReadPlannedRemoval(dataDir string) (*PlannedRemoval, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(b) > maxPlannedRemovalFile {
+		return nil, fmt.Errorf("%s is larger than %d bytes", path, maxPlannedRemovalFile)
+	}
 	var p PlannedRemoval
 	if err := json.Unmarshal(b, &p); err != nil {
 		return nil, fmt.Errorf("%s is invalid: %w", path, err)
 	}
 	if err := p.check(); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if err := p.checkNow(time.Now()); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return &p, nil

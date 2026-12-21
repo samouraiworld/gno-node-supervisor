@@ -265,6 +265,11 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 		if ctx.Err() != nil {
 			return
 		}
+		if c.Role == RoleValidator && (s.Err != nil || s.Validator == "") {
+			// No signature check in this poll: the metric still shows the
+			// planned removal (checkInSet reads it otherwise).
+			c.plannedRemoval(rep)
+		}
 		if s.Err == nil {
 			was := mismatch
 			mismatch = s.VotingPower > 0 && c.Role != RoleValidator
@@ -487,10 +492,46 @@ func (c Config) checkSignatures(ctx context.Context, rep *repeater, sig *signatu
 // checkInSet alerts while the node's key is out of the validator set
 // (validator-not-in-set), except during the operator's planned removal
 // (PlannedRemovalFile), when it is only logged. When the planned removal
-// expires with the key still out, planned-removal-expired is raised once,
-// and validator-not-in-set at once. A planned removal file that cannot be
+// expires with the key still out, planned-removal-expired is raised once
+// (again after a restart of gnoland or of the supervisor within
+// expiredAlertWindow), and validator-not-in-set at once. A planned removal file that cannot be
 // read gives no grace (planned-removal-invalid).
 func (c Config) checkInSet(rep *repeater, sig *signatures, s heal.Sample, fresh bool) {
+	plan := c.plannedRemoval(rep)
+	args := []any{"height", sig.last, "new_blocks_checked", fresh, "validator", s.Validator}
+	switch {
+	case sig.inSet:
+		rep.clear("validator-not-in-set", "planned-removal")
+		return
+	case plan != nil && time.Now().Before(plan.Until):
+		// Cleared, so that it is raised at once when the grace ends.
+		rep.clear("validator-not-in-set")
+		rep.info("planned-removal", "the node's key is out of the validator set, as the operator planned: no alert until the planned removal ends",
+			append(args, "until", plan.Until, "reason", truncate(plan.Reason, MaxHoldReason))...)
+		return
+	case plan != nil && !sig.expired.Equal(plan.Until) && time.Since(plan.Until) < c.expiredAlertWindow():
+		sig.expired = plan.Until
+		c.alert("planned-removal-expired", append(args, "until", plan.Until, "reason", truncate(plan.Reason, MaxHoldReason),
+			"note", "the planned removal ended with the key still out of the validator set; extend it or cancel it with gnosupervisor plan-removal")...)
+	}
+	rep.alert("validator-not-in-set", append(args,
+		"note", "the node runs with --role validator, but its key is not in the validator set: it signs no block")...)
+}
+
+// expiredAlertWindow is how long after a planned removal ends
+// planned-removal-expired may be raised: once a grace ended long ago (a
+// supervisor started later, a key that left the set again weeks after),
+// validator-not-in-set alone says what is wrong.
+func (c Config) expiredAlertWindow() time.Duration {
+	if c.Heal.AlertRepeat > 0 {
+		return c.Heal.AlertRepeat
+	}
+	return 30 * time.Minute
+}
+
+// plannedRemoval reads the operator's planned removal and shows it in the
+// metrics; a file that cannot be read or trusted is none, and alerted.
+func (c Config) plannedRemoval(rep *repeater) *PlannedRemoval {
 	plan, err := ReadPlannedRemoval(c.DataDir)
 	if err != nil {
 		plan = nil
@@ -504,24 +545,7 @@ func (c Config) checkInSet(rep *repeater, sig *signatures, s heal.Sample, fresh 
 		until = plan.Until
 	}
 	c.Metrics.PlannedRemoval(until)
-	args := []any{"height", sig.last, "new_blocks_checked", fresh, "validator", s.Validator}
-	switch {
-	case sig.inSet:
-		rep.clear("validator-not-in-set")
-		return
-	case plan != nil && time.Now().Before(plan.Until):
-		// Cleared, so that it is raised at once when the grace ends.
-		rep.clear("validator-not-in-set")
-		rep.info("planned-removal", "the node's key is out of the validator set, as the operator planned: no alert until the planned removal ends",
-			append(args, "until", plan.Until, "reason", truncate(plan.Reason, MaxHoldReason))...)
-		return
-	case plan != nil && !sig.expired.Equal(plan.Until):
-		sig.expired = plan.Until
-		c.alert("planned-removal-expired", append(args, "until", plan.Until, "reason", truncate(plan.Reason, MaxHoldReason),
-			"note", "the planned removal ended with the key still out of the validator set; extend it or cancel it with gnosupervisor plan-removal")...)
-	}
-	rep.alert("validator-not-in-set", append(args,
-		"note", "the node runs with --role validator, but its key is not in the validator set: it signs no block")...)
+	return plan
 }
 
 // downtime tracks whether gnoland runs, for validator-down and metrics.

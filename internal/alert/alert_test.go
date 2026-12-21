@@ -117,3 +117,13 @@ func TestWebhookDoesNotFollowRedirects(t *testing.T) {
 	wh.Close(time.Second)
 	wh.Send(Event{Event: "after close"}) // dropped, no panic
 }
+
+// The plain http warning does not depend on the scheme's case.
+func TestWebhookWarnsOnPlainHTTP(t *testing.T) {
+	for _, u := range []string{"http://hooks.example.org/x", "HTTP://hooks.example.org/x"} {
+		var logs bytes.Buffer
+		_, err := NewWebhook(u, slog.New(slog.NewTextHandler(&logs, nil)))
+		require.NoError(t, err)
+		assert.Contains(t, logs.String(), "plain http", u)
+	}
+}

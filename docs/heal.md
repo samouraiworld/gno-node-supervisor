@@ -59,7 +59,7 @@ Every alert is a log line `alert=<event>`. With a webhook URL, the alert is also
 
 The URL is read at start, from one of two places (both set at once is an error):
 
-- `--webhook-url-file <path>`: a regular file (a symbolic link to one is followed) holding the URL on one line; a trailing newline is trimmed. It must be owned by root or by the supervisor's user, with no permission for group or others (`chmod 600`): the supervisor refuses to start otherwise, and says why. The path is on the command line, the URL is not.
+- `--webhook-url-file <path>`: a regular file (a symbolic link to one is followed) holding the URL on one line; a trailing newline is trimmed. It must be owned by the supervisor's user (or by root, for a supervisor run as root), with no permission for group or others (`chmod 600`): the supervisor refuses to start otherwise, and says why. The path is on the command line, the URL is not.
 - `GNOSUPERVISOR_WEBHOOK_URL`: the environment variable. The supervisor removes it before gnoland starts.
 
 The two forms hide the token from different readers. gnoland runs as the supervisor's user, so it can read the file. It cannot read the variable: the variable is not in gnoland's environment, and the supervisor's own (`/proc/<pid>/environ`) is not readable by that user, as the supervisor is not dumpable. The variable shows, however, wherever the container's or the unit's configuration shows (`docker inspect`, the compose `.env` or environment file). Choose by which reader you trust less; a separate user for gnoland (not yet available) would close the gap. The URL is never logged, and no error quotes it.
@@ -80,7 +80,7 @@ Heal raises the following alerts. A lasting condition is raised again every 30 m
 | `validator-down` | `--role validator`: gnoland has not run for `--downtime-alert-after` (5 min) |
 | `validator-missing-signatures` | `--role validator`: `--missed-blocks-alert` (20) consecutive blocks without our signature. This alert and `validator-not-in-set` are raised again on a height that stopped moving; `new_blocks_checked=false` then says they repeat the last block checked, not a new one |
 | `validator-not-in-set` | `--role validator`: the node's key is not in the validator set of the latest block checked; it signs nothing (alert only). Only logged during a planned removal (below) |
-| `planned-removal-expired` | the operator's planned removal ended with the key still out of the validator set; raised once per planned removal, with `validator-not-in-set` at once |
+| `planned-removal-expired` | the operator's planned removal ended with the key still out of the validator set; raised once, with `validator-not-in-set` at once (again if gnoland or the supervisor restarts within 30 minutes of the end; not at all past that) |
 | `planned-removal-invalid` | the planned removal file cannot be read or trusted: no grace, `validator-not-in-set` is raised as usual |
 | `operator-hold` | the operator's hold (`gnosupervisor hold`) keeps gnoland stopped; raised once per hold. `validator-down` is not raised while it lasts |
 
@@ -96,11 +96,12 @@ A re-key, or a validator taken out of the set on purpose, leaves the node's key 
 docker compose exec gnosupervisor gnosupervisor plan-removal --data-dir /data --until 48h --reason re-key
 ```
 
-`--until` takes a duration from now or an RFC 3339 time, at most 30 days ahead; run it again to extend or shorten the grace, and `--cancel` to end it. It writes `gnosupervisor.planned-removal` in the data directory and works beside a running supervisor, which reads the file at every signature check. Until that time, a key out of the set is only logged; every other alert stays (`validator-missing-signatures` once the key is back and misses blocks, `validator-down`, and so on). When the time comes with the key still out, `planned-removal-expired` is raised once and `validator-not-in-set` at once, then every 30 minutes. A key back in the set before then raises nothing. `gnosupervisor status` shows the planned removal; a file that cannot be read gives no grace and raises `planned-removal-invalid`. An example Prometheus rule for a grace about to end with the key still out:
+`--until` takes a duration from now or an RFC 3339 time, at most 30 days ahead; run it again to extend or shorten the grace, and `--cancel` to end it. It writes `gnosupervisor.planned-removal` in the data directory and works beside a running supervisor, which reads the file at every signature check. Until that time, a key out of the set is only logged; every other alert stays (`validator-missing-signatures` once the key is back and misses blocks, `validator-down`, and so on). When the time comes with the key still out, `planned-removal-expired` is raised once and `validator-not-in-set` at once, then every 30 minutes. A file set in the future, or ending more than 30 days from now (a clock that was wrong, a file written by hand), gives no grace. A key back in the set before then raises nothing. `gnosupervisor status` shows the planned removal; a file that cannot be read gives no grace and raises `planned-removal-invalid`. An example Prometheus rule for a grace about to end with the key still out:
 
 ```yaml
 - alert: GnosupervisorPlannedRemovalEnding
-  expr: gnosupervisor_validator_in_set == 0 and gnosupervisor_planned_removal_until_seconds > 0
+  expr: gnosupervisor_validator_in_set == 0
+    and gnosupervisor_planned_removal_until_seconds > time()
     and gnosupervisor_planned_removal_until_seconds - time() < 3600
 ```
 
@@ -117,7 +118,7 @@ docker compose exec gnosupervisor gnosupervisor plan-removal --data-dir /data --
 | `gnosupervisor_heal_condition{condition}`, `gnosupervisor_heal_blocked` | the heal class, and whether the halt guard holds heal back |
 | `gnosupervisor_heal_restarts_total{reason}`, `gnosupervisor_heal_budget_left` | restarts by reason (a condition, or `crash`), restarts left |
 | `gnosupervisor_alerts_total{event}`, `gnosupervisor_validator_missed_blocks`, `gnosupervisor_validator_in_set` | alerts, consecutive missed signatures, whether the node's key is in the validator set (`--role validator`) |
-| `gnosupervisor_planned_removal_until_seconds` | Unix time the operator's planned removal ends (0: none, or a file that cannot be read) |
+| `gnosupervisor_planned_removal_until_seconds` | `--role validator`: Unix time the operator's planned removal ends, past once it has ended (0: none, or a file that cannot be read) |
 | `gnosupervisor_version_sandbox_ok` | 1 if the last self-test of the release check's sandbox ran a binary and passed, 0 if it failed or stopped at the dry run (a dynamically linked supervisor) (served once the first test ends; `gnosupervisor_validator_in_set` likewise once the first block is checked) |
 | `gnosupervisor_restore_step{step}`, `gnosupervisor_restores_total{result}`, `gnosupervisor_restore_budget_left` | the snapshot restore ([`restore.md`](restore.md)) |
 

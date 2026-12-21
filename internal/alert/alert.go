@@ -13,7 +13,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync"
 	"time"
 )
@@ -25,12 +24,12 @@ const EnvWebhookURL = "GNOSUPERVISOR_WEBHOOK_URL"
 
 // checkURL accepts an http or https URL with a host. The error never
 // quotes the URL.
-func checkURL(rawURL string) error {
+func checkURL(rawURL string) (*url.URL, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return errors.New("not an http(s) URL")
+		return nil, errors.New("not an http(s) URL")
 	}
-	return nil
+	return u, nil
 }
 
 // Event is one alert, as the webhook receives it.
@@ -63,10 +62,11 @@ const queueSize = 64
 // NewWebhook validates rawURL (http or https, with a host) and returns a
 // webhook that is not started yet. The error never quotes the URL.
 func NewWebhook(rawURL string, log *slog.Logger) (*Webhook, error) {
-	if err := checkURL(rawURL); err != nil {
+	u, err := checkURL(rawURL)
+	if err != nil {
 		return nil, fmt.Errorf("the webhook URL: %w", err)
 	}
-	if strings.HasPrefix(rawURL, "http:") {
+	if u.Scheme == "http" {
 		log.Warn("the alert webhook is plain http: alerts and the URL's token travel unencrypted")
 	}
 	return &Webhook{

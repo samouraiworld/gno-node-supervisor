@@ -81,7 +81,7 @@ func (c *runCfg) RegisterFlags(fs *flag.FlagSet) {
 	fs.StringVar(&c.policy, "release-policy", "", "JSON file of the release policy for a live halt (signing identity, trusted root); default: gnolang's release workflow on the public-good Sigstore")
 	fs.BoolVar(&c.prepareOnly, "prepare-only", false, "at a live halt, prepare and verify the release but do not switch: stop the node and wait for gnosupervisor switch")
 	fs.StringVar(&c.approved, "approved-releases", "", "file of the releases a live halt may switch to, one vX.Y.Z@sha256:<digest> per line, read again at every check; a release it does not list is not pulled nor run (default: every release the policy accepts)")
-	fs.StringVar(&c.webhookFile, "webhook-url-file", "", "file holding the alert webhook URL, which often carries a token: one line, mode 600, owned by root or the supervisor's user; gnoland, which runs as that user, can read it (the other form is "+alert.EnvWebhookURL+", which gnoland cannot read); not both")
+	fs.StringVar(&c.webhookFile, "webhook-url-file", "", "file holding the alert webhook URL, which often carries a token: one line, mode 600, owned by the supervisor's user; gnoland, which runs as that user, can read it (the other form is "+alert.EnvWebhookURL+", which gnoland cannot read); not both")
 	fs.DurationVar(&c.pollInterval, "poll-interval", 5*time.Second, "how often the running node's height and the chain's halt params are read")
 	fs.DurationVar(&c.haltConfirm, "halt-confirm-after", time.Minute, "how long the node must sit at a scheduled halt height before the halt is confirmed")
 

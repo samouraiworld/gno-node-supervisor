@@ -2,6 +2,8 @@ package supervisor
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,7 +14,26 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/samouraiworld/gno-node-supervisor/internal/heal"
+	"github.com/samouraiworld/gno-node-supervisor/internal/metrics"
 )
+
+func scrapeMetrics(t *testing.T, m *metrics.Metrics) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	return rec.Body.String()
+}
+
+// Written by root for a supervisor that is not, a planned removal is
+// still readable: it holds no secret.
+func TestPlannedRemovalFileIsReadableByOthers(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC()
+	require.NoError(t, WritePlannedRemoval(dir, PlannedRemoval{At: now, Until: now.Add(time.Hour)}))
+	fi, err := os.Stat(filepath.Join(dir, PlannedRemovalFile))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o644), fi.Mode().Perm())
+}
 
 func TestPlannedRemovalFile(t *testing.T) {
 	dir := t.TempDir()
@@ -20,7 +41,7 @@ func TestPlannedRemovalFile(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, p)
 
-	at := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	at := time.Now().UTC().Truncate(time.Second)
 	require.NoError(t, WritePlannedRemoval(dir, PlannedRemoval{Reason: "re-key", At: at, Until: at.Add(48 * time.Hour)}))
 	p, err = ReadPlannedRemoval(dir)
 	require.NoError(t, err)
@@ -58,10 +79,13 @@ func TestPlannedRemovalFileInvalid(t *testing.T) {
 		mode    os.FileMode
 		want    string
 	}{
-		"not json":       {"nope", 0o600, "invalid"},
-		"no until":       {`{"at":"` + at.Format(time.RFC3339) + `"}`, 0o600, "no until"},
-		"too long":       {`{"at":"` + at.Format(time.RFC3339) + `","until":"` + at.Add(MaxPlannedRemoval+time.Hour).Format(time.RFC3339) + `"}`, 0o600, "at most"},
-		"group writable": {`{"at":"` + at.Format(time.RFC3339) + `","until":"` + at.Add(time.Hour).Format(time.RFC3339) + `"}`, 0o620, "writable by group or others"},
+		"not json":          {"nope", 0o600, "invalid"},
+		"no until":          {`{"at":"` + at.Format(time.RFC3339) + `"}`, 0o600, "no until"},
+		"too long":          {`{"at":"` + at.Format(time.RFC3339) + `","until":"` + at.Add(MaxPlannedRemoval+time.Hour).Format(time.RFC3339) + `"}`, 0o600, "at most"},
+		"set in the future": {`{"at":"` + at.Add(24*time.Hour).Format(time.RFC3339) + `","until":"` + at.Add(48*time.Hour).Format(time.RFC3339) + `"}`, 0o600, "in the future"},
+		"ends too far":      {`{"at":"` + at.Add(-time.Hour).Format(time.RFC3339) + `","until":"` + at.Add(MaxPlannedRemoval+time.Hour).Format(time.RFC3339) + `"}`, 0o600, "at most"},
+		"too large":         {`{"reason":"` + strings.Repeat("x", 8<<10) + `"}`, 0o600, "larger than"},
+		"group writable":    {`{"at":"` + at.Format(time.RFC3339) + `","until":"` + at.Add(time.Hour).Format(time.RFC3339) + `"}`, 0o620, "writable by group or others"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -90,10 +114,13 @@ func TestCheckSignaturesPlannedRemoval(t *testing.T) {
 	sample := func(h int64) heal.Sample { return heal.Sample{Height: h, Validator: "g1me"} }
 	now := time.Now().UTC()
 
+	// Out of the set before the plan: alerted.
+	c.checkSignatures(context.Background(), rep, sig, sample(4))
+	require.Len(t, al.named("validator-not-in-set"), 1)
 	require.NoError(t, WritePlannedRemoval(dir, PlannedRemoval{Reason: "re-key", At: now, Until: now.Add(time.Hour)}))
 	c.checkSignatures(context.Background(), rep, sig, sample(5))
 	c.checkSignatures(context.Background(), rep, sig, sample(6))
-	assert.Empty(t, al.named("validator-not-in-set"), "planned: no alert")
+	assert.Len(t, al.named("validator-not-in-set"), 1, "planned: no alert")
 	assert.Empty(t, al.named("planned-removal-expired"))
 	assert.Contains(t, logs.String(), "planned removal")
 
@@ -101,10 +128,19 @@ func TestCheckSignaturesPlannedRemoval(t *testing.T) {
 	require.NoError(t, WritePlannedRemoval(dir, PlannedRemoval{Reason: "re-key", At: now.Add(-2 * time.Hour), Until: now.Add(-time.Minute)}))
 	c.checkSignatures(context.Background(), rep, sig, sample(7))
 	require.Len(t, al.named("planned-removal-expired"), 1)
-	require.Len(t, al.named("validator-not-in-set"), 1, "raised at once, not AlertRepeat after the last alert")
+	require.Len(t, al.named("validator-not-in-set"), 2, "raised at once, not AlertRepeat after the last alert")
 	c.checkSignatures(context.Background(), rep, sig, sample(8))
 	assert.Len(t, al.named("planned-removal-expired"), 1, "once")
-	assert.Len(t, al.named("validator-not-in-set"), 1, "then every AlertRepeat")
+	assert.Len(t, al.named("validator-not-in-set"), 2, "then every AlertRepeat")
+
+	// A grace that ended long ago (a supervisor started later, a key that
+	// left the set again weeks after) raises no planned-removal-expired.
+	alOld := &fakeAlerts{}
+	c.Alerts = alOld
+	require.NoError(t, WritePlannedRemoval(dir, PlannedRemoval{At: now.Add(-3 * time.Hour), Until: now.Add(-2 * time.Hour)}))
+	c.checkSignatures(context.Background(), newRepeater(&c), &signatures{}, sample(9))
+	assert.Empty(t, alOld.named("planned-removal-expired"))
+	assert.Len(t, alOld.named("validator-not-in-set"), 1)
 
 	// Back in the set before the grace expires: nothing at expiry.
 	al2 := &fakeAlerts{}
@@ -117,6 +153,15 @@ func TestCheckSignaturesPlannedRemoval(t *testing.T) {
 	c.checkSignatures(context.Background(), rep, sig, sample(21))
 	assert.Empty(t, al2.named("planned-removal-expired"))
 	assert.Empty(t, al2.named("validator-not-in-set"))
+
+	// The metric shows the plan at every poll, before any signature check.
+	m := metrics.New()
+	c.Metrics = m
+	require.NoError(t, WritePlannedRemoval(dir, PlannedRemoval{At: now, Until: now.Add(time.Hour)}))
+	c.plannedRemoval(newRepeater(&c))
+	assert.Contains(t, scrapeMetrics(t, m), "gnosupervisor_planned_removal_until_seconds ")
+	assert.NotContains(t, scrapeMetrics(t, m), "gnosupervisor_planned_removal_until_seconds 0\n")
+	c.Metrics = nil
 
 	// A file that cannot be trusted: no grace (fail closed).
 	al3 := &fakeAlerts{}

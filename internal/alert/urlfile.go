@@ -37,8 +37,8 @@ func WebhookURL(file string, getenv func(string) string) (url string, fromEnv bo
 
 // ReadURLFile reads a webhook URL from path: one line, trailing blanks and
 // newline trimmed. The file must be a regular file (a symbolic link to one
-// is followed, as for a Docker or systemd credential), owned by root or by
-// this user, with no permission for group or others: the URL carries a
+// is followed), owned by this user (or root), with no permission for group
+// or others: the URL carries a
 // token, and whoever can rewrite it gets the alerts. No error quotes the
 // file's content.
 func ReadURLFile(path string) (string, error) {
@@ -61,7 +61,7 @@ func ReadURLFile(path string) (string, error) {
 	case strings.ContainsAny(s, "\r\n"):
 		return "", fmt.Errorf("%s must hold one line, the webhook URL", path)
 	}
-	if err := checkURL(s); err != nil {
+	if _, err := checkURL(s); err != nil {
 		return "", fmt.Errorf("%s: %w", path, err)
 	}
 	return s, nil
