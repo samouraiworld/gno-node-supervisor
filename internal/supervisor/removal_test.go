@@ -121,6 +121,12 @@ func TestCheckSignaturesPlannedRemoval(t *testing.T) {
 	c.checkSignatures(context.Background(), rep, sig, sample(5))
 	c.checkSignatures(context.Background(), rep, sig, sample(6))
 	assert.Len(t, al.named("validator-not-in-set"), 1, "planned: no alert")
+	// The grace itself is announced, once per plan.
+	require.Len(t, al.named("planned-removal-set"), 1)
+	require.NoError(t, WritePlannedRemoval(dir, PlannedRemoval{Reason: "re-key", At: now, Until: now.Add(2 * time.Hour)}))
+	c.checkSignatures(context.Background(), rep, sig, sample(6))
+	assert.Len(t, al.named("planned-removal-set"), 2, "a changed end is announced")
+	require.NoError(t, WritePlannedRemoval(dir, PlannedRemoval{Reason: "re-key", At: now, Until: now.Add(time.Hour)}))
 	assert.Empty(t, al.named("planned-removal-expired"))
 	assert.Contains(t, logs.String(), "planned removal")
 
@@ -158,12 +164,12 @@ func TestCheckSignaturesPlannedRemoval(t *testing.T) {
 	m := metrics.New()
 	c.Metrics = m
 	require.NoError(t, WritePlannedRemoval(dir, PlannedRemoval{At: now, Until: now.Add(time.Hour)}))
-	c.plannedRemoval(newRepeater(&c))
+	c.plannedRemoval(newRepeater(&c), &signatures{})
 	assert.Contains(t, scrapeMetrics(t, m), "gnosupervisor_planned_removal_until_seconds ")
 	assert.NotContains(t, scrapeMetrics(t, m), "gnosupervisor_planned_removal_until_seconds 0\n")
 	c.Metrics = nil
 
-	// A file that cannot be trusted: no grace (fail closed).
+	// A file that cannot be parsed: no grace (fail closed).
 	al3 := &fakeAlerts{}
 	c.Alerts = al3
 	rep, sig = newRepeater(&c), &signatures{}

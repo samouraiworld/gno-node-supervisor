@@ -265,10 +265,10 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 		if ctx.Err() != nil {
 			return
 		}
-		if c.Role == RoleValidator && (s.Err != nil || s.Validator == "") {
-			// No signature check in this poll: the metric still shows the
-			// planned removal (checkInSet reads it otherwise).
-			c.plannedRemoval(rep)
+		if c.Role == RoleValidator {
+			// At every poll, whether or not the signatures are checked: the
+			// metric and the alerts show the planned removal.
+			c.plannedRemoval(rep, sig)
 		}
 		if s.Err == nil {
 			was := mismatch
@@ -440,6 +440,8 @@ type signatures struct {
 	known  bool  // at least one block was checked: missed and inSet hold
 	// expired is the end of the planned removal whose expiry was alerted.
 	expired time.Time
+	// announced is the planned removal whose grace was alerted.
+	announced PlannedRemoval
 }
 
 // maxCommitsPerPoll bounds the commits read in one poll; a node far behind
@@ -497,7 +499,7 @@ func (c Config) checkSignatures(ctx context.Context, rep *repeater, sig *signatu
 // expiredAlertWindow), and validator-not-in-set at once. A planned removal file that cannot be
 // read gives no grace (planned-removal-invalid).
 func (c Config) checkInSet(rep *repeater, sig *signatures, s heal.Sample, fresh bool) {
-	plan := c.plannedRemoval(rep)
+	plan := c.plannedRemoval(rep, sig)
 	args := []any{"height", sig.last, "new_blocks_checked", fresh, "validator", s.Validator}
 	switch {
 	case sig.inSet:
@@ -530,8 +532,12 @@ func (c Config) expiredAlertWindow() time.Duration {
 }
 
 // plannedRemoval reads the operator's planned removal and shows it in the
-// metrics; a file that cannot be read or trusted is none, and alerted.
-func (c Config) plannedRemoval(rep *repeater) *PlannedRemoval {
+// metrics; a file that cannot be read or trusted is none, and alerted. A
+// grace not announced yet in this watch (a new plan, a changed end) is
+// alerted once (planned-removal-set): a plan set on the wrong node, or by
+// mistake, silences validator-not-in-set, so it must be seen where that
+// alert would be.
+func (c Config) plannedRemoval(rep *repeater, sig *signatures) *PlannedRemoval {
 	plan, err := ReadPlannedRemoval(c.DataDir)
 	if err != nil {
 		plan = nil
@@ -545,6 +551,11 @@ func (c Config) plannedRemoval(rep *repeater) *PlannedRemoval {
 		until = plan.Until
 	}
 	c.Metrics.PlannedRemoval(until)
+	if plan != nil && time.Now().Before(plan.Until) && !(sig.announced.At.Equal(plan.At) && sig.announced.Until.Equal(plan.Until)) {
+		sig.announced = *plan
+		c.alert("planned-removal-set", "until", plan.Until, "reason", truncate(plan.Reason, MaxHoldReason),
+			"note", "validator-not-in-set is only logged until then; cancel with gnosupervisor plan-removal --cancel")
+	}
 	return plan
 }
 
