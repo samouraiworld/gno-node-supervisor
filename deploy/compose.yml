@@ -58,6 +58,12 @@ services:
     security_opt: ["no-new-privileges:true"]
     read_only: true
     tmpfs: [/tmp]
+    # Alerts to a webhook (docs/heal.md, Alerts): either set
+    # GNOSUPERVISOR_WEBHOOK_URL under environment (gnoland cannot read it,
+    # docker inspect shows it), or mount a file of one line, owned by uid
+    # 65532 and mode 600 (gnoland can read it), and add to the command
+    # --webhook-url-file=/etc/gnosupervisor/webhook-url:
+    #   - ./webhook-url:/etc/gnosupervisor/webhook-url:ro
     volumes:
       - ${LEDGER:?set LEDGER}:/etc/gnosupervisor/upgrades.json:ro
       - ${GENESIS:?set GENESIS}:/etc/gnosupervisor/genesis.json:ro

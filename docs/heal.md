@@ -50,14 +50,21 @@ To lift either stop, stop the supervisor, then run `gnosupervisor resume --data-
 
 ## Alerts
 
-Every alert is a log line `alert=<event>`. When `GNOSUPERVISOR_WEBHOOK_URL` is set in the environment, the alert is also sent to that URL as an HTTP POST with a JSON body:
+Every alert is a log line `alert=<event>`. With a webhook URL, the alert is also sent to that URL as an HTTP POST with a JSON body:
 
 ```json
 {"event":"heal-restart","node":"sentry-1","role":"sentry","chain_id":"gnoland-1","height":1700123,
  "version":"v1.9.0","detail":"condition=behind-stuck for=10m2s","time":"2026-12-10T12:00:00Z"}
 ```
 
-The URL is read from the environment only, because it often carries a token. It is never logged, and the supervisor's errors leave it out. Alerts are queued and sent in the background with one retry, so a webhook that is down never holds the supervisor back. `--node-name` (default: the host name) and `--role` label every alert. They go to the webhook's operator with the validator address and error texts: set `--node-name` if the host name should not. The supervisor removes the variable from its environment once read, and gnoland gets no `GNOSUPERVISOR_*` variable. The supervisor is also not dumpable, so gnoland, which runs as the supervisor's user when that user is not root, cannot read the supervisor's initial environment through `/proc`. The cost: no core dump of the supervisor, and `strace -p` or `gdb` on it need root (or `CAP_SYS_PTRACE`). A redirect from the webhook counts as a failed delivery and is not followed.
+The URL is read at start, from one of two places (both set at once is an error):
+
+- `--webhook-url-file <path>`: a regular file (a symbolic link to one is followed) holding the URL on one line; a trailing newline is trimmed. It must be owned by root or by the supervisor's user, with no permission for group or others (`chmod 600`): the supervisor refuses to start otherwise, and says why. The path is on the command line, the URL is not.
+- `GNOSUPERVISOR_WEBHOOK_URL`: the environment variable. The supervisor removes it before gnoland starts.
+
+The two forms hide the token from different readers. gnoland runs as the supervisor's user, so it can read the file. It cannot read the variable: the variable is not in gnoland's environment, and the supervisor's own (`/proc/<pid>/environ`) is not readable by that user, as the supervisor is not dumpable. The variable shows, however, wherever the container's or the unit's configuration shows (`docker inspect`, the compose `.env` or environment file). Choose by which reader you trust less; a separate user for gnoland (not yet available) would close the gap. The URL is never logged, and no error quotes it.
+
+Alerts are queued and sent in the background with one retry, so a webhook that is down never holds the supervisor back. `--node-name` (default: the host name) and `--role` label every alert. They go to the webhook's operator with the validator address and error texts: set `--node-name` if the host name should not. gnoland gets no `GNOSUPERVISOR_*` variable. The supervisor being not dumpable costs no core dump of the supervisor, and `strace -p` or `gdb` on it need root (or `CAP_SYS_PTRACE`). A redirect from the webhook counts as a failed delivery and is not followed.
 
 Heal raises the following alerts. A lasting condition is raised again every 30 minutes.
 
