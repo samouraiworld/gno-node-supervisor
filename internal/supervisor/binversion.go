@@ -375,7 +375,7 @@ func (s *Store) versionLock(ctx context.Context) (io.Closer, error) {
 	// Then the lock of every supervisor sharing the cache, held by another
 	// one's run: waited for at most the bound of a run, its stop included,
 	// so that a supervisor stuck there is not waited for for ever.
-	wait := s.versionTimeout() + versionLockSlack
+	wait := s.sharedLockWait()
 	waitCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	f, err := lockPathUnless(waitCtx, filepath.Join(s.Dir, versionLockFile), s.checkNotStuck)
@@ -389,9 +389,15 @@ func (s *Store) versionLock(ctx context.Context) (io.Closer, error) {
 	return &versionLockHeld{f: f, release: release}, nil
 }
 
-// versionLockSlack is what a run may hold the version lock past its
-// timeout: the attempts to kill it, and the wait for its output pipes.
-const versionLockSlack = (maxKillAttempts + 5) * time.Second
+// sharedLockWait bounds the wait for another supervisor's run: what it may
+// hold the version lock for, its timeout and its stop (its kill helper's
+// life, the wait for its output pipes, the helper's own stop) included.
+func (s *Store) sharedLockWait() time.Duration {
+	if s.lockWait > 0 {
+		return s.lockWait
+	}
+	return killerLife(s.versionTimeout()) + 5*time.Second
+}
 
 // waitLocalRun waits for this supervisor's other run of the sandbox to end.
 func (s *Store) waitLocalRun(ctx context.Context) (func(), error) {

@@ -356,15 +356,6 @@ func Run(ctx context.Context, c Config) error {
 			failures = 0
 			continue
 		}
-		if ev.held && code != 2 {
-			// Stopped for the operator's hold. Code 2 (a panic, a halt among
-			// them) as it was stopped is handled as any exit, the hold
-			// waited for at the next iteration.
-			c.Log.Info("gnoland stopped for the operator's hold", "exit_code", code)
-			// A halt test it was running is run again: probed is cleared.
-			failures, probed = 0, 0
-			continue
-		}
 		held := ev.held
 		if !held {
 			// Exited by itself as the hold was set, its event not read.
@@ -375,6 +366,19 @@ func Run(ctx context.Context, c Config) error {
 		after, err := c.Node.CommittedHeight()
 		if err != nil {
 			return err
+		}
+		if ev.held && code != 2 {
+			// Stopped for the operator's hold. Code 2 (a panic, a halt among
+			// them) as it was stopped is handled as any exit, the hold
+			// waited for at the next iteration.
+			if !leg.Last() && after > leg.Range.To {
+				return fmt.Errorf("%s committed block %d, past the end of its range (%d): the ledger and the node disagree; stopping",
+					leg.Version, after, leg.Range.To)
+			}
+			c.Log.Info("gnoland stopped for the operator's hold", "exit_code", code)
+			// A halt test it was running is run again: probed is cleared.
+			failures, probed = 0, 0
+			continue
 		}
 		if ev.heal != "" && (code != 2 || after <= ev.healHeight) {
 			// Stopped by heal, the restart recorded: start again from the

@@ -665,7 +665,7 @@ func TestVersionLockWaitIsBounded(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
-			s := &Store{Dir: dir, Log: discard, Sandbox: testSandbox(), VersionTimeout: 300 * time.Millisecond}
+			s := &Store{Dir: dir, Log: discard, Sandbox: testSandbox(), VersionTimeout: 300 * time.Millisecond, lockWait: time.Second}
 			if os.Geteuid() == 0 {
 				s.Sandbox = VersionSandbox{UID: 65534, GID: 65534, WithoutLandlock: true}
 			}
@@ -679,7 +679,7 @@ func TestVersionLockWaitIsBounded(t *testing.T) {
 			start := time.Now()
 			done := make(chan error, 1)
 			go func() { done <- run(s, bin) }()
-			wait := s.VersionTimeout + versionLockSlack
+			wait := s.sharedLockWait()
 			select {
 			case err := <-done:
 				require.ErrorContains(t, err, "another supervisor sharing the cache held the version lock")
@@ -695,7 +695,7 @@ func TestVersionLockWaitIsBounded(t *testing.T) {
 // is bounded already, and a wait must not fail the release check.
 func TestVersionLockLocalWaitIsNotBounded(t *testing.T) {
 	t.Parallel()
-	s := &Store{Dir: t.TempDir(), Log: discard, VersionTimeout: time.Millisecond}
+	s := &Store{Dir: t.TempDir(), Log: discard, VersionTimeout: time.Millisecond, lockWait: 50 * time.Millisecond}
 	lock, err := s.versionLock(context.Background())
 	require.NoError(t, err)
 	done := make(chan error, 1)
@@ -706,9 +706,8 @@ func TestVersionLockLocalWaitIsNotBounded(t *testing.T) {
 		}
 		done <- err
 	}()
-	// Well past the shared lock's bound (VersionTimeout + slack) would take
-	// too long here; past VersionTimeout is what failed before.
-	time.Sleep(300 * time.Millisecond)
+	// Well past the bound of a wait for another supervisor's lock.
+	time.Sleep(6 * s.lockWait)
 	select {
 	case err := <-done:
 		t.Fatalf("the second run did not wait: %v", err)

@@ -452,6 +452,7 @@ func (c Config) checkSignatures(ctx context.Context, rep *repeater, sig *signatu
 	if sig.last == 0 || top-sig.last > maxCommitsPerPoll {
 		sig.last = top - 1
 	}
+	fresh := false // a block was checked in this poll
 	for h := sig.last + 1; h <= top; h++ {
 		signed, inSet, err := c.Probe.Signed(ctx, h, s.Validator)
 		if err != nil {
@@ -463,7 +464,7 @@ func (c Config) checkSignatures(ctx context.Context, rep *repeater, sig *signatu
 		default:
 			sig.missed++
 		}
-		sig.last, sig.inSet, sig.known = h, inSet, true
+		sig.last, sig.inSet, sig.known, fresh = h, inSet, true, true
 	}
 	// No new block checked (a frozen height, a failed read): the state of
 	// the last block checked still holds, and its alerts are raised again
@@ -475,12 +476,12 @@ func (c Config) checkSignatures(ctx context.Context, rep *repeater, sig *signatu
 	if sig.inSet {
 		rep.clear("validator-not-in-set")
 	} else {
-		rep.alert("validator-not-in-set", "height", sig.last, "validator", s.Validator,
+		rep.alert("validator-not-in-set", "height", sig.last, "new_blocks_checked", fresh, "validator", s.Validator,
 			"note", "the node runs with --role validator, but its key is not in the validator set: it signs no block")
 	}
 	c.Metrics.Missed(sig.missed)
 	if c.Heal.MissedBlocksAlert > 0 && sig.missed >= c.Heal.MissedBlocksAlert {
-		rep.alert("validator-missing-signatures", "height", sig.last, "missed", sig.missed, "validator", s.Validator)
+		rep.alert("validator-missing-signatures", "height", sig.last, "new_blocks_checked", fresh, "missed", sig.missed, "validator", s.Validator)
 	} else {
 		rep.clear("validator-missing-signatures")
 	}

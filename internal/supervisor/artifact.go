@@ -97,6 +97,8 @@ type Store struct {
 	// at a time (see versionLock); made once.
 	localRun     chan struct{}
 	localRunOnce sync.Once
+	// lockWait, when set (tests), replaces sharedLockWait's bound.
+	lockWait time.Duration
 }
 
 const bundleSuffix = ".bundle.json"

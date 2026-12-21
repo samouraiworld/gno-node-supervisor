@@ -203,7 +203,14 @@ func TestHoldAndUnhold(t *testing.T) {
 	}
 	// Not a directory a supervisor ran on: the hold would hold nothing.
 	require.ErrorContains(t, run(newHoldCmd), "is not a supervisor's data directory")
+	// One a supervisor ran on, none running now.
 	lock, err := supervisor.Lock(dir)
+	require.NoError(t, err)
+	require.NoError(t, lock.Close())
+	require.NoError(t, run(newHoldCmd, "--reason", "maintenance"))
+	require.NoError(t, run(newUnholdCmd))
+	// Beside a running supervisor.
+	lock, err = supervisor.Lock(dir)
 	require.NoError(t, err)
 	defer lock.Close()
 

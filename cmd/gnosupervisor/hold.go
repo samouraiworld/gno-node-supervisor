@@ -36,9 +36,11 @@ it stopped; a supervisor that starts, after a restart of Docker or of the host
 say, starts no gnoland while the hold is there. The supervisor keeps running
 (alert operator-hold, metric gnosupervisor_state{state="held"}).
 
-This is how a validator is taken out for a failover: its signer cannot come
-back by itself. Before starting another node with the same key, check that the
-supervisor acted on the hold: gnosupervisor_state{state="held"}, or its log
+This keeps a validator taken out for a failover from being started again by
+this supervisor. It fences nothing else: a copy of the data directory, another
+host, or a gnoland started outside the supervisor does not read it. Before
+starting another node with the same key, check that the supervisor acted on the
+hold: gnosupervisor_state{state="held"}, or its log
 "alert: operator-hold" after "gnoland stopped for the operator's hold". Not
 gnosupervisor_node_up alone: it is 0 for a moment before every start. Lift the
 hold with gnosupervisor unhold.
@@ -66,14 +68,8 @@ gnosupervisor.lock).`,
 				io.Printf("a hold is set already since %s (reason %q); kept\n", old.At.Format(time.RFC3339), old.Reason)
 				return nil
 			}
-			running := "no supervisor runs on it now: the next one to start starts no gnoland"
-			switch lock, err := supervisor.Lock(cfg.dataDir); {
-			case errors.Is(err, supervisor.ErrLocked):
-				running = "the running supervisor stops gnoland at its next poll: wait for gnosupervisor_state{state=\"held\"}"
-			case err == nil:
-				lock.Close()
-			}
-			io.Printf("hold set on %s; %s; lift it with gnosupervisor unhold\n", cfg.dataDir, running)
+			io.Printf("hold set on %s: a running supervisor stops gnoland at its next poll (wait for gnosupervisor_state{state=\"held\"}), "+
+				"and one that starts runs no gnoland; lift it with gnosupervisor unhold\n", cfg.dataDir)
 			return nil
 		},
 	)

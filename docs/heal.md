@@ -71,7 +71,7 @@ Heal raises the following alerts. A lasting condition is raised again every 30 m
 | `node-stuck` | stuck, but heal does not restart: heal is off, or the evidence is unclear |
 | `halt-unknown` | stuck, and the halt state is unknown: no restart |
 | `validator-down` | `--role validator`: gnoland has not run for `--downtime-alert-after` (5 min) |
-| `validator-missing-signatures` | `--role validator`: `--missed-blocks-alert` (20) consecutive blocks without our signature |
+| `validator-missing-signatures` | `--role validator`: `--missed-blocks-alert` (20) consecutive blocks without our signature. This alert and `validator-not-in-set` are raised again on a height that stopped moving; `new_blocks_checked=false` then says they repeat the last block checked, not a new one |
 | `validator-not-in-set` | `--role validator`: the node's key is not in the validator set of the latest block checked; it signs nothing (alert only) |
 | `operator-hold` | the operator's hold (`gnosupervisor hold`) keeps gnoland stopped; raised once per hold. `validator-down` is not raised while it lasts |
 
