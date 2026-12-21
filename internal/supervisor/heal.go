@@ -431,6 +431,7 @@ func (c Config) watchHeal(ctx context.Context, l *live, leg Leg, events chan<- c
 type signatures struct {
 	last   int64 // the last height checked
 	missed int   // consecutive blocks without our signature
+	inSet  bool  // the node's key is in the validator set of block last
 }
 
 // maxCommitsPerPoll bounds the commits read in one poll; a node far behind
@@ -439,7 +440,9 @@ const maxCommitsPerPoll = 20
 
 // checkSignatures reads the canonical commit of each block since the last
 // poll (spec 4.5: our address in each block's LastCommit) and alerts after
-// MissedBlocksAlert consecutive misses.
+// MissedBlocksAlert consecutive misses. It also alerts while the node's key
+// is not in the validator set of the latest block checked: such a node
+// signs nothing, and misses none.
 func (c Config) checkSignatures(ctx context.Context, rep *repeater, sig *signatures, s heal.Sample) {
 	top := s.Height - 1 // the commit of the latest block may still gain votes
 	if s.CatchingUp || top < 1 {
@@ -448,10 +451,11 @@ func (c Config) checkSignatures(ctx context.Context, rep *repeater, sig *signatu
 	if sig.last == 0 || top-sig.last > maxCommitsPerPoll {
 		sig.last = top - 1
 	}
+	checked := false
 	for h := sig.last + 1; h <= top; h++ {
 		signed, inSet, err := c.Probe.Signed(ctx, h, s.Validator)
 		if err != nil {
-			return // try again at the next poll
+			break // try again at the next poll
 		}
 		switch {
 		case !inSet || signed:
@@ -459,7 +463,17 @@ func (c Config) checkSignatures(ctx context.Context, rep *repeater, sig *signatu
 		default:
 			sig.missed++
 		}
-		sig.last = h
+		sig.last, sig.inSet, checked = h, inSet, true
+	}
+	if !checked {
+		return
+	}
+	c.Metrics.InValidatorSet(sig.inSet)
+	if sig.inSet {
+		rep.clear("validator-not-in-set")
+	} else {
+		rep.alert("validator-not-in-set", "height", sig.last, "validator", s.Validator,
+			"note", "the node runs with --role validator, but its key is not in the validator set: it signs no block")
 	}
 	c.Metrics.Missed(sig.missed)
 	if c.Heal.MissedBlocksAlert > 0 && sig.missed >= c.Heal.MissedBlocksAlert {

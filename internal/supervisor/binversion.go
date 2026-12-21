@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"context"
+	"debug/elf"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -41,11 +43,21 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	if fi.Mode().Perm()&0o100 == 0 {
 		return "", fmt.Errorf("/%s is not executable", imageBinary)
 	}
+	return s.sandboxedVersion(ctx, bin, func() (*os.File, error) {
+		return os.OpenFile(bin, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	})
+}
+
+// sandboxedVersion runs `bin version` in the version sandbox, bin opened by
+// open once the version lock is held, and returns the version it prints.
+func (s *Store) sandboxedVersion(ctx context.Context, bin string, open func() (*os.File, error)) (string, error) {
 	if err := s.Sandbox.check(); err != nil {
 		return "", err
 	}
-	if s.stuckRun.Load() {
-		return "", errors.New("version sandbox: an earlier run could not be stopped and may still be alive: restart the supervisor")
+	// Before the lock as well: the run that cannot be stopped holds it
+	// until it exits, which may be never.
+	if err := s.checkNotStuck(); err != nil {
+		return "", err
 	}
 	lock, err := s.versionLock(ctx)
 	if err != nil {
@@ -55,10 +67,15 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	// by the goroutine that reaps it.
 	var held io.Closer = lock
 	defer func() { held.Close() }()
+	// Read under the lock: a run that cannot be stopped is marked while
+	// its lock is held, so a run that waited for the lock sees the mark.
+	if err := s.checkNotStuck(); err != nil {
+		return "", err
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	f, err := os.OpenFile(bin, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := open()
 	if err != nil {
 		return "", err
 	}
@@ -68,10 +85,7 @@ func (s *Store) binaryVersion(ctx context.Context, bin string) (string, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	timeout := s.VersionTimeout
-	if timeout <= 0 {
-		timeout = defaultVersionTimeout
-	}
+	timeout := s.versionTimeout()
 	k, err := s.Sandbox.startKiller(killerLife(timeout))
 	if err != nil {
 		return "", fmt.Errorf("version sandbox: %w", err)
@@ -192,12 +206,64 @@ func (s *Store) runSandboxed(ctx context.Context, cmd *exec.Cmd, status *statusP
 	return <-failed, err, killErr
 }
 
-// CheckVersionSandbox applies the version sandbox once, without running a
-// binary: a supervisor that cannot (it lacks CAP_SETUID, the kernel has no
-// Landlock) learns it when it starts, not at the next release. It stops
-// before the execveat, so a policy that refuses only that is found at the
-// first release. A release is refused all the same.
-func (s *Store) CheckVersionSandbox(ctx context.Context) error {
+// CheckVersionSandbox tests the version sandbox: a supervisor that cannot
+// apply it (it lacks CAP_SETUID, the kernel has no Landlock, a policy
+// refuses the execveat) learns it when it starts and before a halt, not at
+// the switch. It applies the sandbox once without running a binary, then,
+// unless executed is false, runs the supervisor's own binary in it as it
+// runs a release's: `gnoland version` through execveat, under every limit,
+// which must print selfTestOutput. A dynamically linked supervisor (cgo)
+// cannot run under Landlock, which a static gnoland can: it stops at the
+// dry run (executed false).
+func (s *Store) CheckVersionSandbox(ctx context.Context) (executed bool, err error) {
+	if err := s.dryRunVersionSandbox(ctx); err != nil {
+		return false, err
+	}
+	if static, err := selfIsStatic(); err != nil || !static {
+		return false, err
+	}
+	v, err := s.sandboxedVersion(ctx, sandboxSelf, func() (*os.File, error) { return os.Open(sandboxSelf) })
+	if err != nil {
+		return true, fmt.Errorf("self-test: %w", err)
+	}
+	if v != selfTestVersion {
+		return true, fmt.Errorf("self-test: the run printed version %q, not %q", v, selfTestVersion)
+	}
+	return true, nil
+}
+
+// selfIsStatic says the supervisor's binary has no program interpreter
+// (PT_INTERP): a static binary, which runs with no file but its own.
+// The answer is kept; an error is not, so a passing failure is retried.
+func selfIsStatic() (bool, error) {
+	selfLink.Lock()
+	defer selfLink.Unlock()
+	if selfLink.known {
+		return selfLink.static, nil
+	}
+	f, err := elf.Open(sandboxSelf)
+	if err != nil {
+		return false, fmt.Errorf("self-test: %w", err)
+	}
+	defer f.Close()
+	static := true
+	for _, p := range f.Progs {
+		if p.Type == elf.PT_INTERP {
+			static = false
+		}
+	}
+	selfLink.known, selfLink.static = true, static
+	return static, nil
+}
+
+var selfLink struct {
+	sync.Mutex
+	known, static bool
+}
+
+// dryRunVersionSandbox applies the version sandbox once and stops before
+// the execveat.
+func (s *Store) dryRunVersionSandbox(ctx context.Context) error {
 	if err := s.Sandbox.check(); err != nil {
 		return err
 	}
@@ -208,20 +274,27 @@ func (s *Store) CheckVersionSandbox(ctx context.Context) error {
 		return err
 	}
 	defer f.Close()
+	if err := s.checkNotStuck(); err != nil {
+		return err
+	}
 	lock, err := s.versionLock(ctx)
 	if err != nil {
 		return err
 	}
 	var held io.Closer = lock
 	defer func() { held.Close() }()
+	if err := s.checkNotStuck(); err != nil {
+		return err
+	}
+	timeout := s.versionTimeout()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	k, err := s.Sandbox.startKiller(killerLife(defaultVersionTimeout))
+	k, err := s.Sandbox.startKiller(killerLife(timeout))
 	if err != nil {
 		return fmt.Errorf("version sandbox: %w", err)
 	}
 	defer k.close()
-	ctx, cancel := context.WithTimeout(ctx, defaultVersionTimeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	stderr := &cappedBuffer{max: versionOutputMax}
 	cmd, status, err := s.Sandbox.command(f, true)
@@ -236,13 +309,30 @@ func (s *Store) CheckVersionSandbox(ctx context.Context) error {
 		held = io.NopCloser(nil)
 		return err
 	case errors.Is(err, errStopped):
-		return fmt.Errorf("version sandbox: the dry run did not finish within %s", defaultVersionTimeout)
+		return fmt.Errorf("version sandbox: the dry run did not finish within %s", timeout)
 	case failure != "":
 		return sandboxFailure(failure)
 	case err != nil:
 		return fmt.Errorf("version sandbox: %w (%q)", err, truncate(stderr.String(), stderrInError))
 	case killErr != nil:
 		return fmt.Errorf("version sandbox: stopping the dry run: %w", killErr)
+	}
+	return nil
+}
+
+// versionTimeout bounds a run of the sandbox.
+func (s *Store) versionTimeout() time.Duration {
+	if s.VersionTimeout > 0 {
+		return s.VersionTimeout
+	}
+	return defaultVersionTimeout
+}
+
+// checkNotStuck refuses a run after one that could not be stopped: runs of
+// the same user must not meet. Call it with the version lock held.
+func (s *Store) checkNotStuck() error {
+	if s.stuckRun.Load() {
+		return errors.New("version sandbox: an earlier run could not be stopped and may still be alive: restart the supervisor")
 	}
 	return nil
 }
@@ -274,7 +364,9 @@ func (s *Store) versionLock(ctx context.Context) (*os.File, error) {
 	if err := checkPrivateDir(s.Dir); err != nil {
 		return nil, fmt.Errorf("cache directory: %w", err)
 	}
-	return lockPath(ctx, filepath.Join(s.Dir, versionLockFile))
+	// A run that cannot be stopped keeps the lock until it exits, which may
+	// be never: a run waiting for it gives up once one is marked.
+	return lockPathUnless(ctx, filepath.Join(s.Dir, versionLockFile), s.checkNotStuck)
 }
 
 func truncate(s string, n int) string {

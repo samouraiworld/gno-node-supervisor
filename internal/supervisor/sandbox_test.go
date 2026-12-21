@@ -131,7 +131,7 @@ func TestVersionSandboxSameUser(t *testing.T) {
 	reg := ocitest.New(t)
 	s := newStore(t, reg)
 	s.Sandbox = VersionSandbox{SameUser: true}
-	require.NoError(t, s.CheckVersionSandbox(context.Background()))
+	require.NoError(t, checkSandbox(t, s))
 	_, err := s.Prepare(context.Background(), probeImage(t, reg, "sameuser"))
 	require.NoError(t, err, "the probe found the sandbox incomplete")
 }
@@ -144,19 +144,19 @@ func TestCheckVersionSandbox(t *testing.T) {
 	if os.Geteuid() == 0 {
 		s.Sandbox = VersionSandbox{UID: 65534, GID: 65534, WithoutLandlock: true}
 	}
-	require.NoError(t, s.CheckVersionSandbox(context.Background()))
+	require.NoError(t, checkSandbox(t, s))
 	if landlockABI() > 0 {
 		s.Sandbox.WithoutLandlock = false
-		require.NoError(t, s.CheckVersionSandbox(context.Background()))
+		require.NoError(t, checkSandbox(t, s))
 	}
 	s.Sandbox = VersionSandbox{}
-	require.ErrorContains(t, s.CheckVersionSandbox(context.Background()), "no unprivileged user is configured")
+	require.ErrorContains(t, checkSandbox(t, s), "no unprivileged user is configured")
 	if os.Geteuid() != 0 {
 		s.Sandbox = VersionSandbox{UID: uint32(os.Getuid() + 1), GID: uint32(os.Getgid() + 1)}
-		require.ErrorContains(t, s.CheckVersionSandbox(context.Background()), "operation not permitted")
+		require.ErrorContains(t, checkSandbox(t, s), "operation not permitted")
 	} else {
 		s.Sandbox = VersionSandbox{UID: 65534, GID: 65534}
-		require.NoError(t, s.CheckVersionSandbox(context.Background()))
+		require.NoError(t, checkSandbox(t, s))
 	}
 }
 
@@ -560,4 +560,95 @@ func TestVersionSandboxRefusesAfterAStuckRun(t *testing.T) {
 	s.stuckRun.Store(true)
 	_, err := s.Prepare(context.Background(), imageLeg(t, reg, "v1.9.0"))
 	require.ErrorContains(t, err, "an earlier run could not be stopped")
+}
+
+// A run that waits for the version lock while the run holding it is marked
+// stuck gives up: that run may keep the lock for ever.
+func TestVersionSandboxReadsTheStuckMarkUnderTheLock(t *testing.T) {
+	t.Parallel()
+	for name, run := range map[string]func(s *Store, bin string) error{
+		"release":   func(s *Store, bin string) error { _, err := s.binaryVersion(context.Background(), bin); return err },
+		"self-test": func(s *Store, _ string) error { _, err := s.CheckVersionSandbox(context.Background()); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := &Store{Dir: t.TempDir(), Log: discard, Sandbox: testSandbox()}
+			if os.Geteuid() == 0 {
+				s.Sandbox = VersionSandbox{UID: 65534, GID: 65534, WithoutLandlock: true}
+			}
+			bin := filepath.Join(t.TempDir(), "gnoland")
+			require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\necho 'gnoland version: v1.9.0'\n"), 0o755))
+			lock, err := s.versionLock(context.Background())
+			require.NoError(t, err)
+			done := make(chan error, 1)
+			go func() { done <- run(s, bin) }()
+			// The run waits for the lock; meanwhile the run that holds it
+			// cannot be stopped.
+			time.Sleep(500 * time.Millisecond)
+			select {
+			case err := <-done:
+				t.Fatalf("the run did not wait for the lock: %v", err)
+			default:
+			}
+			// The stuck run keeps the lock: the waiting run gives up.
+			s.stuckRun.Store(true)
+			select {
+			case err := <-done:
+				require.ErrorContains(t, err, "an earlier run could not be stopped")
+			case <-time.After(5 * time.Second):
+				t.Fatal("the run still waits for the lock of a run that cannot be stopped")
+			}
+			require.NoError(t, lock.Close())
+		})
+	}
+}
+
+// checkSandbox runs the sandbox self-test; when it passes, it ran the
+// binary if the test binary is static (CGO_ENABLED=0, no -race).
+func checkSandbox(t *testing.T, s *Store) error {
+	t.Helper()
+	executed, err := s.CheckVersionSandbox(context.Background())
+	if err == nil {
+		static, serr := selfIsStatic()
+		require.NoError(t, serr)
+		assert.Equal(t, static, executed, "the self-test runs the binary when it is static")
+	}
+	return err
+}
+
+// Run as the sandbox runs a release, but outside the sandbox, the
+// supervisor's binary reports no version: the self-test passes only inside
+// it (TestCheckVersionSandbox).
+func TestSelfTestRunOutsideTheSandboxFails(t *testing.T) {
+	t.Parallel()
+	cmd := exec.Command(os.Args[0], "version")
+	cmd.Args[0] = "gnoland"
+	cmd.Env = []string{versionGoMaxProcs}
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	require.Error(t, err)
+	assert.Empty(t, out)
+	// What is missing depends on where the test runs (a container has
+	// no_new_privs and a seccomp filter of its own).
+	assert.Contains(t, stderr.String(), "gnosupervisor self-test: the sandbox is incomplete: ")
+}
+
+// After a run that could not be stopped, which keeps the version lock until
+// it exits, a later run fails at once instead of waiting for the lock.
+func TestVersionSandboxStuckRunFailsWithoutWaiting(t *testing.T) {
+	t.Parallel()
+	s := &Store{Dir: t.TempDir(), Log: discard, Sandbox: testSandbox()}
+	if os.Geteuid() == 0 {
+		s.Sandbox = VersionSandbox{UID: 65534, GID: 65534, WithoutLandlock: true}
+	}
+	lock, err := s.versionLock(context.Background())
+	require.NoError(t, err)
+	defer lock.Close()
+	s.stuckRun.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = s.CheckVersionSandbox(ctx)
+	require.ErrorContains(t, err, "an earlier run could not be stopped")
+	require.NoError(t, ctx.Err(), "the self-test waited for the lock")
 }

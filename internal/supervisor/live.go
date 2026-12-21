@@ -304,6 +304,11 @@ func (l *live) prepare(running string, p Pending) {
 				return // the halt was cancelled or changed meanwhile
 			}
 			err := l.prepareOnce(ctx, running, p)
+			if attempt == 1 {
+				// After the first attempt, which it must not delay (both
+				// take the version lock).
+				l.c.checkVersionSandbox(ctx, sandboxAtHalt)
+			}
 			if err == nil || ctx.Err() != nil {
 				return
 			}
@@ -331,7 +336,9 @@ func (l *live) recheck(running string, p Pending) {
 		return
 	}
 	l.prepWG.Go(func() {
-		if l.recheckOnce(l.ctx, p) == nil || l.ctx.Err() != nil {
+		err := l.recheckOnce(l.ctx, p)
+		l.c.checkVersionSandbox(l.ctx, sandboxAtHalt) // after the check, which it must not delay
+		if err == nil || l.ctx.Err() != nil {
 			return
 		}
 		if cur := l.pending(); cur != nil && !cur.Ready {
@@ -589,6 +596,9 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 		case <-time.After(wait):
 		}
 	}
+
+	// In the background: the release was checked; the switch does not wait.
+	l.prepWG.Go(func() { c.checkVersionSandbox(l.ctx, sandboxAtSwitch) })
 
 	if c.PrepareOnly && !p.Approved {
 		err := l.update(func(st *State) bool {

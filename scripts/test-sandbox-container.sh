@@ -29,6 +29,7 @@ chmod 0755 "$work"
 
 export CGO_ENABLED=0
 go test -c -o "$work/supervisor.test" ./internal/supervisor
+go test -c -o "$work/gnosupervisor.test" ./cmd/gnosupervisor
 for mode in drop sleep sameuser; do
 	go build -ldflags "-X main.mode=$mode" -o "$work/sandboxprobe-$mode" ./internal/supervisor/testdata/sandboxprobe/main.go
 done
@@ -44,9 +45,12 @@ run() {
 		--cap-drop ALL --security-opt no-new-privileges:true --read-only --tmpfs /tmp:exec \
 		--pids-limit 512 --memory 4g \
 		-v "$work:/w:ro" -e GNOSUPERVISOR_SANDBOX_PROBES=/w "${real[@]}" \
-		--entrypoint /w/supervisor.test "$@"
+		--entrypoint "${entrypoint:-/w/supervisor.test}" "$@"
 }
 echo "== as root, CAP_SETUID and CAP_SETGID"
 run --user 0:0 --cap-add SETUID --cap-add SETGID "$IMAGE" -test.v -test.count=1 -test.run 'Sandbox'
 echo "== as uid 65532, no capability"
 run --user 65532:65532 "$IMAGE" -test.v -test.count=1 -test.run 'TestVersionSandboxSameUser|TestCheckVersionSandbox|TestVersionSandboxRealReleases|TestVersionHelperRefuses|TestNodeRelay'
+echo "== the self-test runs the supervisor's own binary, both ways"
+entrypoint=/w/gnosupervisor.test run --user 0:0 --cap-add SETUID --cap-add SETGID "$IMAGE" -test.v -test.count=1 -test.run 'SelfTest'
+entrypoint=/w/gnosupervisor.test run --user 65532:65532 "$IMAGE" -test.v -test.count=1 -test.run 'SelfTest'

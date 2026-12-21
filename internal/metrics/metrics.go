@@ -21,6 +21,9 @@ import (
 // ignores every call, so the supervisor needs no check.
 type Metrics struct {
 	reg *prometheus.Registry
+	// Gauges with no value until the first result: registered then, so
+	// that no 0 is served for a state not known yet.
+	inSetOnce, sandboxOnce sync.Once
 
 	mu      sync.Mutex
 	version string
@@ -42,6 +45,8 @@ type Metrics struct {
 	healBlocked   prometheus.Gauge
 	alerts        *prometheus.CounterVec
 	missedBlocks  prometheus.Gauge
+	inSet         prometheus.Gauge
+	sandboxOK     prometheus.Gauge
 	restoreStep   *prometheus.GaugeVec
 	restores      *prometheus.CounterVec
 	restoresLeft  prometheus.Gauge
@@ -96,6 +101,12 @@ func New() *Metrics {
 		}, []string{"event"}),
 		missedBlocks: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "gnosupervisor_validator_missed_blocks", Help: "Consecutive blocks whose commit lacks the node's validator signature.",
+		}),
+		inSet: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "gnosupervisor_validator_in_set", Help: "1 while the node's key is in the validator set of the latest block checked, 0 while it is not (--role validator).",
+		}),
+		sandboxOK: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "gnosupervisor_version_sandbox_ok", Help: "1 if the last self-test of the release check's sandbox passed, 0 if it failed.",
 		}),
 		restoreStep: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "gnosupervisor_restore_step", Help: "The step of the snapshot restore in progress (1 for the current one; none while no restore runs).",
@@ -228,6 +239,31 @@ func (m *Metrics) Missed(n int) {
 		return
 	}
 	m.missedBlocks.Set(float64(n))
+}
+
+// InValidatorSet records whether the node's key is in the validator set.
+func (m *Metrics) InValidatorSet(in bool) {
+	if m == nil {
+		return
+	}
+	m.inSetOnce.Do(func() { m.reg.MustRegister(m.inSet) })
+	m.inSet.Set(boolValue(in))
+}
+
+// VersionSandbox records the result of the sandbox self-test.
+func (m *Metrics) VersionSandbox(ok bool) {
+	if m == nil {
+		return
+	}
+	m.sandboxOnce.Do(func() { m.reg.MustRegister(m.sandboxOK) })
+	m.sandboxOK.Set(boolValue(ok))
+}
+
+func boolValue(b bool) float64 {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // Handler serves the metrics.

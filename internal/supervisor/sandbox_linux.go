@@ -215,6 +215,45 @@ func setNotDumpable() error {
 	return nil
 }
 
+// selfTestConfined checks, from inside the self-test run, the layers of
+// the version sandbox it can see: no new privileges, a seccomp filter that
+// refuses sockets, no capability, not root. Landlock and the limits are
+// checked by the tests (testdata/sandboxprobe).
+func selfTestConfined() error {
+	if v, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0); err != nil {
+		return fmt.Errorf("PR_GET_NO_NEW_PRIVS: %w", err)
+	} else if v != 1 {
+		return errors.New("no_new_privs is not set")
+	}
+	if v, err := unix.PrctlRetInt(unix.PR_GET_SECCOMP, 0, 0, 0, 0); err != nil {
+		return fmt.Errorf("PR_GET_SECCOMP: %w", err)
+	} else if v != 2 {
+		return errors.New("no seccomp filter")
+	}
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err == nil {
+		unix.Close(fd)
+		return errors.New("socket is not refused")
+	}
+	if !errors.Is(err, unix.EPERM) {
+		return fmt.Errorf("socket: %w, not EPERM", err)
+	}
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var data [2]unix.CapUserData
+	if err := unix.Capget(&hdr, &data[0]); err != nil {
+		return fmt.Errorf("capget: %w", err)
+	}
+	for _, d := range data {
+		if d.Effective|d.Permitted|d.Inheritable != 0 {
+			return fmt.Errorf("capabilities left: %+v", data)
+		}
+	}
+	if os.Geteuid() == 0 || os.Getegid() == 0 {
+		return errors.New("runs as root")
+	}
+	return nil
+}
+
 // dropCapabilities clears every capability set of the thread (an ambient
 // capability given to a non-root supervisor would otherwise pass to the
 // binary), and checks none is left.

@@ -146,6 +146,12 @@ and --gnoroot-dir, which the supervisor sets.`,
 }
 
 func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) error {
+	// gnoland runs as the supervisor's user when the supervisor is not
+	// root (deploy/compose.yml): it must not read the supervisor's memory,
+	// nor its initial environment, through /proc.
+	if err := supervisor.SetNotDumpable(); err != nil {
+		return err
+	}
 	if c.ledger == "" {
 		return errors.New("--ledger is required")
 	}
@@ -311,7 +317,8 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 
 	var alerts supervisor.Alerter
 	url := os.Getenv(alert.EnvWebhookURL)
-	// Not passed on to gnoland, whose environment is the supervisor's.
+	// gnoland gets no GNOSUPERVISOR_* variable (see the supervisor's
+	// nodeEnv); unset here as well.
 	if err := os.Unsetenv(alert.EnvWebhookURL); err != nil {
 		return err
 	}
@@ -351,13 +358,6 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		FetchBundle: func(ctx context.Context, digest, version string) ([]byte, error) {
 			return src.VerifyDigest(ctx, digest, version)
 		},
-	}
-	// The node runs all the same: preparation refuses every release
-	// (halt-not-ready, before the halt) until the sandbox works.
-	if err := store.CheckVersionSandbox(ctx); err != nil {
-		log.Error("the release check cannot run: every release will be refused until this is fixed", "err", err)
-	} else {
-		log.Info("release check sandbox ready", "same_user", sandbox.SameUser, "uid", sandbox.UID, "gid", sandbox.GID, "landlock", !sandbox.WithoutLandlock)
 	}
 	if !sandbox.SameUser && (sandbox.UID == sharedNobody || sandbox.GID == sharedNobody) {
 		log.Warn("the release check runs as nobody, which other processes on the host may share: set --version-check-user to a uid and gid of its own", "uid", sandbox.UID, "gid", sandbox.GID)
@@ -406,8 +406,11 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		Alerts:   alerts,
 		Metrics:  m,
 		NodeName: c.nodeName,
-		Role:     c.role,
-		ChainID:  plan.ChainID(),
+
+		VersionSandboxCheck: store.CheckVersionSandbox,
+		VersionSandboxInfo:  []any{"same_user", sandbox.SameUser, "uid", sandbox.UID, "gid", sandbox.GID, "landlock", !sandbox.WithoutLandlock},
+		Role:                c.role,
+		ChainID:             plan.ChainID(),
 
 		Stdout: io.Out(),
 		Stderr: io.Err(),
