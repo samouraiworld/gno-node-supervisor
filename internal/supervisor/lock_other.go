@@ -34,3 +34,7 @@ func checkPrivateFile(string) error {
 }
 
 func signalGroup(p *os.Process, sig syscall.Signal) error { return p.Signal(sig) }
+
+func readOperatorFile(string) ([]byte, error) {
+	return nil, errors.New("the supervisor runs on unix systems only")
+}

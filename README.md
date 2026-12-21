@@ -17,6 +17,7 @@ What it does:
 - **historical replay**: a node syncing from genesis switches release at every past halt the ledger records;
 - **live halt switch**: at the chain's tip, a halt GovDAO votes is prepared ahead (the release its version floor names is resolved, its signature verified, its image pulled) and the node is switched to it when it reaches the halt;
 - `--prepare-only`: the same preparation, but the node is stopped at the halt and the operator switches;
+- **approved releases** (`--approved-releases`, off by default): a live halt switches only to a release the operator listed, by version and image digest, before it is pulled or its binary runs ([Approved releases](#approved-releases));
 - **heal** (`--heal`, off by default): restarts a node stuck at the tip (behind its trusted peers, stuck in block sync, or with no trusted peer), within a restart budget kept in the state file; never at a halt, never while the halt state is unknown, never during a network stall ([`docs/heal.md`](docs/heal.md));
 - **snapshot restore**: a sentry still behind its trusted peers after a restart is restored from a snapshot whose sha256 is checked (`--snapshot-restore`, off by default); a validator only when its operator runs `gnosupervisor restore`; the old db is kept aside until the restored node has caught up, and rolled back if it does not; `secrets/` is never touched ([`docs/restore.md`](docs/restore.md));
 - alerts as log lines and, with `GNOSUPERVISOR_WEBHOOK_URL`, as JSON posted to a webhook; Prometheus metrics with `--metrics-addr`;
@@ -25,7 +26,7 @@ What it does:
 
 What it does not do yet:
 
-- no operator approval gate (`require_approval`); snapshot sources are not authenticated (sha256 integrity only);
+- snapshot sources are not authenticated (sha256 integrity only);
 - live halts are detected from the node's height and the chain's halt params over the node's RPC (the handoff of gnolang/gno#6528 is not used);
 - no published, signed image of the supervisor itself.
 
@@ -58,6 +59,7 @@ gnosupervisor run \
 - `--continue-after-halt <H>`: go on, on the same release, after a stop at height H that the ledger does not record (a pause). See below.
 - `--release-policy <file>`: the signing identity a release must have to be run after a live halt (see below). Default: gnolang's release workflow, on the public-good Sigstore.
 - `--prepare-only`: at a live halt, prepare and verify the release, stop the node, and wait for `gnosupervisor switch`.
+- `--approved-releases <file>`: the releases a live halt may switch to, `vX.Y.Z@sha256:<digest>` per line (see [Approved releases](#approved-releases)). Default: any release the release policy accepts.
 - `--version-check-user` (`61000:61000`), `--version-check-same-user`, `--version-check-without-landlock`: how the release check runs a release's binary before any switch (see [Artifacts](#artifacts)).
 - `--poll-interval` (5 s), `--halt-confirm-after` (60 s): how often the node is polled, and how long it must sit at a scheduled halt before the halt is confirmed.
 - `--platform` (default: the host's), `--registry` (a registry base URL replacing `https://<host>` of every image reference: a mirror), `--stop-timeout`, `--max-restarts`, `--log-format text|json`.
@@ -93,9 +95,9 @@ A node that has left block sync before a halt stays up there instead of exiting.
 
 A live halt is a GovDAO proposal that sets `node:p:halt_height` (H) and `node:p:halt_min_version` (the version floor). The ledger records it only after the chain has crossed it, so the supervisor reads both params over the node's RPC (`abci_query`) at every poll, on the ledger's last range.
 
-1. **Scheduled.** When H is above the node's height, the halt is recorded in the state file (`alert=halt-scheduled`) and its release is prepared: the floor's tag in `ghcr.io/gnolang/gno/gnoland` is resolved to a digest, a signature of that digest is looked up (Sigstore bundles cosign attaches to the image) and verified against the release policy, and the image is pulled into the cache, and its binary is run once (`gnoland version`) and must report the floor's release (`alert=halt-ready`). A failure is retried with backoff (`alert=halt-not-ready`). A floor that is not above the running version, or a pre-release on gnoland-1, is refused. A re-vote replaces the pending halt; H set back to 0 drops it (`alert=halt-cancelled`), and so does a node that commits blocks past it on the release before it.
+1. **Scheduled.** When H is above the node's height, the halt is recorded in the state file (`alert=halt-scheduled`) and its release is prepared: the floor's tag in `ghcr.io/gnolang/gno/gnoland` is resolved to a digest, a signature of that digest is looked up (Sigstore bundles cosign attaches to the image) and verified against the release policy, and the image is pulled into the cache, and its binary is run once (`gnoland version`) and must report the floor's release (`alert=halt-ready`). A failure is retried with backoff (`alert=halt-not-ready`). With `--approved-releases`, the resolved version and digest must be listed before the image is pulled: a release that is not is never pulled nor run (`alert=halt-not-approved`, retried). A floor that is not above the running version, or a pre-release on gnoland-1, is refused. A re-vote replaces the pending halt; H set back to 0 drops it (`alert=halt-cancelled`), and so does a node that commits blocks past it on the release before it.
 2. **Confirmed.** The node is at the halt when the params, read again, still name the pending halt, the node reports H (or H + 1 while in block sync), runs a release below the floor, and has committed no block for `--halt-confirm-after`; or when gnoland exits with code 2 after committing H (a node catching up halts there). The confirmation is written to the state file before the node is stopped. A node that stopped at H for another reason (a crash, a supervisor stopped before it confirmed) is not switched: the release before the halt is started again, which gnoland refuses while the halt holds, and the supervisor then stops (`alert=halt-state-unknown`, exit code 3) until the operator checks the chain's halt params and runs `gnosupervisor switch`.
-3. **Switched.** The supervisor stops the node, checks that it committed H and that its config is still one it can run (`halt_height = 0`, `skip_upgrade_height = 0`, pebbledb), records the switch (`alert=switching`), verifies the cached image and its signature again, and starts the new release. It confirms the switch when the node runs and reports the new version (`alert=switch-started`), then when the node commits H + 2 (`alert=switch-done`): until 2/3 of the voting power has switched, the chain does not move, which can take hours (`alert=switch-waiting` every 15 minutes) and is no reason to act.
+3. **Switched.** The supervisor stops the node, checks that it committed H and that its config is still one it can run (`halt_height = 0`, `skip_upgrade_height = 0`, pebbledb), refuses a release that is not above the one the node runs (no downgrade), records the switch (`alert=switching`), verifies the cached image and its signature again, and starts the new release. It confirms the switch when the node runs and reports the new version (`alert=switch-started`), then when the node commits H + 2 (`alert=switch-done`): until 2/3 of the voting power has switched, the chain does not move, which can take hours (`alert=switch-waiting` every 15 minutes) and is no reason to act.
 
 There is no way back across H: the old release refuses to start after it. If the new release keeps exiting before the switch is done, the supervisor stops after `--max-restarts` and stays stopped (`alert=switch-failed`) until the operator runs `gnosupervisor resume`.
 
@@ -121,9 +123,26 @@ By default a release must be signed by `https://github.com/gnolang/gno/.github/w
 
 A devnet signs with a test identity: a `trusted_root` of its own and `"transparency_log": 0, "certificate_timestamps": 0`. These lower thresholds are refused without a custom trusted root and always on gnoland-1, where pre-releases are refused too. There is no way to skip the signature check.
 
+### Approved releases
+
+`--approved-releases <file>` names the releases a live halt may switch to. Without it, any release the release policy accepts is run, as before. With it, a release resolved for a live halt must also be listed in the file, version and image digest both:
+
+```text
+# reviewed 2026-12-21: gnolang/gno v1.9.0
+v1.9.0@sha256:<64 hex digits>
+```
+
+One `vX.Y.Z@sha256:<digest>` per line; blank lines and lines starting with `#` are ignored. The file must be a regular file (not a symbolic link), owned by root or by the supervisor's user, and writable by no one else. It is read at start (a broken file stops the supervisor) and again at every check, so an approval needs no restart:
+
+- before the pull: a release that is not listed, or listed at another digest, is not pulled and its binary never runs, not even in the release check's sandbox. Preparation is retried with backoff while the node runs, and at the halt the node stays stopped; `alert=halt-not-approved` is sent once for the release, then every 15 minutes, and each retry is logged. Adding the line is enough: the next retry, within a minute, prepares the release, and the switch follows;
+- before every start while the halt is pending, and right before the switch is recorded: an approval removed from the file stops the switch in the same way;
+- not for the releases the ledger pins (the ledger is the operator's already), the switches the state file records, or the release `gnosupervisor init` records (the operator names it there).
+
+The gate and `--prepare-only` add up: with both, an approved release is prepared and the node stops at the halt for `gnosupervisor switch`. With the gate alone, an approved release switches with no operator at the halt. The `halt-not-approved` alert names the version and digest the supervisor resolved (`<version>@sha256:<digest> is not in <file>`): check that digest against gnolang's release before approving it.
+
 ### State file and operator commands
 
-`gnosupervisor.state` in the data directory (JSON, mode 0600, owned by the supervisor's user; the data directory must be owned by that user and writable by no one else) records the live switches made, the pending halt and its prepared release, a switch in progress, and a stop only the operator lifts. It is written atomically before every action. A node whose committed height is below a switch the state file records (a data directory restored outside the supervisor) stops the supervisor; the supervisor's own restore refuses such a snapshot. A restore in progress (`restoring`) is resumed or undone from it ([`docs/restore.md`](docs/restore.md)). The release that runs block `h + 1` is the ledger's for the heights the ledger covers, and the state file's above the last halt the ledger records; a ledger and a state file that disagree on a halt both record stop the supervisor. A supervisor killed in the middle of a switch resumes it from the state file.
+`gnosupervisor.state` in the data directory (JSON, mode 0600, owned by the supervisor's user; the data directory must be owned by that user and writable by no one else) records the live switches made, the pending halt and its prepared release, a switch in progress, and a stop only the operator lifts. It is written atomically before every action. A node whose committed height is below a switch the state file records (a data directory restored outside the supervisor) stops the supervisor; the supervisor's own restore refuses such a snapshot. A restore in progress (`restoring`) is resumed or undone from it ([`docs/restore.md`](docs/restore.md)). The release that runs block `h + 1` is the ledger's for the heights the ledger covers, and the state file's above the last halt the ledger records; a ledger and a state file that disagree on a halt both record stop the supervisor. A supervisor killed in the middle of a switch resumes it from the state file. A state file that records a downgrade (a switch whose release is not above the one it switched from, or not above the switch before it) is refused.
 
 A stop the operator lifts makes `gnosupervisor run` exit with code 3, at once and at every restart. These commands take the data directory lock, so they refuse to run beside a supervisor (except `restore`, which needs one):
 

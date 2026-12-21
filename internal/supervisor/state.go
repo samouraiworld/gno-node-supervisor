@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/gnolang/gno/gno.land/pkg/upgrades"
 )
 
 // StateFile is the supervisor's record of what it decided, in the data
@@ -203,7 +205,41 @@ func LoadState(dataDir string) (*State, error) {
 			return nil, fmt.Errorf("%s: switches are not in height order", path)
 		}
 	}
+	if err := st.checkVersions(); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
 	return &st, nil
+}
+
+// checkVersions refuses a state file that records a downgrade: every
+// switch, the one in progress included, runs a release tag above the one it
+// switched from and above the switch before it. The supervisor never writes
+// such a record; a file edited by hand or restored from elsewhere could.
+func (st *State) checkVersions() error {
+	check := func(what string, sw Switch, prev string) error {
+		if v, ok := upgrades.ParseVersion(sw.Version); !ok || v != sw.Version {
+			return fmt.Errorf("%s at %d: %q is not a release tag", what, sw.Height, sw.Version)
+		}
+		for _, below := range []string{sw.From, prev} {
+			if below != "" && !versionAbove(sw.Version, below) {
+				return fmt.Errorf("%s at %d: %s is not above %s (no downgrade)", what, sw.Height, sw.Version, below)
+			}
+		}
+		return nil
+	}
+	prev := ""
+	for _, sw := range st.Switches {
+		if err := check("switch", sw, prev); err != nil {
+			return err
+		}
+		prev = sw.Version
+	}
+	if st.Switching != nil {
+		if err := check("switch in progress", *st.Switching, prev); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Save writes the state durably: a new file, synced, renamed over the old

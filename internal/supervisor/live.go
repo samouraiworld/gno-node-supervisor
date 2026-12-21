@@ -45,6 +45,10 @@ type live struct {
 	// checked is the release this run prepared or checked, under prepMu
 	// (checkedKey): the switch does not check it again.
 	checked string
+	// notApproved is the last halt-not-approved alert, under prepMu
+	// (prepFailed).
+	notApproved     string
+	notApprovedLast time.Time
 
 	// restartedAt is the halt the running release was restarted past (its
 	// floor met already), under mu: it is not scheduled again.
@@ -149,6 +153,14 @@ func meetsFloor(version, floor string) bool {
 		return semver.Compare(v, f) >= 0
 	}
 	return version == floor
+}
+
+// versionAbove reports whether version is a release tag above running, also
+// a release tag.
+func versionAbove(version, running string) bool {
+	v, okV := upgrades.ParseVersion(version)
+	r, okR := upgrades.ParseVersion(running)
+	return okV && okR && v == version && semver.Compare(v, r) > 0
 }
 
 // observe records what the chain's halt params say while leg runs at
@@ -316,7 +328,7 @@ func (l *live) prepare(running string, p Pending) {
 				return
 			}
 			wait := l.c.prepareBackoff(attempt)
-			l.c.alert("halt-not-ready", "halt_height", p.Height, "floor", p.Floor, "err", err, "retry_in", wait)
+			l.prepFailed(err, "halt_height", p.Height, "floor", p.Floor, "err", err, "retry_in", wait)
 			select {
 			case <-ctx.Done():
 				return
@@ -351,8 +363,11 @@ func (l *live) recheck(running string, p Pending) {
 // alerts and clears Ready (if p is still the pending halt), and returns the
 // error.
 func (l *live) recheckOnce(ctx context.Context, p Pending) error {
-	leg := ReleaseLeg(Switch{Height: p.Height, Version: p.Version, Image: p.Image, Digest: p.Digest})
-	_, err := l.c.Artifacts.Prepare(ctx, leg)
+	err := l.c.approved(p.Version, p.Digest)
+	if err == nil {
+		leg := ReleaseLeg(Switch{Height: p.Height, Version: p.Version, Image: p.Image, Digest: p.Digest})
+		_, err = l.c.Artifacts.Prepare(ctx, leg)
+	}
 	if err == nil {
 		l.setChecked(checkedKey(p))
 		return nil
@@ -360,7 +375,7 @@ func (l *live) recheckOnce(ctx context.Context, p Pending) error {
 	if ctx.Err() != nil {
 		return err
 	}
-	l.c.alert("halt-not-ready", "halt_height", p.Height, "floor", p.Floor, "version", p.Version, "err", err,
+	l.prepFailed(err, "halt_height", p.Height, "floor", p.Floor, "version", p.Version, "err", err,
 		"note", "the release prepared for this halt no longer passes its checks; preparing it again")
 	if uerr := l.update(func(st *State) bool {
 		cur := st.Pending
@@ -380,6 +395,11 @@ var errHaltChanged = errors.New("the scheduled halt changed")
 func (l *live) prepareOnce(ctx context.Context, running string, p Pending) error {
 	rel, err := l.c.Releases.Resolve(ctx, p.Floor, running)
 	if err != nil {
+		return err
+	}
+	// Before the pull: a release the operator did not approve is not
+	// downloaded, and its binary never runs, not even sandboxed.
+	if err := l.c.approved(rel.Version, rel.Digest); err != nil {
 		return err
 	}
 	leg := ReleaseLeg(Switch{Height: p.Height, Version: rel.Version, Image: rel.Image, Digest: rel.Digest})
@@ -406,6 +426,44 @@ func (l *live) prepareOnce(ctx context.Context, running string, p Pending) error
 	l.setChecked(checkedKey(Pending{Height: p.Height, Floor: p.Floor, Version: rel.Version, Digest: rel.Digest}))
 	l.c.alert("halt-ready", "halt_height", p.Height, "version", rel.Version, "image", rel.Image, "digest", rel.Digest, "source", "A")
 	return nil
+}
+
+// approved checks a halt's release against the operator's approved
+// releases, read again now; without them every release passes.
+func (c *Config) approved(version, digest string) error {
+	if c.Approvals == nil {
+		return nil
+	}
+	return c.Approvals.Check(version, digest)
+}
+
+// notApprovedEvery is how often halt-not-approved is alerted again for the
+// same release while preparation retries.
+const notApprovedEvery = 15 * time.Minute
+
+// prepFailed reports a preparation of a halt's release that failed with
+// err; args name the halt. A release the operator has not approved yet is
+// the expected wait for the operator, possibly days before the halt: it is
+// alerted (halt-not-approved) once per release and then every
+// notApprovedEvery, and only logged in between. Any other failure is
+// alerted as halt-not-ready at every attempt.
+func (l *live) prepFailed(err error, args ...any) {
+	if !errors.Is(err, ErrNotApproved) {
+		l.c.alert("halt-not-ready", args...)
+		return
+	}
+	key, now := err.Error(), time.Now()
+	l.prepMu.Lock()
+	quiet := l.notApproved == key && now.Sub(l.notApprovedLast) < notApprovedEvery
+	if !quiet {
+		l.notApproved, l.notApprovedLast = key, now
+	}
+	l.prepMu.Unlock()
+	if quiet {
+		l.c.Log.Info("release not approved yet; retrying", args...)
+		return
+	}
+	l.c.alert("halt-not-approved", args...)
 }
 
 func (c *Config) prepareBackoff(attempt int) time.Duration {
@@ -539,8 +597,10 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 	}
 	// A release an earlier run marked ready is checked again before the
 	// switch is recorded (a supervisor started at the halt has not checked
-	// it): a failure clears Ready and goes through the retries below.
-	if p.Ready && p.Digest != "" && !l.wasChecked(*p) {
+	// it), and so is every release when the operator approves releases (the
+	// approval may have been withdrawn since): a failure clears Ready and
+	// goes through the retries below.
+	if p.Ready && p.Digest != "" && (!l.wasChecked(*p) || c.Approvals != nil) {
 		if err := l.recheckOnce(ctx, *p); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -589,7 +649,7 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 			return ctx.Err()
 		}
 		wait := c.prepareBackoff(attempt)
-		c.alert("halt-not-ready", "halt_height", p.Height, "floor", p.Floor, "err", err, "retry_in", wait, "note", "the node stays stopped at the halt")
+		l.prepFailed(err, "halt_height", p.Height, "floor", p.Floor, "err", err, "retry_in", wait, "note", "the node stays stopped at the halt")
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -617,6 +677,12 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 	// new release meets the floor and the node has committed the halt.
 	if !meetsFloor(p.Version, p.Floor) {
 		return fmt.Errorf("release %s does not meet the floor %s", p.Version, p.Floor)
+	}
+	// No downgrade: the floor was above the running release when it was
+	// resolved; the release recorded for it must still be.
+	if !versionAbove(p.Version, leg.Version) {
+		return fmt.Errorf("release %s for the halt at %d is not above the running release %s (no downgrade); stopping",
+			p.Version, p.Height, leg.Version)
 	}
 	if c.CheckConfig != nil {
 		if err := c.CheckConfig(); err != nil {

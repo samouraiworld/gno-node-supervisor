@@ -39,6 +39,7 @@ type runCfg struct {
 
 	policy       string
 	prepareOnly  bool
+	approved     string
 	pollInterval time.Duration
 	haltConfirm  time.Duration
 
@@ -78,6 +79,7 @@ func (c *runCfg) RegisterFlags(fs *flag.FlagSet) {
 	fs.Int64Var(&c.continueAt, "continue-after-halt", 0, "go on, on the same release, after a stop at this height that the ledger does not record as a halt (a pause)")
 	fs.StringVar(&c.policy, "release-policy", "", "JSON file of the release policy for a live halt (signing identity, trusted root); default: gnolang's release workflow on the public-good Sigstore")
 	fs.BoolVar(&c.prepareOnly, "prepare-only", false, "at a live halt, prepare and verify the release but do not switch: stop the node and wait for gnosupervisor switch")
+	fs.StringVar(&c.approved, "approved-releases", "", "file of the releases a live halt may switch to, one vX.Y.Z@sha256:<digest> per line, read again at every check; a release it does not list is not pulled nor run (default: every release the policy accepts)")
 	fs.DurationVar(&c.pollInterval, "poll-interval", 5*time.Second, "how often the running node's height and the chain's halt params are read")
 	fs.DurationVar(&c.haltConfirm, "halt-confirm-after", time.Minute, "how long the node must sit at a scheduled halt height before the halt is confirmed")
 
@@ -300,6 +302,19 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		return err
 	}
 	src := &release.Source{Verifier: verifier, Client: client}
+	var approvals *supervisor.Approvals
+	if c.approved != "" {
+		path, err := filepath.Abs(c.approved)
+		if err != nil {
+			return err
+		}
+		if approvals, err = supervisor.LoadApprovals(path); err != nil {
+			return err
+		}
+		log.Info("approved releases: a live halt switches only to a release listed in the file", "file", path)
+	} else {
+		log.Info("approved releases: off; a live halt switches to any release the policy accepts")
+	}
 
 	probe := node.Probe()
 	trusted := node.TrustedPeerIDs([]string{c.trustedPeers})
@@ -381,6 +396,7 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		NodeVersion:      node.NodeVersion(),
 		Releases:         src,
 		PrepareOnly:      c.prepareOnly,
+		Approvals:        approvals,
 		CheckConfig:      func() error { _, err := supervisor.OpenNode(dataDir); return err },
 		HaltConfirmAfter: c.haltConfirm,
 		SwitchWaitAlert:  15 * time.Minute,

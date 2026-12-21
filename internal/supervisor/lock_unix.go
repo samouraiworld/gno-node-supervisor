@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -139,4 +140,30 @@ func signalGroup(p *os.Process, sig syscall.Signal) error {
 		return p.Signal(sig)
 	}
 	return nil
+}
+
+// readOperatorFile reads a file the operator owns and the supervisor only
+// reads (the approved releases): a regular file, not a symbolic link, owned
+// by root or by this user, writable by no one else. The checks run on the
+// open descriptor, so the file read is the file checked.
+func readOperatorFile(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	switch {
+	case !fi.Mode().IsRegular():
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	case fi.Mode().Perm()&0o022 != 0:
+		return nil, fmt.Errorf("%s is writable by group or others (%v)", path, fi.Mode().Perm())
+	case !ok || (st.Uid != 0 && int(st.Uid) != os.Geteuid()):
+		return nil, fmt.Errorf("%s is owned neither by root nor by this user", path)
+	}
+	return io.ReadAll(io.LimitReader(f, maxOperatorFile+1))
 }
