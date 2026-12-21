@@ -132,11 +132,13 @@ A devnet signs with a test identity: a `trusted_root` of its own and `"transpare
 v1.9.0@sha256:<64 hex digits>
 ```
 
-One `vX.Y.Z@sha256:<digest>` per line; blank lines and lines starting with `#` are ignored. The file must be a regular file (not a symbolic link), owned by root or by the supervisor's user, and writable by no one else. It is read at start (a broken file stops the supervisor) and again at every check, so an approval needs no restart:
+One `vX.Y.Z@sha256:<digest>` per line; blank lines and lines starting with `#` are ignored. The file must be a regular file (not a symbolic link, so a Kubernetes ConfigMap is mounted with `subPath`), owned by root or by the supervisor's user, and writable by no one else. gnoland runs as the supervisor's user, so keep the file owned by root, in a directory owned by root. It is read at start (a broken file stops the supervisor) and again at every check, so an approval needs no restart; each check uses the file as it is then:
 
-- before the pull: a release that is not listed, or listed at another digest, is not pulled and its binary never runs, not even in the release check's sandbox. Preparation is retried with backoff while the node runs, and at the halt the node stays stopped; `alert=halt-not-approved` is sent once for the release, then every 15 minutes, and each retry is logged. Adding the line is enough: the next retry, within a minute, prepares the release, and the switch follows;
-- before every start while the halt is pending, and right before the switch is recorded: an approval removed from the file stops the switch in the same way;
+- before the pull: a release that is not listed, or listed at another digest, is not pulled and its binary never runs, not even in the release check's sandbox. Preparation is retried with backoff while the node runs, and at the halt the node stays stopped; `alert=halt-not-approved` is sent once for the release, once more when the node reaches the halt, then every 15 minutes, and each retry is logged. Adding the line is enough: the next retry, within a minute, prepares the release, and the switch follows;
+- before every start while the halt is pending, and once more at the halt, right before the switch is recorded: an approval removed from the file by then stops the switch in the same way. Once the switch is recorded (`alert=switching`), the old node has been stopped past the halt it cannot cross, and the switch goes on;
 - not for the releases the ledger pins (the ledger is the operator's already), the switches the state file records, or the release `gnosupervisor init` records (the operator names it there).
+
+The gate trusts the state file, like the rest of the supervisor: whoever can write it (the supervisor's user, which gnoland shares today) can record a switch the gate never saw.
 
 The gate and `--prepare-only` add up: with both, an approved release is prepared and the node stops at the halt for `gnosupervisor switch`. With the gate alone, an approved release switches with no operator at the halt. The `halt-not-approved` alert names the version and digest the supervisor resolved (`<version>@sha256:<digest> is not in <file>`): check that digest against gnolang's release before approving it.
 

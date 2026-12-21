@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -73,6 +75,11 @@ func TestApprovalsFile(t *testing.T) {
 	require.Error(t, err, "a symbolic link")
 	_, err = LoadApprovals(filepath.Join(dir, "missing"))
 	require.ErrorIs(t, err, os.ErrNotExist)
+	// A FIFO in its place is refused at once, not waited on.
+	fifo := filepath.Join(dir, "fifo")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+	_, err = LoadApprovals(fifo)
+	require.ErrorContains(t, err, "not a regular file")
 }
 
 func (f *fakeArtifacts) preparedVersion(v string) bool {
@@ -178,7 +185,7 @@ func TestLiveApprovalWithdrawnBeforeTheSwitch(t *testing.T) {
 	writeApprovals(t, path, "# withdrawn")
 	require.NoError(t, h.runUntil(t, func() bool {
 		return strings.Contains(h.logs.String(), "alert=halt-not-approved") &&
-					strings.Count(h.logs.String(), "release not approved yet; retrying") >= 3
+			strings.Count(h.logs.String(), "release not approved yet; retrying") >= 3
 	}))
 	assert.NotContains(t, h.logs.String(), "alert=switching")
 	assert.Len(t, h.runs(t), 3)
@@ -247,7 +254,9 @@ func TestStateFileRefusesADowngrade(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			require.NoError(t, tc.st.Save(dir))
-			_, err := LoadState(dir)
+			st, err := LoadState(dir)
+			require.NoError(t, err, "the operator commands still read it")
+			err = st.checkVersions()
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 				return
@@ -255,4 +264,54 @@ func TestStateFileRefusesADowngrade(t *testing.T) {
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
+
+	// Run refuses it before it acts.
+	h := newHarness(t, testChain)
+	st := State{Switches: []Switch{{Height: 75, From: "v1.3.0", Version: "v1.2.0", Digest: d}}}
+	require.NoError(t, st.Save(h.dataDir))
+	require.ErrorContains(t, h.run(t, testChain.Tip), "v1.2.0 is not above v1.3.0 (no downgrade)")
+	assert.Empty(t, h.arts.prepared)
+}
+
+// withdrawAt prepares with the fake and, the first time it prepares
+// version with the node at height at or above at, withdraws every approval.
+type withdrawAt struct {
+	*fakeArtifacts
+	version string
+	at      int64
+	height  func() int64
+	path    string
+	t       *testing.T
+	done    atomic.Bool
+}
+
+func (w *withdrawAt) Prepare(ctx context.Context, leg Leg) (Artifact, error) {
+	if leg.Version == w.version && w.height() >= w.at && w.done.CompareAndSwap(false, true) {
+		writeApprovals(w.t, w.path, "# withdrawn")
+	}
+	return w.fakeArtifacts.Prepare(ctx, leg)
+}
+
+// An approval withdrawn after the last check of the release at the halt,
+// while it was prepared again there, still stops the switch: the file is
+// read once more right before the switch is recorded.
+func TestLiveApprovalWithdrawnDuringThePreparation(t *testing.T) {
+	chain := liveChain()
+	chain.StayAt = liveHalt
+	h, _ := newLiveHarness(t, chain)
+	path := filepath.Join(t.TempDir(), "approved")
+	writeApprovals(t, path, liveFloor+"@"+liveDigest)
+	h.cfg.Approvals = &Approvals{Path: path}
+	w := &withdrawAt{fakeArtifacts: h.arts, version: liveFloor, at: liveHalt, height: func() int64 { return readHeight(h.dataDir) }, path: path, t: t}
+	h.cfg.Artifacts = w
+	require.NoError(t, h.runUntil(t, func() bool {
+		return w.done.Load() && strings.Contains(h.logs.String(), "alert=halt-not-approved")
+	}))
+	assert.NotContains(t, h.logs.String(), "alert=switching")
+	assert.Len(t, h.runs(t), 3)
+	assert.Empty(t, h.state(t).Switches)
+
+	writeApprovals(t, path, liveFloor+"@"+liveDigest)
+	require.NoError(t, h.run(t, chain.Tip))
+	assert.Equal(t, "start v1.3.0 75", h.runs(t)[3])
 }

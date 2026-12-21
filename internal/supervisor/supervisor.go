@@ -153,6 +153,9 @@ func Run(ctx context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
+	if err := st.checkVersions(); err != nil {
+		return fmt.Errorf("state file %s: %w", filepath.Join(c.DataDir, StateFile), err)
+	}
 	l := &live{c: &c, st: st, down: &downtime{}}
 	if st.Stopped != nil {
 		c.alert(st.Stopped.Reason, "height", st.Stopped.Height, "detail", st.Stopped.Detail)

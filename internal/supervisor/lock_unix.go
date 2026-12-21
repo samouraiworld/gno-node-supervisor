@@ -147,7 +147,9 @@ func signalGroup(p *os.Process, sig syscall.Signal) error {
 // by root or by this user, writable by no one else. The checks run on the
 // open descriptor, so the file read is the file checked.
 func readOperatorFile(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	// O_NONBLOCK: a FIFO put in its place does not block the open; it is
+	// refused below as not a regular file.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}

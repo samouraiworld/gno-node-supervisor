@@ -205,9 +205,6 @@ func LoadState(dataDir string) (*State, error) {
 			return nil, fmt.Errorf("%s: switches are not in height order", path)
 		}
 	}
-	if err := st.checkVersions(); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
 	return &st, nil
 }
 
@@ -215,6 +212,8 @@ func LoadState(dataDir string) (*State, error) {
 // switch, the one in progress included, runs a release tag above the one it
 // switched from and above the switch before it. The supervisor never writes
 // such a record; a file edited by hand or restored from elsewhere could.
+// Run checks it before it acts on the file; the operator commands do not,
+// so that gnosupervisor status still shows such a file.
 func (st *State) checkVersions() error {
 	check := func(what string, sw Switch, prev string) error {
 		if v, ok := upgrades.ParseVersion(sw.Version); !ok || v != sw.Version {
