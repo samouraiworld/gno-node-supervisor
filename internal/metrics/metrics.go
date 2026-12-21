@@ -57,6 +57,7 @@ const (
 	StateRunning       = "running"
 	StateWaiting       = "waiting" // the node is stopped, the supervisor runs
 	StateHealExhausted = "heal-exhausted"
+	StateHeld          = "held" // the operator's hold keeps the node stopped
 )
 
 // New returns the metrics, registered on a fresh registry.
@@ -106,7 +107,7 @@ func New() *Metrics {
 			Name: "gnosupervisor_validator_in_set", Help: "1 while the node's key is in the validator set of the latest block checked, 0 while it is not (--role validator).",
 		}),
 		sandboxOK: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "gnosupervisor_version_sandbox_ok", Help: "1 if the last self-test of the release check's sandbox passed, 0 if it failed.",
+			Name: "gnosupervisor_version_sandbox_ok", Help: "1 if the last self-test of the release check's sandbox ran a binary and passed, 0 if it failed or stopped at the dry run (dynamically linked supervisor).",
 		}),
 		restoreStep: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "gnosupervisor_restore_step", Help: "The step of the snapshot restore in progress (1 for the current one; none while no restore runs).",

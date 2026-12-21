@@ -432,6 +432,7 @@ type signatures struct {
 	last   int64 // the last height checked
 	missed int   // consecutive blocks without our signature
 	inSet  bool  // the node's key is in the validator set of block last
+	known  bool  // at least one block was checked: missed and inSet hold
 }
 
 // maxCommitsPerPoll bounds the commits read in one poll; a node far behind
@@ -451,7 +452,7 @@ func (c Config) checkSignatures(ctx context.Context, rep *repeater, sig *signatu
 	if sig.last == 0 || top-sig.last > maxCommitsPerPoll {
 		sig.last = top - 1
 	}
-	checked := false
+	fresh := false // a block was checked in this poll
 	for h := sig.last + 1; h <= top; h++ {
 		signed, inSet, err := c.Probe.Signed(ctx, h, s.Validator)
 		if err != nil {
@@ -463,21 +464,24 @@ func (c Config) checkSignatures(ctx context.Context, rep *repeater, sig *signatu
 		default:
 			sig.missed++
 		}
-		sig.last, sig.inSet, checked = h, inSet, true
+		sig.last, sig.inSet, sig.known, fresh = h, inSet, true, true
 	}
-	if !checked {
+	// No new block checked (a frozen height, a failed read): the state of
+	// the last block checked still holds, and its alerts are raised again
+	// every AlertRepeat.
+	if !sig.known {
 		return
 	}
 	c.Metrics.InValidatorSet(sig.inSet)
 	if sig.inSet {
 		rep.clear("validator-not-in-set")
 	} else {
-		rep.alert("validator-not-in-set", "height", sig.last, "validator", s.Validator,
+		rep.alert("validator-not-in-set", "height", sig.last, "new_blocks_checked", fresh, "validator", s.Validator,
 			"note", "the node runs with --role validator, but its key is not in the validator set: it signs no block")
 	}
 	c.Metrics.Missed(sig.missed)
 	if c.Heal.MissedBlocksAlert > 0 && sig.missed >= c.Heal.MissedBlocksAlert {
-		rep.alert("validator-missing-signatures", "height", sig.last, "missed", sig.missed, "validator", s.Validator)
+		rep.alert("validator-missing-signatures", "height", sig.last, "new_blocks_checked", fresh, "missed", sig.missed, "validator", s.Validator)
 	} else {
 		rep.clear("validator-missing-signatures")
 	}
@@ -497,6 +501,15 @@ func (d *downtime) set(up bool) {
 	if d.up != up || !d.known.Load() {
 		d.up, d.since = up, time.Now()
 		d.known.Store(true)
+	}
+}
+
+// restart counts a downtime under way from now.
+func (d *downtime) restart() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.up {
+		d.since = time.Now()
 	}
 }
 
@@ -522,6 +535,9 @@ func (c Config) watchDown(ctx context.Context, d *downtime) {
 		case <-t.C:
 		}
 		down, downFor := d.down()
+		if h, _ := ReadHold(c.DataDir); h != nil {
+			down = false // stopped by the operator's hold, which alerted operator-hold
+		}
 		if !down || downFor < c.Heal.DowntimeAlertAfter {
 			rep.clear("validator-down")
 			continue

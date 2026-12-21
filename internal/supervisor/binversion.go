@@ -65,7 +65,7 @@ func (s *Store) sandboxedVersion(ctx context.Context, bin string, open func() (*
 	}
 	// Held until the run is reaped: past a run that cannot be stopped,
 	// by the goroutine that reaps it.
-	var held io.Closer = lock
+	held := lock
 	defer func() { held.Close() }()
 	// Read under the lock: a run that cannot be stopped is marked while
 	// its lock is held, so a run that waited for the lock sees the mark.
@@ -281,7 +281,7 @@ func (s *Store) dryRunVersionSandbox(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var held io.Closer = lock
+	held := lock
 	defer func() { held.Close() }()
 	if err := s.checkNotStuck(); err != nil {
 		return err
@@ -357,16 +357,79 @@ const versionLockFile = "version-check.lock"
 // versionLock takes the lock that lets one run of the sandbox at a time,
 // of every supervisor sharing the cache: runs of the same user must not
 // meet (one could reach another's helper before it restricts itself).
-func (s *Store) versionLock(ctx context.Context) (*os.File, error) {
+func (s *Store) versionLock(ctx context.Context) (io.Closer, error) {
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
 		return nil, err
 	}
 	if err := checkPrivateDir(s.Dir); err != nil {
 		return nil, fmt.Errorf("cache directory: %w", err)
 	}
-	// A run that cannot be stopped keeps the lock until it exits, which may
-	// be never: a run waiting for it gives up once one is marked.
-	return lockPathUnless(ctx, filepath.Join(s.Dir, versionLockFile), s.checkNotStuck)
+	// This supervisor's own runs wait for each other first, for as long as
+	// ctx lasts: each is bounded by its timeout, or marked stuck. A run that
+	// cannot be stopped keeps the lock until it exits, which may be never: a
+	// run waiting for it gives up once one is marked.
+	release, err := s.waitLocalRun(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Then the lock of every supervisor sharing the cache, held by another
+	// one's run: waited for at most the bound of a run, its stop included,
+	// so that a supervisor stuck there is not waited for for ever.
+	wait := s.sharedLockWait()
+	waitCtx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	f, err := lockPathUnless(waitCtx, filepath.Join(s.Dir, versionLockFile), s.checkNotStuck)
+	if err != nil {
+		release()
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("version sandbox: another supervisor sharing the cache held the version lock past %s", wait)
+		}
+		return nil, err
+	}
+	return &versionLockHeld{f: f, release: release}, nil
+}
+
+// sharedLockWait bounds the wait for another supervisor's run: what it may
+// hold the version lock for, its timeout and its stop (its kill helper's
+// life, the wait for its output pipes, the helper's own stop) included.
+func (s *Store) sharedLockWait() time.Duration {
+	if s.lockWait > 0 {
+		return s.lockWait
+	}
+	return killerLife(s.versionTimeout()) + 5*time.Second
+}
+
+// waitLocalRun waits for this supervisor's other run of the sandbox to end.
+func (s *Store) waitLocalRun(ctx context.Context) (func(), error) {
+	s.localRunOnce.Do(func() { s.localRun = make(chan struct{}, 1) })
+	t := time.NewTicker(200 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case s.localRun <- struct{}{}:
+			var once sync.Once
+			return func() { once.Do(func() { <-s.localRun }) }, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-t.C:
+			if err := s.checkNotStuck(); err != nil {
+				return nil, err
+			}
+		}
+	}
+}
+
+// versionLockHeld is the version lock: the file lock, and this
+// supervisor's turn.
+type versionLockHeld struct {
+	f       *os.File
+	release func()
+}
+
+func (l *versionLockHeld) Close() error {
+	err := l.f.Close()
+	l.release()
+	return err
 }
 
 func truncate(s string, n int) string {

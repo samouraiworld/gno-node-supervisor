@@ -193,3 +193,52 @@ func TestResumeClearsRestores(t *testing.T) {
 	assert.Nil(t, got.Heal.Exhausted)
 	assert.Empty(t, got.Heal.Restores)
 }
+
+// hold and unhold work beside a running supervisor (they take no lock);
+// status shows the hold.
+func TestHoldAndUnhold(t *testing.T) {
+	dir := t.TempDir()
+	run := func(cmd func(commands.IO) *commands.Command, args ...string) error {
+		return cmd(commands.NewTestIO()).ParseAndRun(context.Background(), append([]string{"--data-dir", dir}, args...))
+	}
+	// Not a directory a supervisor ran on: the hold would hold nothing.
+	require.ErrorContains(t, run(newHoldCmd), "is not a supervisor's data directory")
+	// One a supervisor ran on, none running now.
+	lock, err := supervisor.Lock(dir)
+	require.NoError(t, err)
+	require.NoError(t, lock.Close())
+	require.NoError(t, run(newHoldCmd, "--reason", "maintenance"))
+	require.NoError(t, run(newUnholdCmd))
+	// Beside a running supervisor.
+	lock, err = supervisor.Lock(dir)
+	require.NoError(t, err)
+	defer lock.Close()
+
+	require.ErrorContains(t, run(newUnholdCmd), "no hold is set")
+	require.ErrorContains(t, run(newHoldCmd, "--reason", strings.Repeat("x", supervisor.MaxHoldReason+1)), "longer than")
+	require.NoError(t, run(newHoldCmd, "--reason", "failover"))
+	h, err := supervisor.ReadHold(dir)
+	require.NoError(t, err)
+	require.NotNil(t, h)
+	assert.Equal(t, "failover", h.Reason)
+	require.NoError(t, run(newHoldCmd, "--reason", "other")) // kept
+	h, err = supervisor.ReadHold(dir)
+	require.NoError(t, err)
+	assert.Equal(t, "failover", h.Reason)
+	require.ErrorContains(t, run(newRestoreCmd), "unhold first")
+	tio := commands.NewTestIO()
+	out := &strings.Builder{}
+	tio.SetOut(commands.WriteNopCloser(out))
+	require.NoError(t, newStatusCmd(tio).ParseAndRun(context.Background(), []string{"--data-dir", dir}))
+	assert.Contains(t, out.String(), `"reason": "failover"`)
+
+	require.NoError(t, run(newUnholdCmd))
+	h, err = supervisor.ReadHold(dir)
+	require.NoError(t, err)
+	assert.Nil(t, h)
+	require.Error(t, run(newHoldCmd, "--data-dir", filepath.Join(dir, "missing")))
+
+	// A hold file that cannot be read holds, and hold says so.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, supervisor.HoldFile), []byte("garbage"), 0o600))
+	require.ErrorContains(t, run(newHoldCmd), "cannot be read (it holds all the same)")
+}

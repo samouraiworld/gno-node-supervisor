@@ -184,6 +184,16 @@ func Run(ctx context.Context, c Config) error {
 	// panicked: the halt the node exited at with code 2 (any panic) before.
 	var probed, panicked int64
 	for {
+		if c.waitHold(ctx, l) {
+			// Lifted: everything is read again from the data directory. A
+			// halt the release before it was restarted to test is tested
+			// again: that run may have been stopped for the hold.
+			if ctx.Err() != nil {
+				return nil
+			}
+			failures, probed = 0, 0
+			continue
+		}
 		if r := l.restoring(); r != nil && (r.Step == RestoreDownload || r.Step == RestoreExtract || r.Step == RestoreCheck) {
 			// No watcher runs now: a restore it left before the swap (its
 			// child exited meanwhile) is dropped, the node untouched.
@@ -302,6 +312,9 @@ func Run(ctx context.Context, c Config) error {
 			}
 		}
 
+		if h, _ := ReadHold(c.DataDir); h != nil {
+			continue // set while the release was prepared: waitHold
+		}
 		c.Log.Info("starting gnoland", "version", leg.Version, "next_block", height+1,
 			"range_from", leg.Range.From, "range_to", leg.Range.To, "digest", art.Digest)
 		code, ev, err := c.runChild(ctx, l, leg, art)
@@ -343,10 +356,29 @@ func Run(ctx context.Context, c Config) error {
 			failures = 0
 			continue
 		}
+		held := ev.held
+		if !held {
+			// Exited by itself as the hold was set, its event not read.
+			h, _ := ReadHold(c.DataDir)
+			held = h != nil
+		}
 
 		after, err := c.Node.CommittedHeight()
 		if err != nil {
 			return err
+		}
+		if ev.held && code != 2 {
+			// Stopped for the operator's hold. Code 2 (a panic, a halt among
+			// them) as it was stopped is handled as any exit, the hold
+			// waited for at the next iteration.
+			if !leg.Last() && after > leg.Range.To {
+				return fmt.Errorf("%s committed block %d, past the end of its range (%d): the ledger and the node disagree; stopping",
+					leg.Version, after, leg.Range.To)
+			}
+			c.Log.Info("gnoland stopped for the operator's hold", "exit_code", code)
+			// A halt test it was running is run again: probed is cleared.
+			failures, probed = 0, 0
+			continue
 		}
 		if ev.heal != "" && (code != 2 || after <= ev.healHeight) {
 			// Stopped by heal, the restart recorded: start again from the
@@ -420,6 +452,13 @@ func Run(ctx context.Context, c Config) error {
 				return err
 			}
 			return unknownHaltError("gnoland "+leg.Version, after)
+		}
+		if held {
+			// An exit under the hold is no crash: nothing is counted, and
+			// the next iteration waits for the hold.
+			c.Log.Info("gnoland exited under the operator's hold", "exit_code", code, "committed_height", after)
+			failures, probed = 0, 0
+			continue
 		}
 		if after > height {
 			failures = 0 // it made progress before failing
@@ -618,6 +657,8 @@ type childEvent struct {
 	restore *restorePlan
 	// rollback: the restored node did not catch up in time; stopped.
 	rollback string
+	// held: the operator set a hold (HoldFile); stopped.
+	held bool
 }
 
 // runChild runs gnoland start on the data directory until it exits, or
@@ -681,6 +722,9 @@ func (c Config) runChild(ctx context.Context, l *live, leg Leg, art Artifact) (i
 	events := make(chan childEvent, 1)
 	watchCtx, stopWatch := context.WithCancel(ctx)
 	var watcher sync.WaitGroup
+	watcher.Go(func() {
+		c.watchHold(watchCtx, events)
+	})
 	switch {
 	case c.Live == nil:
 		// Nothing to watch with; a switch is confirmed by the process
