@@ -46,6 +46,7 @@ type Metrics struct {
 	alerts        *prometheus.CounterVec
 	missedBlocks  prometheus.Gauge
 	inSet         prometheus.Gauge
+	removalUntil  prometheus.Gauge
 	sandboxOK     prometheus.Gauge
 	restoreStep   *prometheus.GaugeVec
 	restores      *prometheus.CounterVec
@@ -106,6 +107,9 @@ func New() *Metrics {
 		inSet: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "gnosupervisor_validator_in_set", Help: "1 while the node's key is in the validator set of the latest block checked, 0 while it is not (--role validator).",
 		}),
+		removalUntil: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "gnosupervisor_planned_removal_until_seconds", Help: "Unix time the operator's planned removal from the validator set (gnosupervisor plan-removal) ends; 0: none, or a file that cannot be read.",
+		}),
 		sandboxOK: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "gnosupervisor_version_sandbox_ok", Help: "1 if the last self-test of the release check's sandbox ran a binary and passed, 0 if it failed or stopped at the dry run (dynamically linked supervisor).",
 		}),
@@ -121,7 +125,7 @@ func New() *Metrics {
 	}
 	m.reg.MustRegister(m.running, m.targetVersion, m.pendingHalt, m.supState, m.childUp, m.height,
 		m.blockAge, m.condition, m.healRestarts, m.budgetLeft, m.healBlocked, m.alerts, m.missedBlocks,
-		m.restoreStep, m.restores, m.restoresLeft)
+		m.removalUntil, m.restoreStep, m.restores, m.restoresLeft)
 	return m
 }
 
@@ -249,6 +253,19 @@ func (m *Metrics) InValidatorSet(in bool) {
 	}
 	m.inSetOnce.Do(func() { m.reg.MustRegister(m.inSet) })
 	m.inSet.Set(boolValue(in))
+}
+
+// PlannedRemoval records when the operator's planned removal from the
+// validator set ends; the zero time is none.
+func (m *Metrics) PlannedRemoval(until time.Time) {
+	if m == nil {
+		return
+	}
+	v := 0.0
+	if !until.IsZero() {
+		v = float64(until.Unix())
+	}
+	m.removalUntil.Set(v)
 }
 
 // VersionSandbox records the result of the sandbox self-test.

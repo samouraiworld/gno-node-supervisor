@@ -71,6 +71,16 @@ func TestNilMetrics(t *testing.T) {
 	m.BudgetLeft(1)
 	m.Alert("x")
 	m.Missed(1)
+	m.PlannedRemoval(time.Now())
+}
+
+func TestPlannedRemovalMetric(t *testing.T) {
+	m := New()
+	assert.Contains(t, scrape(t, m), "gnosupervisor_planned_removal_until_seconds 0")
+	m.PlannedRemoval(time.Unix(1800000000, 0))
+	assert.Contains(t, scrape(t, m), "gnosupervisor_planned_removal_until_seconds 1.8e+09")
+	m.PlannedRemoval(time.Time{})
+	assert.Contains(t, scrape(t, m), "gnosupervisor_planned_removal_until_seconds 0")
 }
 
 func TestServeReadOnly(t *testing.T) {

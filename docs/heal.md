@@ -79,12 +79,30 @@ Heal raises the following alerts. A lasting condition is raised again every 30 m
 | `halt-unknown` | stuck, and the halt state is unknown: no restart |
 | `validator-down` | `--role validator`: gnoland has not run for `--downtime-alert-after` (5 min) |
 | `validator-missing-signatures` | `--role validator`: `--missed-blocks-alert` (20) consecutive blocks without our signature. This alert and `validator-not-in-set` are raised again on a height that stopped moving; `new_blocks_checked=false` then says they repeat the last block checked, not a new one |
-| `validator-not-in-set` | `--role validator`: the node's key is not in the validator set of the latest block checked; it signs nothing (alert only) |
+| `validator-not-in-set` | `--role validator`: the node's key is not in the validator set of the latest block checked; it signs nothing (alert only). Only logged during a planned removal (below) |
+| `planned-removal-expired` | the operator's planned removal ended with the key still out of the validator set; raised once per planned removal, with `validator-not-in-set` at once |
+| `planned-removal-invalid` | the planned removal file cannot be read or trusted: no grace, `validator-not-in-set` is raised as usual |
 | `operator-hold` | the operator's hold (`gnosupervisor hold`) keeps gnoland stopped; raised once per hold. `validator-down` is not raised while it lasts |
 
 The halt and switch alerts of milestone 2 (`halt-scheduled`, `halt-ready`, `switching`, `switch-done`, `switch-failed`, and the others) go to the webhook too, and so does `version-sandbox-failed`: the self-test of the release check's sandbox failed (`at=start`, `at=halt` while a halt's release is prepared, `at=switch`), so the release check most likely refuses every release until it is fixed (README, Artifacts); raised again every 30 minutes while it lasts. At a switch it is an alert only: the release starting then was checked before.
 
 The signature check reads the validator address from `/status`, never from a key file. It then reads each new block's commit (`/commit`), and the validator set (`/validators`) when the address is missing from the commit. It works with a remote signer (tmkms), where gnoland keeps syncing while the signer is unreachable. A block whose validator set lacks the address is no miss; while the latest block checked lacks it, `validator-not-in-set` is raised instead (a key that left the set, or a node started with the wrong key).
+
+### Planned removal from the validator set
+
+A re-key, or a validator taken out of the set on purpose, leaves the node's key out of the set for a while: `validator-not-in-set` would be raised every 30 minutes meanwhile. Before it, record the planned removal:
+
+```sh
+docker compose exec gnosupervisor gnosupervisor plan-removal --data-dir /data --until 48h --reason re-key
+```
+
+`--until` takes a duration from now or an RFC 3339 time, at most 30 days ahead; run it again to extend or shorten the grace, and `--cancel` to end it. It writes `gnosupervisor.planned-removal` in the data directory and works beside a running supervisor, which reads the file at every signature check. Until that time, a key out of the set is only logged; every other alert stays (`validator-missing-signatures` once the key is back and misses blocks, `validator-down`, and so on). When the time comes with the key still out, `planned-removal-expired` is raised once and `validator-not-in-set` at once, then every 30 minutes. A key back in the set before then raises nothing. `gnosupervisor status` shows the planned removal; a file that cannot be read gives no grace and raises `planned-removal-invalid`. An example Prometheus rule for a grace about to end with the key still out:
+
+```yaml
+- alert: GnosupervisorPlannedRemovalEnding
+  expr: gnosupervisor_validator_in_set == 0 and gnosupervisor_planned_removal_until_seconds > 0
+    and gnosupervisor_planned_removal_until_seconds - time() < 3600
+```
 
 ## Metrics
 
@@ -99,6 +117,7 @@ The signature check reads the validator address from `/status`, never from a key
 | `gnosupervisor_heal_condition{condition}`, `gnosupervisor_heal_blocked` | the heal class, and whether the halt guard holds heal back |
 | `gnosupervisor_heal_restarts_total{reason}`, `gnosupervisor_heal_budget_left` | restarts by reason (a condition, or `crash`), restarts left |
 | `gnosupervisor_alerts_total{event}`, `gnosupervisor_validator_missed_blocks`, `gnosupervisor_validator_in_set` | alerts, consecutive missed signatures, whether the node's key is in the validator set (`--role validator`) |
+| `gnosupervisor_planned_removal_until_seconds` | Unix time the operator's planned removal ends (0: none, or a file that cannot be read) |
 | `gnosupervisor_version_sandbox_ok` | 1 if the last self-test of the release check's sandbox ran a binary and passed, 0 if it failed or stopped at the dry run (a dynamically linked supervisor) (served once the first test ends; `gnosupervisor_validator_in_set` likewise once the first block is checked) |
 | `gnosupervisor_restore_step{step}`, `gnosupervisor_restores_total{result}`, `gnosupervisor_restore_budget_left` | the snapshot restore ([`restore.md`](restore.md)) |
 
@@ -113,6 +132,8 @@ The Ansible autoheal role of gno-validator-tools restarts a stuck node and resto
 Nothing in gno-validator-tools changes for this milestone. An Ansible role that deploys the supervisor and turns the autoheal timer off is a follow-up.
 
 ## Limits
+
+- The planned removal file, like the hold, sits in the data directory, which gnoland (run as the supervisor's user) can write: a compromised node could silence `validator-not-in-set` for at most 30 days at a time. `gnosupervisor_validator_in_set` still shows the key out of the set.
 
 - Heal watches the node only on the chain's last release. A replay from genesis keeps the milestone 1 rules: restarts after a crash, and a stop at a ledger halt.
 - A hung RPC is never healed: it leaves the halt state unknown. Alerts only.
