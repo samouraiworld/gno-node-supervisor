@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -92,6 +93,10 @@ type Store struct {
 	// stuckRun: a run of gnoland version could not be stopped. Every later
 	// run is refused until the supervisor restarts.
 	stuckRun atomic.Bool
+	// localRun lets one run of this supervisor wait for the version lock
+	// at a time (see versionLock); made once.
+	localRun     chan struct{}
+	localRunOnce sync.Once
 }
 
 const bundleSuffix = ".bundle.json"

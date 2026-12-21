@@ -653,9 +653,9 @@ func TestVersionSandboxStuckRunFailsWithoutWaiting(t *testing.T) {
 	require.NoError(t, ctx.Err(), "the self-test waited for the lock")
 }
 
-// A run that waits for the version lock gives up once it has waited
-// VersionTimeout: a lock held by another supervisor sharing the cache must
-// not hold the release check for ever.
+// A run that waits for the version lock held by another supervisor
+// sharing the cache gives up once it has waited a run's bound: such a lock
+// must not hold the release check for ever.
 func TestVersionLockWaitIsBounded(t *testing.T) {
 	t.Parallel()
 	for name, run := range map[string]func(s *Store, bin string) error{
@@ -664,23 +664,61 @@ func TestVersionLockWaitIsBounded(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			s := &Store{Dir: t.TempDir(), Log: discard, Sandbox: testSandbox(), VersionTimeout: 300 * time.Millisecond}
+			dir := t.TempDir()
+			s := &Store{Dir: dir, Log: discard, Sandbox: testSandbox(), VersionTimeout: 300 * time.Millisecond}
 			if os.Geteuid() == 0 {
 				s.Sandbox = VersionSandbox{UID: 65534, GID: 65534, WithoutLandlock: true}
 			}
 			bin := filepath.Join(t.TempDir(), "gnoland")
 			require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\necho 'gnoland version: v1.9.0'\n"), 0o755))
-			lock, err := s.versionLock(context.Background())
+			// Another supervisor, on the same cache.
+			other := &Store{Dir: dir, Log: discard}
+			lock, err := other.versionLock(context.Background())
 			require.NoError(t, err)
 			defer lock.Close()
+			start := time.Now()
 			done := make(chan error, 1)
 			go func() { done <- run(s, bin) }()
+			wait := s.VersionTimeout + versionLockSlack
 			select {
 			case err := <-done:
-				require.ErrorContains(t, err, "another run held the version lock")
-			case <-time.After(5 * time.Second):
-				t.Fatal("the run still waits for the version lock past VersionTimeout")
+				require.ErrorContains(t, err, "another supervisor sharing the cache held the version lock")
+				assert.GreaterOrEqual(t, time.Since(start), wait)
+			case <-time.After(wait + 5*time.Second):
+				t.Fatal("the run still waits for the version lock past its bound")
 			}
 		})
+	}
+}
+
+// This supervisor's own runs wait for each other as long as it takes: each
+// is bounded already, and a wait must not fail the release check.
+func TestVersionLockLocalWaitIsNotBounded(t *testing.T) {
+	t.Parallel()
+	s := &Store{Dir: t.TempDir(), Log: discard, VersionTimeout: time.Millisecond}
+	lock, err := s.versionLock(context.Background())
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() {
+		l, err := s.versionLock(context.Background())
+		if err == nil {
+			err = l.Close()
+		}
+		done <- err
+	}()
+	// Well past the shared lock's bound (VersionTimeout + slack) would take
+	// too long here; past VersionTimeout is what failed before.
+	time.Sleep(300 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("the second run did not wait: %v", err)
+	default:
+	}
+	require.NoError(t, lock.Close())
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second run did not get the lock")
 	}
 }

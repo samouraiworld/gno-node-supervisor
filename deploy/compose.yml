@@ -45,7 +45,8 @@ services:
     # until then; docker compose down keeps it stopped for good. To take a
     # validator out (a failover), set the operator's hold instead, which
     # survives both: docker compose exec gnosupervisor gnosupervisor hold
-    # --data-dir /data --reason failover (README, State file and operator
+    # --data-dir /data --reason failover, then wait for
+    # gnosupervisor_state{state="held"} (README, State file and operator
     # commands); never rely on docker compose stop.
     restart: on-failure:5
     # Above the supervisor's --stop-timeout (60 s), so gnoland can flush its

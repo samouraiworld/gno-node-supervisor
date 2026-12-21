@@ -185,11 +185,13 @@ func Run(ctx context.Context, c Config) error {
 	var probed, panicked int64
 	for {
 		if c.waitHold(ctx, l) {
-			// Lifted: everything is read again from the data directory.
+			// Lifted: everything is read again from the data directory. A
+			// halt the release before it was restarted to test is tested
+			// again: that run may have been stopped for the hold.
 			if ctx.Err() != nil {
 				return nil
 			}
-			failures = 0
+			failures, probed = 0, 0
 			continue
 		}
 		if r := l.restoring(); r != nil && (r.Step == RestoreDownload || r.Step == RestoreExtract || r.Step == RestoreCheck) {
@@ -359,8 +361,15 @@ func Run(ctx context.Context, c Config) error {
 			// them) as it was stopped is handled as any exit, the hold
 			// waited for at the next iteration.
 			c.Log.Info("gnoland stopped for the operator's hold", "exit_code", code)
-			failures = 0
+			// A halt test it was running is run again: probed is cleared.
+			failures, probed = 0, 0
 			continue
+		}
+		held := ev.held
+		if !held {
+			// Exited by itself as the hold was set, its event not read.
+			h, _ := ReadHold(c.DataDir)
+			held = h != nil
 		}
 
 		after, err := c.Node.CommittedHeight()
@@ -439,6 +448,13 @@ func Run(ctx context.Context, c Config) error {
 				return err
 			}
 			return unknownHaltError("gnoland "+leg.Version, after)
+		}
+		if held {
+			// An exit under the hold is no crash: nothing is counted, and
+			// the next iteration waits for the hold.
+			c.Log.Info("gnoland exited under the operator's hold", "exit_code", code, "committed_height", after)
+			failures, probed = 0, 0
+			continue
 		}
 		if after > height {
 			failures = 0 // it made progress before failing

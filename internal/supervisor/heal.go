@@ -503,6 +503,15 @@ func (d *downtime) set(up bool) {
 	}
 }
 
+// restart counts a downtime under way from now.
+func (d *downtime) restart() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.up {
+		d.since = time.Now()
+	}
+}
+
 func (d *downtime) down() (bool, time.Duration) {
 	d.mu.Lock()
 	defer d.mu.Unlock()

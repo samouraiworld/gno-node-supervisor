@@ -201,11 +201,14 @@ func TestHoldAndUnhold(t *testing.T) {
 	run := func(cmd func(commands.IO) *commands.Command, args ...string) error {
 		return cmd(commands.NewTestIO()).ParseAndRun(context.Background(), append([]string{"--data-dir", dir}, args...))
 	}
+	// Not a directory a supervisor ran on: the hold would hold nothing.
+	require.ErrorContains(t, run(newHoldCmd), "is not a supervisor's data directory")
 	lock, err := supervisor.Lock(dir)
 	require.NoError(t, err)
 	defer lock.Close()
 
 	require.ErrorContains(t, run(newUnholdCmd), "no hold is set")
+	require.ErrorContains(t, run(newHoldCmd, "--reason", strings.Repeat("x", supervisor.MaxHoldReason+1)), "longer than")
 	require.NoError(t, run(newHoldCmd, "--reason", "failover"))
 	h, err := supervisor.ReadHold(dir)
 	require.NoError(t, err)
@@ -227,4 +230,8 @@ func TestHoldAndUnhold(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, h)
 	require.Error(t, run(newHoldCmd, "--data-dir", filepath.Join(dir, "missing")))
+
+	// A hold file that cannot be read holds, and hold says so.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, supervisor.HoldFile), []byte("garbage"), 0o600))
+	require.ErrorContains(t, run(newHoldCmd), "cannot be read (it holds all the same)")
 }

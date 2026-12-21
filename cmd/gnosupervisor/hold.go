@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/gnolang/gno/tm2/pkg/commands"
@@ -35,29 +37,43 @@ say, starts no gnoland while the hold is there. The supervisor keeps running
 (alert operator-hold, metric gnosupervisor_state{state="held"}).
 
 This is how a validator is taken out for a failover: its signer cannot come
-back by itself. Before starting another node with the same key, check that
-gnoland stopped (gnosupervisor_node_up 0, or the supervisor's log "gnoland
-stopped for the operator's hold"). Lift the hold with gnosupervisor unhold.
+back by itself. Before starting another node with the same key, check that the
+supervisor acted on the hold: gnosupervisor_state{state="held"}, or its log
+"alert: operator-hold" after "gnoland stopped for the operator's hold". Not
+gnosupervisor_node_up alone: it is 0 for a moment before every start. Lift the
+hold with gnosupervisor unhold.
 
-The hold does not take the data directory lock: it works beside a running
-supervisor. A hold already set is kept, with its reason.`,
+Run it as the supervisor's user (docker compose exec does): a hold another
+user wrote still holds, but the supervisor cannot read its reason. The hold
+guards against restarts, not against a compromised node, which runs as the
+same user and could remove it. It does not take the data directory lock: it
+works beside a running supervisor. A hold already set is kept, with its
+reason. The data directory must be one a supervisor ran on (it holds
+gnosupervisor.lock).`,
 		},
 		cfg,
 		func(_ context.Context, _ []string) error {
-			if fi, err := os.Stat(cfg.dataDir); err != nil {
-				return err
-			} else if !fi.IsDir() {
-				return errors.New(cfg.dataDir + " is not a directory")
+			// A wrong directory would hold nothing: only one a supervisor
+			// ran on.
+			if _, err := os.Lstat(filepath.Join(cfg.dataDir, supervisor.LockFile)); err != nil {
+				return fmt.Errorf("%s is not a supervisor's data directory (no %s): %w", cfg.dataDir, supervisor.LockFile, err)
 			}
 			old, err := supervisor.WriteHold(cfg.dataDir, supervisor.Hold{Reason: cfg.reason, At: time.Now().UTC()})
-			if err != nil && old == nil {
+			if err != nil {
 				return err
 			}
 			if old != nil {
 				io.Printf("a hold is set already since %s (reason %q); kept\n", old.At.Format(time.RFC3339), old.Reason)
-				return err
+				return nil
 			}
-			io.Printf("hold set on %s: a running supervisor stops gnoland at its next poll; lift it with gnosupervisor unhold\n", cfg.dataDir)
+			running := "no supervisor runs on it now: the next one to start starts no gnoland"
+			switch lock, err := supervisor.Lock(cfg.dataDir); {
+			case errors.Is(err, supervisor.ErrLocked):
+				running = "the running supervisor stops gnoland at its next poll: wait for gnosupervisor_state{state=\"held\"}"
+			case err == nil:
+				lock.Close()
+			}
+			io.Printf("hold set on %s; %s; lift it with gnosupervisor unhold\n", cfg.dataDir, running)
 			return nil
 		},
 	)
