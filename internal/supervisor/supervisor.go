@@ -86,6 +86,11 @@ type Config struct {
 	// switch to it: at the halt the node is stopped and the operator runs
 	// gnosupervisor switch.
 	PrepareOnly bool
+	// Approvals, when set, lists the releases a live halt may switch to
+	// (--approved-releases): a release it does not list is not pulled, its
+	// binary never runs, and the node is not switched to it. Nil: every
+	// release the policy accepts may run.
+	Approvals *Approvals
 	// CheckConfig checks the node's config again right before a switch.
 	CheckConfig func() error
 	// HaltConfirmAfter is how long a node must sit at a scheduled halt
@@ -147,6 +152,9 @@ func Run(ctx context.Context, c Config) error {
 	st, err := LoadState(c.DataDir)
 	if err != nil {
 		return err
+	}
+	if err := st.checkVersions(); err != nil {
+		return fmt.Errorf("state file %s: %w", filepath.Join(c.DataDir, StateFile), err)
 	}
 	l := &live{c: &c, st: st, down: &downtime{}}
 	if st.Stopped != nil {
