@@ -17,9 +17,20 @@ import (
 	"time"
 )
 
-// EnvWebhookURL is the environment variable the webhook URL is read from,
-// so it stays out of command lines and process listings.
+// EnvWebhookURL is the environment variable the webhook URL may be read
+// from, so it stays out of command lines and process listings; the other
+// form is --webhook-url-file (WebhookURL).
 const EnvWebhookURL = "GNOSUPERVISOR_WEBHOOK_URL"
+
+// checkURL accepts an http or https URL with a host. The error never
+// quotes the URL.
+func checkURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return nil, errors.New("not an http(s) URL")
+	}
+	return u, nil
+}
 
 // Event is one alert, as the webhook receives it.
 type Event struct {
@@ -51,9 +62,9 @@ const queueSize = 64
 // NewWebhook validates rawURL (http or https, with a host) and returns a
 // webhook that is not started yet. The error never quotes the URL.
 func NewWebhook(rawURL string, log *slog.Logger) (*Webhook, error) {
-	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return nil, fmt.Errorf("%s is not an http(s) URL", EnvWebhookURL)
+	u, err := checkURL(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("the webhook URL: %w", err)
 	}
 	if u.Scheme == "http" {
 		log.Warn("the alert webhook is plain http: alerts and the URL's token travel unencrypted")

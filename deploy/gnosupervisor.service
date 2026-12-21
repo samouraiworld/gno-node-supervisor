@@ -10,9 +10,12 @@
 # count a failure.
 #
 # Heal (--heal, docs/heal.md) restarts a stuck node: disable the node's other
-# healer (the Ansible autoheal timer) first. Alerts go to the webhook in
-# GNOSUPERVISOR_WEBHOOK_URL, read from the optional environment file below
-# (mode 0600: the URL carries a token).
+# healer (the Ansible autoheal timer) first. Alerts go to a webhook whose URL
+# carries a token, read from one of two places, not both (docs/heal.md,
+# Alerts): GNOSUPERVISOR_WEBHOOK_URL in the optional environment file below
+# (mode 0600), which gnoland cannot read; or a file of one line passed with
+# --webhook-url-file /etc/gnosupervisor/webhook-url (mode 0600, owned by the
+# User below), which gnoland, run as that user, can read.
 
 [Unit]
 Description=gno.land node under gnosupervisor

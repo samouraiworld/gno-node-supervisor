@@ -33,6 +33,8 @@ func TestRunFlags(t *testing.T) {
 		"expand ratio":      {[]string{"--ledger", "x", "--snapshot-expand-ratio", "0.5"}, "--snapshot-expand-ratio"},
 		"backups negative":  {[]string{"--ledger", "x", "--backups-keep", "-1"}, "--backups-keep"},
 		"plain http source": {[]string{"--ledger", "/nonexistent/upgrades.json", "--snapshot-source", "http://example.org"}, "read ledger"},
+		"webhook url file gone": {[]string{"--ledger", "/nonexistent/upgrades.json", "--webhook-url-file", "/nonexistent/webhook-url"},
+			"--webhook-url-file"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

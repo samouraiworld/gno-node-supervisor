@@ -49,6 +49,10 @@ func newStatusCmd(io commands.IO) *commands.Command {
 			if err != nil {
 				out.HoldErr = err.Error()
 			}
+			out.PlannedRemoval, err = supervisor.ReadPlannedRemoval(cfg.dataDir)
+			if err != nil {
+				out.PlannedRemovalErr = err.Error()
+			}
 			b, err := json.MarshalIndent(out, "", "  ")
 			if err != nil {
 				return err
@@ -68,6 +72,10 @@ type status struct {
 	// state file.
 	Hold    *supervisor.Hold `json:"hold,omitempty"`
 	HoldErr string           `json:"hold_err,omitempty"`
+	// PlannedRemoval is the operator's planned removal from the validator
+	// set (gnosupervisor plan-removal), which is not in the state file.
+	PlannedRemoval    *supervisor.PlannedRemoval `json:"planned_removal,omitempty"`
+	PlannedRemovalErr string                     `json:"planned_removal_err,omitempty"`
 }
 
 func statusOf(st *supervisor.State, now time.Time) status {

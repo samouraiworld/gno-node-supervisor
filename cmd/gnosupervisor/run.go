@@ -40,6 +40,7 @@ type runCfg struct {
 	policy       string
 	prepareOnly  bool
 	approved     string
+	webhookFile  string
 	pollInterval time.Duration
 	haltConfirm  time.Duration
 
@@ -80,6 +81,7 @@ func (c *runCfg) RegisterFlags(fs *flag.FlagSet) {
 	fs.StringVar(&c.policy, "release-policy", "", "JSON file of the release policy for a live halt (signing identity, trusted root); default: gnolang's release workflow on the public-good Sigstore")
 	fs.BoolVar(&c.prepareOnly, "prepare-only", false, "at a live halt, prepare and verify the release but do not switch: stop the node and wait for gnosupervisor switch")
 	fs.StringVar(&c.approved, "approved-releases", "", "file of the releases a live halt may switch to, one vX.Y.Z@sha256:<digest> per line, read again at every check; a release it does not list is not pulled nor run (default: every release the policy accepts)")
+	fs.StringVar(&c.webhookFile, "webhook-url-file", "", "file holding the alert webhook URL, which often carries a token: one line, mode 600, owned by the supervisor's user; gnoland, which runs as that user, can read it (the other form is "+alert.EnvWebhookURL+", which gnoland cannot read); not both")
 	fs.DurationVar(&c.pollInterval, "poll-interval", 5*time.Second, "how often the running node's height and the chain's halt params are read")
 	fs.DurationVar(&c.haltConfirm, "halt-confirm-after", time.Minute, "how long the node must sit at a scheduled halt height before the halt is confirmed")
 
@@ -135,7 +137,8 @@ trusted peers are ahead, it is stuck in block sync, or no trusted peer is
 connected; never at a halt, never while the halt params cannot be read, never
 while the trusted peers are at its height (a network stall). Restarts are
 counted in the state file: at most --max-restarts-per-hour. Alerts are log
-lines, and JSON posted to GNOSUPERVISOR_WEBHOOK_URL when set.
+lines, and JSON posted to the webhook URL read from --webhook-url-file or
+GNOSUPERVISOR_WEBHOOK_URL when set.
 
 Arguments after -- are passed to gnoland start, except --data-dir, --genesis
 and --gnoroot-dir, which the supervisor sets.`,
@@ -159,6 +162,15 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 	}
 	if !platformRE.MatchString(c.platform) {
 		return fmt.Errorf("--platform %q is not os/arch", c.platform)
+	}
+	webhookURL, webhookFromEnv, err := alert.WebhookURL(c.webhookFile, os.Getenv)
+	// gnoland gets no GNOSUPERVISOR_* variable (see the supervisor's
+	// nodeEnv); unset here as well.
+	if uerr := os.Unsetenv(alert.EnvWebhookURL); err == nil {
+		err = uerr
+	}
+	if err != nil {
+		return err
 	}
 	for _, a := range extra {
 		name := strings.TrimLeft(strings.SplitN(a, "=", 2)[0], "-")
@@ -331,21 +343,19 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		"max_restarts_per_hour", c.maxRestartsHour, "snapshot_source", c.snapshotSource, "snapshot_restore", c.snapshotRestore)
 
 	var alerts supervisor.Alerter
-	url := os.Getenv(alert.EnvWebhookURL)
-	// gnoland gets no GNOSUPERVISOR_* variable (see the supervisor's
-	// nodeEnv); unset here as well.
-	if err := os.Unsetenv(alert.EnvWebhookURL); err != nil {
-		return err
-	}
-	if url != "" {
-		wh, err := alert.NewWebhook(url, log)
+	if webhookURL != "" {
+		wh, err := alert.NewWebhook(webhookURL, log)
 		if err != nil {
 			return err
 		}
 		wh.Start()
 		defer wh.Close(15 * time.Second)
 		alerts = wh
-		log.Info("alerts are sent to the webhook in " + alert.EnvWebhookURL)
+		if webhookFromEnv {
+			log.Info("alerts are sent to the webhook in " + alert.EnvWebhookURL)
+		} else {
+			log.Info("alerts are sent to the webhook in --webhook-url-file", "file", c.webhookFile)
+		}
 	}
 	var m *metrics.Metrics
 	if c.metricsAddr != "" {
