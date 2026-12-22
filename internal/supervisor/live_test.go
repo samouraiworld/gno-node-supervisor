@@ -15,6 +15,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/gnolang/gno/gno.land/pkg/upgrades"
+
 	"github.com/samouraiworld/gno-node-supervisor/internal/oci/ocitest"
 )
 
@@ -615,6 +617,31 @@ func TestResolveLegLedgerAndState(t *testing.T) {
 			assert.Equal(t, tc.to, leg.Range.To)
 		})
 	}
+}
+
+// A rolling patch the ledger adds to the release a live switch crossed to
+// serves the range from then on; without one, the switch record does.
+func TestResolveLegRollingAfterLiveSwitch(t *testing.T) {
+	without := fixtureLedger(t, testSHA, testEntries...)
+	with := fixtureLedger(t, testSHA, append(testEntries, fixtureEntry{version: "v1.2.1", halt: rolling})...)
+	e, ok := without.Entry("v1.2.0")
+	require.True(t, ok)
+	sw := Switch{Height: 60, Version: "v1.2.0", Digest: *e.Image.Digest}
+
+	l := &live{c: &Config{Plan: newPlan(with)}, st: &State{Switches: []Switch{sw}}}
+	leg, err := l.resolveLeg(65)
+	require.NoError(t, err)
+	assert.Equal(t, "v1.2.1", leg.Version)
+	assert.Equal(t, "v1.2.1", leg.Entry.Version)
+	assert.Equal(t, int64(61), leg.Range.From)
+	assert.False(t, leg.Signed, "the operator's ledger pins it")
+
+	l = &live{c: &Config{Plan: newPlan(without)}, st: &State{Switches: []Switch{sw}}}
+	leg, err = l.resolveLeg(65)
+	require.NoError(t, err)
+	want := ReleaseLeg(sw)
+	want.Range = upgrades.Range{From: 61, Version: "v1.2.0"}
+	assert.Equal(t, want, leg)
 }
 
 // A node stopped at the halt height without the halt being confirmed (a
