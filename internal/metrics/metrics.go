@@ -22,8 +22,10 @@ import (
 type Metrics struct {
 	reg *prometheus.Registry
 	// Gauges with no value until the first result: registered then, so
-	// that no 0 is served for a state not known yet.
-	inSetOnce, sandboxOnce sync.Once
+	// that no 0 is served for a state not known yet. The patch gauges are
+	// registered at the watcher's first report: a node without --auto-patch
+	// serves none.
+	inSetOnce, sandboxOnce, patchOnce sync.Once
 
 	mu      sync.Mutex
 	version string
@@ -31,6 +33,8 @@ type Metrics struct {
 	state   string
 	cond    string
 	step    string
+	pver    string
+	pstate  string
 
 	running       *prometheus.GaugeVec
 	targetVersion *prometheus.GaugeVec
@@ -51,6 +55,11 @@ type Metrics struct {
 	restoreStep   *prometheus.GaugeVec
 	restores      *prometheus.CounterVec
 	restoresLeft  prometheus.Gauge
+
+	patchCandidate  *prometheus.GaugeVec
+	patchApplyAfter prometheus.Gauge
+	patchState      *prometheus.GaugeVec
+	patchSourceOK   prometheus.Gauge
 }
 
 // States the supervisor reports.
@@ -121,6 +130,18 @@ func New() *Metrics {
 		}, []string{"result"}),
 		restoresLeft: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "gnosupervisor_restore_budget_left", Help: "Automatic restores the budget still allows in its day.",
+		}),
+		patchCandidate: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "gnosupervisor_patch_candidate_info", Help: "The rolling patch the supervisor tracks (1 for that version; none when there is none).",
+		}, []string{"version"}),
+		patchApplyAfter: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "gnosupervisor_patch_apply_after_seconds", Help: "Unix time from which the rolling patch may restart the node: when it was seen plus --patch-delay (0: no patch waits).",
+		}),
+		patchState: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "gnosupervisor_patch_state", Help: "The rolling patch's state: none, waiting, deferred, applying, failed or vetoed (1 for the current one).",
+		}, []string{"state"}),
+		patchSourceOK: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "gnosupervisor_patch_source_last_ok_seconds", Help: "Unix time of the last fetch of the patch ledger that was accepted (0: none yet).",
 		}),
 	}
 	m.reg.MustRegister(m.running, m.targetVersion, m.pendingHalt, m.supState, m.childUp, m.height,
@@ -352,4 +373,65 @@ func (m *Metrics) RestoreBudgetLeft(n int) {
 		return
 	}
 	m.restoresLeft.Set(float64(n))
+}
+
+// registerPatch serves the patch gauges from the first patch report on.
+func (m *Metrics) registerPatch() {
+	m.patchOnce.Do(func() {
+		m.reg.MustRegister(m.patchCandidate, m.patchApplyAfter, m.patchState, m.patchSourceOK)
+	})
+}
+
+// unixOrZero is t in Unix seconds, 0 for the zero time.
+func unixOrZero(t time.Time) float64 {
+	if t.IsZero() {
+		return 0
+	}
+	return float64(t.Unix())
+}
+
+// PatchCandidate records the rolling patch the supervisor tracks ("" when
+// none).
+func (m *Metrics) PatchCandidate(version string) {
+	if m == nil {
+		return
+	}
+	m.registerPatch()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	setInfo(m.patchCandidate, &m.pver, version)
+}
+
+// PatchApplyAfter records when the rolling patch may restart the node; the
+// zero time is none.
+func (m *Metrics) PatchApplyAfter(t time.Time) {
+	if m == nil {
+		return
+	}
+	m.registerPatch()
+	m.patchApplyAfter.Set(unixOrZero(t))
+}
+
+// PatchState records the rolling patch's state ("" is none).
+func (m *Metrics) PatchState(state string) {
+	if m == nil {
+		return
+	}
+	m.registerPatch()
+	if state == "" {
+		state = "none"
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	setInfo(m.patchState, &m.pstate, state)
+}
+
+// PatchSourceOK records the last accepted fetch of the patch ledger; the
+// zero time is none.
+func (m *Metrics) PatchSourceOK(t time.Time) {
+	if m == nil {
+		return
+	}
+	m.registerPatch()
+	m.patchSourceOK.Set(unixOrZero(t))
 }

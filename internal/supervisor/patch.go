@@ -139,6 +139,7 @@ type patchWatch struct {
 	soakStart  time.Time        // since when every follower runs it, in sync
 	vetoKey    string           // the veto patch-vetoed was sent for
 	refusedKey string           // the candidate a downgrade or version refusal was sent for
+	why        string           // the gate's last answer for the candidate (patchBlocked)
 }
 
 func newPatchWatch(l *live) *patchWatch {
@@ -223,6 +224,7 @@ func (w *patchWatch) gateWait(untilFetch time.Duration) time.Duration {
 // regate asks the gate again between fetches, against the last accepted
 // ledger, for the candidate the state holds.
 func (w *patchWatch) regate(ctx context.Context) {
+	defer w.l.reportPatch(w)
 	running, p := w.l.runningLeg(), w.l.patchView().patch
 	if w.accepted == nil || running.Version == "" || !running.Last() || p == nil || p.Applying ||
 		!p.AppliedAt.IsZero() || p.RangeVersion != running.Range.Version || !hasEntry(w.accepted, p.Version, p.Digest) {
@@ -239,6 +241,7 @@ func (w *patchWatch) tick(ctx context.Context) bool {
 	if running.Version == "" || !running.Last() {
 		return false
 	}
+	defer w.l.reportPatch(w)
 	c := w.c
 	data, err := fetchLedger(ctx, w.ledgerClient, c.Patch.URL)
 	if ctx.Err() != nil {
@@ -518,7 +521,7 @@ func (w *patchWatch) forget() {
 	w.mu.Lock()
 	clear(w.sentOnce)
 	w.mu.Unlock()
-	w.sent, w.soakKey, w.soakStart = "", "", time.Time{}
+	w.sent, w.soakKey, w.soakStart, w.why = "", "", time.Time{}, ""
 	for k := range w.rep.last {
 		if strings.HasPrefix(k, "deferred ") || k == "waiting" {
 			delete(w.rep.last, k)
@@ -558,6 +561,7 @@ func (w *patchWatch) gate(ctx context.Context, now time.Time, accepted *upgrades
 	}
 	in := w.inputs(ctx, now, p)
 	why := patchBlocked(in)
+	w.why = why
 	if why != patchVetoed {
 		w.vetoKey = ""
 	}
@@ -838,6 +842,7 @@ func (l *live) applyPatch(ledger *upgrades.Ledger, height int64) error {
 	c.Plan.Replace(ledger)
 	// The downtime counts from now: the stop was the patch's.
 	l.down.restart()
+	l.reportPatch(nil)
 	c.alert("patch-applying", "version", p.Version, "digest", p.Digest, "from", p.From, "height", height)
 	return nil
 }
@@ -867,6 +872,7 @@ func (l *live) rollBackPatch(leg Leg, code int) (bool, error) {
 		return false, err
 	}
 	l.c.Plan.SetRefused(p.Refused)
+	l.reportPatch(nil)
 	l.c.alert("patch-failed", "version", p.Version, "digest", p.Digest, "exit_code", code, "back_to", p.From,
 		"note", "refused for this node: gnosupervisor resume --patch lets it run again")
 	return true, nil
@@ -917,6 +923,72 @@ func (w *patchWatch) confirmApplied(ctx context.Context) {
 		return
 	}
 	if confirmed {
+		w.l.reportPatch(w)
 		c.alert("patch-applied", "version", p.Version, "digest", p.Digest, "from", p.From, "height", h)
 	}
+}
+
+// Values of gnosupervisor_patch_state.
+const (
+	patchStateNone     = "none"
+	patchStateWaiting  = "waiting"
+	patchStateDeferred = "deferred"
+	patchStateApplying = "applying"
+	patchStateFailed   = "failed"
+	patchStateVetoed   = "vetoed"
+)
+
+// patchMetricState is the gnosupervisor_patch_state of p, the state's patch
+// record: why is the gate's last answer for it, vetoed whether the
+// operator's veto covers it. A patch applied and confirmed is none: the
+// node runs it. A patch the gate let through waits for the run loop.
+func patchMetricState(p *PatchState, why string, vetoed bool) string {
+	switch {
+	case p == nil || p.Version == "":
+		return patchStateNone
+	case p.Applying:
+		return patchStateApplying
+	case !p.AppliedAt.IsZero() && slices.Contains(p.Refused, p.Version):
+		return patchStateFailed
+	case !p.AppliedAt.IsZero():
+		return patchStateNone
+	case vetoed, why == patchVetoed:
+		return patchStateVetoed
+	case why == "", why == patchDelay, why == patchWindow, why == patchWaitSentries:
+		// Delay and window are the normal wait, the sentries the planned
+		// order: no deferral.
+		return patchStateWaiting
+	}
+	return patchStateDeferred
+}
+
+// reportPatch sets the patch gauges from the state file's record. w, the
+// watcher, gives the gate's last answer; the run loop passes nil (applying
+// and failed do not depend on it).
+func (l *live) reportPatch(w *patchWatch) {
+	c := l.c
+	if c.Metrics == nil {
+		return
+	}
+	v := l.patchView()
+	why, vetoed := "", false
+	if w != nil {
+		why = w.why
+	}
+	if p := v.patch; p != nil && p.Version != "" && p.AppliedAt.IsZero() {
+		veto, err := ReadPatchVeto(c.DataDir)
+		vetoed = err != nil || veto.Vetoes(p.Version)
+	}
+	state := patchMetricState(v.patch, why, vetoed)
+	version, applyAfter := "", time.Time{}
+	if state != patchStateNone {
+		version = v.patch.Version
+		if v.patch.AppliedAt.IsZero() {
+			applyAfter = v.patch.SeenAt.Add(c.Patch.Delay)
+		}
+	}
+	c.Metrics.PatchState(state)
+	c.Metrics.PatchCandidate(version)
+	c.Metrics.PatchApplyAfter(applyAfter)
+	c.Metrics.PatchSourceOK(v.source.LastOK)
 }

@@ -226,7 +226,8 @@ backups.
 
 --patch clears the patches the supervisor refused or saw withdrawn, and
 deletes the stored ledger (gnosupervisor.ledger.json), so that the next start
-takes the operator's --ledger again. It lifts no stop and needs none.`,
+takes the operator's --ledger again. It lifts no stop. It takes the data
+directory lock too: stop the supervisor first.`,
 		},
 		cfg,
 		func(_ context.Context, _ []string) error {

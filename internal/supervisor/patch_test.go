@@ -23,6 +23,7 @@ import (
 
 	"github.com/samouraiworld/gno-node-supervisor/internal/alert"
 	"github.com/samouraiworld/gno-node-supervisor/internal/heal"
+	"github.com/samouraiworld/gno-node-supervisor/internal/metrics"
 )
 
 // The patch tests run testChain at its tip on v1.2.0; the ledger server adds
@@ -1114,4 +1115,97 @@ func TestPatchSourceRefusalCategory(t *testing.T) {
 	assert.Equal(t, "history", refusalCategory(accept(func(l *upgrades.Ledger) { l.Upgrades = l.Upgrades[:2] })))
 	assert.Equal(t, "switches", refusalCategory(accept(func(*upgrades.Ledger) {},
 		Switch{Height: 60, Version: "v1.2.5", Digest: "sha256:" + strings.Repeat("a", 64)})))
+}
+
+// The patch gauges follow the watcher and the run loop: the candidate, when
+// it may apply, what it waits for, and the last good fetch.
+func TestPatchMetricsFollowTheWatcher(t *testing.T) {
+	g := newGateHarness(t)
+	m := metrics.New()
+	g.l.c.Metrics = m
+	g.l.c.Patch.Delay = time.Hour
+	unix := func(at time.Time) string { return strconv.FormatFloat(float64(at.Unix()), 'g', -1, 64) }
+	g.ready(t)
+	g.w.tick(g.l.ctx)
+	out := scrapeMetrics(t, m)
+	for _, want := range []string{
+		`gnosupervisor_patch_candidate_info{version="v1.2.1"} 1`,
+		"gnosupervisor_patch_apply_after_seconds " + unix(patchNow.Add(time.Hour)) + "\n",
+		`gnosupervisor_patch_state{state="waiting"} 1`,
+		"gnosupervisor_patch_source_last_ok_seconds " + unix(patchNow) + "\n",
+	} {
+		assert.Contains(t, out, want)
+	}
+
+	g.clock.add(time.Hour)
+	require.NoError(t, WritePatchVeto(g.l.c.DataDir, PatchVeto{Version: "v1.2.1", At: patchNow}))
+	g.w.regate(g.l.ctx)
+	assert.Contains(t, scrapeMetrics(t, m), `gnosupervisor_patch_state{state="vetoed"} 1`)
+
+	_, err := RemovePatchVeto(g.l.c.DataDir)
+	require.NoError(t, err)
+	g.pmu.Lock()
+	g.params = HaltParams{Height: 5000, Floor: "v1.3.0"}
+	g.pmu.Unlock()
+	g.w.regate(g.l.ctx)
+	out = scrapeMetrics(t, m)
+	assert.Contains(t, out, `gnosupervisor_patch_state{state="deferred"} 1`)
+	assert.NotContains(t, out, `state="vetoed"`)
+
+	g.pmu.Lock()
+	g.params = HaltParams{Height: 900, Floor: "v1.3.0"}
+	g.pmu.Unlock()
+	g.w.regate(g.l.ctx)
+	ledger := g.sent()
+	require.NotNil(t, ledger)
+	assert.Contains(t, scrapeMetrics(t, m), `gnosupervisor_patch_state{state="waiting"} 1`, "sent, not applied yet")
+
+	require.NoError(t, g.l.applyPatch(ledger, 1000))
+	out = scrapeMetrics(t, m)
+	assert.Contains(t, out, `gnosupervisor_patch_state{state="applying"} 1`)
+	assert.Contains(t, out, "gnosupervisor_patch_apply_after_seconds 0\n", "applied: no apply time")
+
+	leg, err := g.l.c.Plan.Resolve(1001)
+	require.NoError(t, err)
+	require.Equal(t, "v1.2.1", leg.Version)
+	rolled, err := g.l.rollBackPatch(leg, 1)
+	require.NoError(t, err)
+	require.True(t, rolled)
+	out = scrapeMetrics(t, m)
+	assert.Contains(t, out, `gnosupervisor_patch_state{state="failed"} 1`)
+	assert.Contains(t, out, `gnosupervisor_patch_candidate_info{version="v1.2.1"} 1`)
+}
+
+func TestPatchMetricState(t *testing.T) {
+	t.Parallel()
+	applied := PatchState{Version: "v1.2.1", AppliedAt: patchNow}
+	failed := applied
+	failed.Refused = []string{"v1.2.1"}
+	waiting := PatchState{Version: "v1.2.1", SeenAt: patchNow}
+	applying := applied
+	applying.Applying = true
+	for _, tc := range []struct {
+		p      *PatchState
+		why    string
+		vetoed bool
+		want   string
+	}{
+		{nil, "", false, "none"},
+		{&PatchState{Refused: []string{"v1.2.1"}}, "", false, "none"},
+		{&applied, "", false, "none"},
+		{&applied, "", true, "none"},
+		{&failed, "", false, "failed"},
+		{&applying, "", false, "applying"},
+		{&waiting, "", false, "waiting"},
+		{&waiting, patchDelay, false, "waiting"},
+		{&waiting, patchWindow, false, "waiting"},
+		{&waiting, patchWaitSentries, false, "waiting"},
+		{&waiting, "", true, "vetoed"},
+		{&waiting, patchVetoed, false, "vetoed"},
+		{&waiting, patchHaltScheduled, false, "deferred"},
+		{&waiting, patchNotInSync, false, "deferred"},
+		{&waiting, patchDailyLimit, true, "vetoed"},
+	} {
+		assert.Equal(t, tc.want, patchMetricState(tc.p, tc.why, tc.vetoed), "%+v why=%q vetoed=%t", tc.p, tc.why, tc.vetoed)
+	}
 }
