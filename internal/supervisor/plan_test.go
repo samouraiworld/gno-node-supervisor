@@ -161,12 +161,40 @@ func TestPlanReplaceWhileResolving(t *testing.T) {
 		}
 	}()
 	for i := 0; i < 200; i++ {
-		_, err := p.Resolve(150)
+		leg, err := p.Resolve(150)
 		require.NoError(t, err)
+		assert.Contains(t, []string{"v1.1.0", "v1.1.1"}, leg.Version)
 		_ = p.HaltAt(100)
 		_ = p.ChainID()
 	}
 	<-done
+}
+
+// A newer ledger that gives a pinned version another digest does not carry
+// the operator's pin over to it: that digest is checked as any other.
+func TestPlanReplaceChangedDigestSigned(t *testing.T) {
+	t.Parallel()
+	entries := []fixtureEntry{
+		{version: "v1.0.0"},
+		{version: "v1.1.0", halt: 100},
+		{version: "v1.1.1", halt: rolling},
+	}
+	p := newPlan(fixtureLedger(t, testSHA, entries...))
+	next := fixtureLedger(t, testSHA, entries...)
+	other := "sha256:" + strings.Repeat("e", 64)
+	next.Upgrades[2].Image.Digest = &other
+	p.Replace(next)
+
+	leg, err := p.Resolve(150)
+	require.NoError(t, err)
+	assert.Equal(t, "v1.1.1", leg.Version)
+	assert.Equal(t, other, *leg.Entry.Image.Digest)
+	assert.True(t, leg.Signed)
+	assert.True(t, p.Pinned("v1.1.1"), "the operator's ledger pins the version")
+
+	leg, err = p.Resolve(50)
+	require.NoError(t, err)
+	assert.False(t, leg.Signed, "an unchanged entry stays pinned")
 }
 
 // The mainnet ledger, resolved at its edges: the joining path VALIDATOR.md

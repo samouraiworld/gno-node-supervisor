@@ -48,10 +48,10 @@ type Plan struct {
 type planData struct {
 	ledger *upgrades.Ledger
 	ranges []upgrades.Range
-	// pinned holds the versions the operator's ledger gives an image
-	// digest: those run as the operator pinned them, any other is checked
-	// against the release policy's signature.
-	pinned map[string]bool
+	// pinned maps each version the operator's ledger gives an image digest
+	// to that digest: a leg runs as the operator pinned it only when both
+	// match; any other is checked against the release policy's signature.
+	pinned map[string]string
 	// refused holds the rolling patches that must not run.
 	refused map[string]bool
 }
@@ -78,10 +78,10 @@ func LoadPlan(ledgerPath, genesisPath string) (*Plan, error) {
 
 // newPlan wraps a ledger that has passed Validate: the operator's ledger.
 func newPlan(l *upgrades.Ledger) *Plan {
-	pinned := map[string]bool{}
+	pinned := map[string]string{}
 	for _, e := range l.Upgrades {
 		if e.Image.Digest != nil {
-			pinned[e.Version] = true
+			pinned[e.Version] = *e.Image.Digest
 		}
 	}
 	p := &Plan{}
@@ -130,7 +130,10 @@ func (p *Plan) Ledger() *upgrades.Ledger { return p.data.Load().ledger }
 
 // Pinned reports whether the operator's ledger gives version an image
 // digest.
-func (p *Plan) Pinned(version string) bool { return p.data.Load().pinned[version] }
+func (p *Plan) Pinned(version string) bool {
+	_, ok := p.data.Load().pinned[version]
+	return ok
+}
 
 // ChainID is the chain the ledger describes.
 func (p *Plan) ChainID() string { return p.data.Load().ledger.ChainID }
@@ -147,9 +150,9 @@ func (p *Plan) Resolve(height int64) (Leg, error) {
 			continue
 		}
 		// A rolling patch changes no consensus code and fixes something in the
-		// release it patches, so the last one that is built serves the range.
-		// Only the ledger's last entry can still be pending its build. A
-		// refused patch is passed over for the one before it.
+		// release it patches, so the last one that is built serves the range:
+		// a patch still pending its build (no image digest yet) or refused is
+		// passed over for the one before it.
 		candidates := append([]string{r.Version}, r.Rolling...)
 		for i := len(candidates) - 1; i >= 0; i-- {
 			version := candidates[i]
@@ -161,7 +164,7 @@ func (p *Plan) Resolve(height int64) (Leg, error) {
 				return Leg{}, fmt.Errorf("ledger has no entry for %s", version)
 			}
 			if e.Image.Digest != nil {
-				return Leg{Range: r, Version: version, Entry: e, Signed: !d.pinned[version]}, nil
+				return Leg{Range: r, Version: version, Entry: e, Signed: d.pinned[version] != *e.Image.Digest}, nil
 			}
 		}
 		return Leg{}, fmt.Errorf("%s runs block %d, but its ledger entry has no image digest yet (pending its build)", r.Version, height)

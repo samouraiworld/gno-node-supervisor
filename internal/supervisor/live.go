@@ -563,9 +563,17 @@ func (l *live) resolveLeg(height int64) (Leg, error) {
 		if err := agree(); err != nil {
 			return Leg{}, err
 		}
-		if ledger.Version != sw.Version && contains(ledger.Range.Rolling, ledger.Version) && versionAbove(ledger.Version, sw.Version) {
-			// A rolling patch of the release the switch crossed to: it
-			// fixes that release, so it serves the range from now on.
+		// Resolve returns the range's version or one of its rolling
+		// patches, in increasing order: a version above the switch's is a
+		// rolling patch of the release the switch crossed to. It fixes that
+		// release, so it serves the range from now on, if the ledger pins
+		// that release where the node crossed with it.
+		if ledger.Version != sw.Version && versionAbove(ledger.Version, sw.Version) {
+			if e, ok := l.c.Plan.Ledger().Entry(sw.Version); ok && e.Version == sw.Version &&
+				e.Image.Digest != nil && *e.Image.Digest != sw.Digest {
+				return Leg{}, fmt.Errorf("the ledger pins %s at %s, the state file at %s: they disagree; stopping",
+					sw.Version, *e.Image.Digest, sw.Digest)
+			}
 			return ledger, nil
 		}
 		// Keep the ledger's range: it may record the next halt.

@@ -636,6 +636,14 @@ func TestResolveLegRollingAfterLiveSwitch(t *testing.T) {
 	assert.Equal(t, int64(61), leg.Range.From)
 	assert.False(t, leg.Signed, "the operator's ledger pins it")
 
+	// The ledger pins the release the switch crossed to at another digest:
+	// the patch it adds is not for what the node runs.
+	crossed := sw
+	crossed.Digest = "sha256:" + strings.Repeat("e", 64)
+	l = &live{c: &Config{Plan: newPlan(with)}, st: &State{Switches: []Switch{crossed}}}
+	_, err = l.resolveLeg(65)
+	require.ErrorContains(t, err, "they disagree; stopping")
+
 	l = &live{c: &Config{Plan: newPlan(without)}, st: &State{Switches: []Switch{sw}}}
 	leg, err = l.resolveLeg(65)
 	require.NoError(t, err)
