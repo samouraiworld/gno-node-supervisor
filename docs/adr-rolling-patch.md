@@ -40,10 +40,10 @@ its ledger lists for that range, when it is above the switch's release.
   - it parses and passes gno's own `upgrades.Validate`;
   - same `chain_id` and `genesis_sha256` as `--ledger` (and so as the genesis file);
   - it extends the ledger the node runs on (`--ledger`, or the ledger stored at the last patch):
-    every entry of it is in the fetched one, in the same place, compared field by field. A fact still null may be
-    filled in later, even on a complete entry (a halt time, a proposal, a digest); a non-null
-    value never changes nor becomes null. Only the last entry may still be pending (changed or
-    dropped); new entries may follow it;
+    every entry of it is in the fetched one, in the same place, compared field by field. A fact
+    still null may be filled in later, even on a complete entry (a halt time, a proposal, a
+    digest); a non-null value never changes nor becomes null. Only the last entry may still be
+    pending (changed or dropped); new entries may follow it;
   - every coordinated upgrade it adds after `--ledger` agrees with the switch the state file
     records (height, version, digest). A disagreement is refused, never a stop: a remote file
     must not be able to stop a node.
@@ -112,13 +112,21 @@ the soak, at the next window. A sentry that is down or refuses the patch blocks 
 which sends `patch-waiting` (the safe side: the validator keeps its working release).
 
 What a validator misses: the blocks of one restart (a few minutes of signatures), as for any
-restart. `validator-down` is not sent during a planned patch restart; `patch-applying` is.
+restart. `validator-down` is held back during a planned patch restart: it is not raised for the
+first `--downtime-alert-after` + 10 minutes; `patch-applying` is sent.
 
 After the restart: `patch-applied` once the node reports the new version and commits 2 blocks.
-If the patch keeps exiting (`--max-restarts`), the supervisor starts the previous release again
+For 1 h after the restart, whether `patch-applied` was sent or not, the patch is on trial: every
+exit counts toward its rollback, with or without blocks committed since the last start, and a
+panic (exit code 2) counts as a crash unless the chain's halt params put a halt at the height the
+node stopped at (then it is a halt the ledger does not record, as for any release). If the patch
+keeps exiting within that hour (`--max-restarts`, or heal's restart budget), or cannot be
+prepared again right after its restart, the supervisor starts the previous release again
 (allowed: same range, it serves the same blocks), records the patch as refused for this node and
-sends `patch-failed`. It does not retry that patch until `gnosupervisor resume --patch`. A restart
-not confirmed within 1 h no longer counts as the patch's: a later crash loop is an ordinary one.
+sends `patch-failed`. It does not retry that patch until `gnosupervisor resume --patch`. After the
+hour the patch is an ordinary release: a crash loop is an ordinary one, and a panic after
+committing blocks is a halt the ledger does not record. A restart not confirmed within the hour
+is no longer a planned restart: `validator-down` as usual.
 
 ### 4. Operator view
 
