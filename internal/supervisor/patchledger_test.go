@@ -51,6 +51,36 @@ func TestAcceptLedgerDropsPendingLast(t *testing.T) {
 	assert.Equal(t, fetched, got)
 }
 
+func TestAcceptLedgerChangesPendingLast(t *testing.T) {
+	base := fixtureLedger(t, testSHA, append(testEntries, fixtureEntry{version: "v1.2.1", halt: rolling, pending: true})...)
+	fetched := fixtureLedger(t, testSHA, append(testEntries, fixtureEntry{version: "v1.2.2", halt: rolling})...)
+	got, err := AcceptLedger(base, marshalLedger(t, fetched), nil)
+	require.NoError(t, err)
+	assert.Equal(t, fetched, got)
+}
+
+// Upstream fills a fact in once it happens, on entries already built: the
+// halt time after the halt, the image the network ran a version as.
+func TestAcceptLedgerFillsFacts(t *testing.T) {
+	base := fixtureLedger(t, testSHA, testEntries...)
+	base.Upgrades[1].HaltTime = nil
+	fetched := fixtureLedger(t, testSHA, testEntries...)
+	ranAs := "sha256:" + strings.Repeat("e", 64)
+	fetched.Upgrades[1].RanAs = &ranAs
+	got, err := AcceptLedger(base, marshalLedger(t, fetched), nil)
+	require.NoError(t, err)
+	assert.Equal(t, fetched, got)
+}
+
+func TestAcceptLedgerPendingAtSwitch(t *testing.T) {
+	base := fixtureLedger(t, testSHA, testEntries[:3]...)
+	fetched := fixtureLedger(t, testSHA, append(testEntries[:3:3], fixtureEntry{version: "v1.2.0", halt: 60, pending: true})...)
+	switches := []Switch{{Height: 60, Version: "v1.2.0", Digest: fixtureDigest(3)}}
+	got, err := AcceptLedger(base, marshalLedger(t, fetched), switches)
+	require.NoError(t, err)
+	assert.Equal(t, fetched, got)
+}
+
 func TestAcceptLedgerRefuses(t *testing.T) {
 	// The base stops before v1.2.0, so the switch rules see the halt at 60
 	// as an addition of the fetched ledger.
@@ -59,6 +89,7 @@ func TestAcceptLedgerRefuses(t *testing.T) {
 	other := "sha256:" + strings.Repeat("f", 64)
 
 	cases := map[string]struct {
+		base     *upgrades.Ledger // the default one when nil
 		data     func() []byte
 		switches []Switch
 		want     string
@@ -82,6 +113,36 @@ func TestAcceptLedgerRefuses(t *testing.T) {
 			l.Upgrades[1].Image.Digest = &other
 			return marshalLedger(t, l)
 		}, want: "differs"},
+		"a set halt time changed": {data: func() []byte {
+			l := full()
+			later := l.Upgrades[1].HaltTime.Add(time.Minute)
+			l.Upgrades[1].HaltTime = &later
+			return marshalLedger(t, l)
+		}, want: "halt_time"},
+		"a set fact nulled": {
+			base: func() *upgrades.Ledger {
+				l := full()
+				l.Upgrades[1].RanAs = &other
+				return l
+			}(),
+			data: func() []byte { return marshalLedger(t, full()) },
+			want: "ran_as",
+		},
+		// Only the last entry may be pending: one without a digest before it
+		// is compared all the same.
+		"a digest-less middle entry rewritten": {
+			base: func() *upgrades.Ledger {
+				l := full()
+				l.Upgrades[1].Image.Digest = nil
+				return l
+			}(),
+			data: func() []byte {
+				l := full()
+				l.Upgrades[1].Commit = strings.Repeat("9", 40)
+				return marshalLedger(t, l)
+			},
+			want: "commit",
+		},
 		"complete entry removed": {data: func() []byte {
 			return marshalLedger(t, fixtureLedger(t, testSHA, testEntries[:2]...))
 		}, want: "missing"},
@@ -103,7 +164,11 @@ func TestAcceptLedgerRefuses(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			got, err := AcceptLedger(base, tc.data(), tc.switches)
+			b := base
+			if tc.base != nil {
+				b = tc.base
+			}
+			got, err := AcceptLedger(b, tc.data(), tc.switches)
 			require.Error(t, err)
 			assert.Nil(t, got)
 			assert.Contains(t, err.Error(), tc.want)
@@ -171,6 +236,7 @@ func TestNewPatchClient(t *testing.T) {
 		return func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, *to, http.StatusFound) }
 	}
 	var tlsTarget, plainTarget, localhostTarget string
+	remoteTarget := "http://example.com/u.json"
 
 	tlsMux := http.NewServeMux()
 	tlsMux.HandleFunc("/ok", okHandler)
@@ -183,6 +249,7 @@ func TestNewPatchClient(t *testing.T) {
 	mux.HandleFunc("/same-host", redirect(&plainTarget))
 	mux.HandleFunc("/to-https", redirect(&tlsTarget))
 	mux.HandleFunc("/to-localhost", redirect(&localhostTarget))
+	mux.HandleFunc("/to-remote", redirect(&remoteTarget))
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -209,6 +276,9 @@ func TestNewPatchClient(t *testing.T) {
 	assert.Contains(t, err.Error(), "redirect")
 	err = get(srv.URL + "/to-localhost")
 	require.Error(t, err, "http to another host")
+	assert.Contains(t, err.Error(), "redirect")
+	err = get(srv.URL + "/to-remote")
+	require.Error(t, err, "http to a host off the loopback")
 	assert.Contains(t, err.Error(), "redirect")
 }
 
@@ -251,6 +321,30 @@ func TestStoredLedger(t *testing.T) {
 		assert.Contains(t, err.Error(), "--ledger")
 	})
 
+	t.Run("stored fills a fact", func(t *testing.T) {
+		dir := t.TempDir()
+		stored := fixtureLedger(t, testSHA, testEntries...)
+		ranAs := "sha256:" + strings.Repeat("e", 64)
+		stored.Upgrades[1].RanAs = &ranAs
+		require.NoError(t, SaveStoredLedger(dir, stored))
+
+		got, err := LoadStoredLedger(dir, pinned, switches)
+		require.NoError(t, err)
+		assert.Equal(t, stored, got)
+	})
+
+	t.Run("pinned fills a fact", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, SaveStoredLedger(dir, fixtureLedger(t, testSHA, testEntries...)))
+		ahead := fixtureLedger(t, testSHA, testEntries...)
+		ranAs := "sha256:" + strings.Repeat("e", 64)
+		ahead.Upgrades[1].RanAs = &ranAs
+
+		got, err := LoadStoredLedger(dir, ahead, switches)
+		require.NoError(t, err)
+		assert.Nil(t, got, "the operator moved ahead: the pinned ledger wins")
+	})
+
 	t.Run("pinned ahead of stored", func(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, SaveStoredLedger(dir, fixtureLedger(t, testSHA, testEntries[:3]...)))
@@ -279,6 +373,28 @@ func TestRunStopsOnConflictingStoredLedger(t *testing.T) {
 	other := "sha256:" + strings.Repeat("f", 64)
 	stored.Upgrades[1].Image.Digest = &other
 	require.NoError(t, SaveStoredLedger(h.dataDir, stored))
+	err := h.run(t, testChain.Tip)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), StoredLedgerFile)
+	_, statErr := os.Stat(filepath.Join(h.dataDir, "runs.log"))
+	assert.True(t, os.IsNotExist(statErr), "no node started")
+}
+
+// The operator's ledger lags upstream by a fact filled in since: the stored
+// one extends it, and the node starts.
+func TestRunStoredLedgerFillsAFact(t *testing.T) {
+	h := newHarness(t, testChain)
+	stored := fixtureLedger(t, testSHA, testEntries...)
+	ranAs := "sha256:" + strings.Repeat("e", 64)
+	stored.Upgrades[1].RanAs = &ranAs
+	require.NoError(t, SaveStoredLedger(h.dataDir, stored))
+	require.NoError(t, h.run(t, testChain.Tip))
+	assert.Equal(t, stored, h.cfg.Plan.Ledger())
+}
+
+func TestRunStopsOnUnparseableStoredLedger(t *testing.T) {
+	h := newHarness(t, testChain)
+	require.NoError(t, os.WriteFile(filepath.Join(h.dataDir, StoredLedgerFile), []byte("{"), 0o600))
 	err := h.run(t, testChain.Tip)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), StoredLedgerFile)

@@ -1,12 +1,12 @@
 package supervisor
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -54,10 +54,10 @@ func AcceptLedger(base *upgrades.Ledger, data []byte, switches []Switch) (*upgra
 	return l, nil
 }
 
-// extends checks that l keeps every complete entry of base, unchanged and in
-// the same place, and that its coordinated upgrades agree with switches.
-// Only an entry still pending its build (no digest; only the last can be)
-// may differ or be gone: its facts have not happened yet.
+// extends checks that l keeps every entry of base in the same place, with
+// every fact base records unchanged, and that its coordinated upgrades agree
+// with switches. Only the last entry of base, while it is still pending its
+// build (no digest), may differ or be gone: what it will be is not decided.
 func extends(base, l *upgrades.Ledger, switches []Switch) error {
 	if l.ChainID != base.ChainID {
 		return fmt.Errorf("chain id %q, want %q", l.ChainID, base.ChainID)
@@ -66,22 +66,14 @@ func extends(base, l *upgrades.Ledger, switches []Switch) error {
 		return fmt.Errorf("genesis sha256 %s, want %s", l.GenesisSHA256, base.GenesisSHA256)
 	}
 	for i, want := range base.Upgrades {
-		if want.Image.Digest == nil {
+		if i == len(base.Upgrades)-1 && want.Image.Digest == nil {
 			continue
 		}
 		if i >= len(l.Upgrades) {
 			return fmt.Errorf("entry %d (%s) of the trusted ledger is missing", i, want.Version)
 		}
-		a, err := json.Marshal(want)
-		if err != nil {
-			return err
-		}
-		b, err := json.Marshal(l.Upgrades[i])
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(a, b) {
-			return fmt.Errorf("entry %d (%s) differs from the trusted ledger", i, want.Version)
+		if field := changedField(want, l.Upgrades[i]); field != "" {
+			return fmt.Errorf("entry %d (%s) differs from the trusted ledger: %s", i, want.Version, field)
 		}
 	}
 	for _, sw := range switches {
@@ -90,6 +82,10 @@ func extends(base, l *upgrades.Ledger, switches []Switch) error {
 		if sw.Init {
 			continue
 		}
+		// sw.Digest is the digest the release's tag resolved to when this
+		// supervisor switched, which is what image.digest records. ran_as,
+		// an image the network ran the version as in the past, is not
+		// compared: no switch of this supervisor pulls it.
 		for _, e := range l.Upgrades {
 			if e.Kind != upgrades.KindUpgrade || e.HaltHeight == nil {
 				continue
@@ -105,6 +101,46 @@ func extends(base, l *upgrades.Ledger, switches []Switch) error {
 		}
 	}
 	return nil
+}
+
+// changedField names the first field of want that got does not keep, or is
+// empty. A field set in want must be equal in got; a fact still null in want
+// (it had not happened when want was written) may be set in got.
+func changedField(want, got upgrades.Entry) string {
+	switch {
+	case want.Kind != got.Kind:
+		return "kind"
+	case want.Version != got.Version:
+		return "version"
+	case want.Commit != got.Commit:
+		return "commit"
+	case want.Image.Ref != got.Image.Ref:
+		return "image.ref"
+	case want.Release != got.Release:
+		return "release"
+	case (want.HaltMinVersion == nil) != (got.HaltMinVersion == nil) || !keeps(want.HaltMinVersion, got.HaltMinVersion):
+		// Null means "the proposal set no floor", a fact of its own.
+		return "halt_min_version"
+	case !keeps(want.HaltHeight, got.HaltHeight):
+		return "halt_height"
+	case want.HaltTime != nil && (got.HaltTime == nil || !want.HaltTime.Equal(*got.HaltTime)):
+		return "halt_time"
+	case !keeps(want.Proposal, got.Proposal):
+		return "proposal"
+	case !keeps(want.RanAs, got.RanAs):
+		return "ran_as"
+	case want.Binaries != nil && !maps.Equal(want.Binaries, got.Binaries):
+		return "binaries"
+	case !keeps(want.Image.Digest, got.Image.Digest):
+		return "image.digest"
+	}
+	return ""
+}
+
+// keeps reports whether got keeps the value of want: anything when want is
+// still null, the same value otherwise.
+func keeps[T comparable](want, got *T) bool {
+	return want == nil || (got != nil && *want == *got)
 }
 
 // fetchLedger reads the ledger at url. The caller's client sets the
@@ -209,7 +245,7 @@ func LoadStoredLedger(dataDir string, pinned *upgrades.Ledger, switches []Switch
 			return nil, nil
 		}
 	}
-	return nil, fmt.Errorf("stored ledger %s conflicts with the ledger given with --ledger: %w", path, err)
+	return nil, fmt.Errorf("stored ledger %s conflicts with --ledger or the state file: %w", path, err)
 }
 
 // SaveStoredLedger writes l durably: a new file, synced, renamed over the
