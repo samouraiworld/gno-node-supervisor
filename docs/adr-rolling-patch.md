@@ -39,8 +39,8 @@ its ledger lists for that range, when it is above the switch's release.
   running, and `patch-source-refused` names the reason:
   - it parses and passes gno's own `upgrades.Validate`;
   - same `chain_id` and `genesis_sha256` as `--ledger` (and so as the genesis file);
-  - it extends what the supervisor already trusts: every entry of `--ledger` and of the last
-    accepted fetch is in it, in the same place, compared field by field. A fact still null may be
+  - it extends the ledger the node runs on (`--ledger`, or the ledger stored at the last patch):
+    every entry of it is in the fetched one, in the same place, compared field by field. A fact still null may be
     filled in later, even on a complete entry (a halt time, a proposal, a digest); a non-null
     value never changes nor becomes null. Only the last entry may still be pending (changed or
     dropped); new entries may follow it;
