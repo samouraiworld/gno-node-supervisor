@@ -339,6 +339,41 @@ func TestWatchPatchDowngradeRefused(t *testing.T) {
 	assert.Equal(t, []string{"start v1.2.2 85"}, h.runs(t))
 }
 
+// A live switch at a halt runs the halt's floor, which the ledger records
+// as the upgrade there; its rolling patches are above it. The only state in
+// which a lower rolling patch could reach the downgrade check is a switch to
+// a later patch of the range, which the operator's ledger lists (v1.2.2,
+// pending its build, after v1.2.1): the node runs it, but every fetched
+// ledger records v1.2.0 at that halt and is refused (switches), once, so no
+// candidate is tracked and the node is not restarted. The downgrade refusal
+// is reached through gnosupervisor init (TestWatchPatchDowngradeRefused).
+func TestWatchPatchAfterLiveSwitchToALaterPatch(t *testing.T) {
+	chain := testChain
+	chain.Ranges = []fakeRange{{1, 30, []string{"v1.0.0"}}, {31, 60, []string{"v1.1.0", "v1.1.1"}}, {61, 0, []string{"v1.2.0", "v1.2.1", "v1.2.2"}}}
+	h, ls, al, _ := newPatchHarness(t, chain)
+	entries := slices.Concat(testEntries, []fixtureEntry{{version: "v1.2.1", halt: rolling}, {version: "v1.2.2", halt: rolling, pending: true}})
+	h.cfg.Plan = newPlan(fixtureLedger(t, testSHA, entries...))
+	ls.set(t, fixtureLedger(t, testSHA, entries...))
+	st := &State{Switches: []Switch{{Height: 60, From: "v1.1.1", Version: "v1.2.2", Image: "ghcr.io/gnolang/gno/gnoland",
+		Digest: "sha256:" + strings.Repeat("c", 64), At: patchNow.Add(-72 * time.Hour)}}}
+	require.NoError(t, st.Save(h.dataDir))
+
+	require.NoError(t, h.runUntil(t, h.startedAnd(func() bool {
+		ls.mu.Lock()
+		defer ls.mu.Unlock()
+		return ls.hits >= 4
+	})), "the supervisor goes on")
+	refused := al.named("patch-source-refused")
+	require.Len(t, refused, 1, "once per reason over several fetches")
+	assert.Contains(t, refused[0].Detail, "reason=switches")
+	assert.Contains(t, refused[0].Detail, "the upgrade at height 60 is v1.2.0, but this node switched to v1.2.2 there")
+	assert.Empty(t, al.named("patch-refused"))
+	assert.Empty(t, al.named("patch-available"))
+	assert.Nil(t, h.state(t).Patch)
+	assert.False(t, h.arts.didPrepare("v1.2.1"))
+	assert.Equal(t, []string{"start v1.2.2 85"}, h.runs(t), "no restart")
+}
+
 // The node replays history: no fetch until it runs the open last range.
 func TestWatchPatchIdleBelowTheLastRange(t *testing.T) {
 	chain := testChain

@@ -7,9 +7,10 @@
 # to it at H.
 #
 # Usage: devnet-live.sh <command>
-#   setup       build gnoland OLD/NEW + gnokey (devchain.sh build), gnosupervisor
-#               and testsign; start a local registry; build and push the release
-#               images OLD and NEW; create the test CA and release policy
+#   setup       build gnoland OLD/NEW + gnokey (devchain.sh build), the patches
+#               P1/P2/P3 of OLD, gnosupervisor and testsign; start a local
+#               registry; build and push the release images OLD, NEW, P1, P2
+#               and P3; create the test CA and release policy
 #   run <S>     run scenario S on a fresh chain, then stop it (KEEP=1 keeps it):
 #                 A  voted halt with floor NEW: switch to NEW, the chain goes on
 #                 B  halt with an empty floor (a pause): no switch, halt marker;
@@ -58,6 +59,18 @@
 #                 P  N with --role validator: heal-restore-proposed only, no
 #                    restore by itself; gnosupervisor restore then restores it
 #                 Q  a voted halt is pending: gnosupervisor restore is refused
+#               Rolling patches, on the one-node chain: A runs under the
+#               supervisor with --auto-patch, fetching the ledger a server on
+#               127.0.0.1:$LEDGER_PORT serves (rollings of OLD: P1, P2, P3):
+#                 R  rolling P1 served: patch-available, -ready, -applying,
+#                    -applied; A runs P1
+#                 S  rolling P3 signed by a wrong identity after P1: patch-
+#                    refused, A stays on OLD
+#                 T  A initialised on P2 (gnosupervisor init): a ledger adding
+#                    P1 to OLD's range offers A no patch, no restart; a ledger
+#                    that changes OLD's digest: patch-source-refused, A untouched
+#                 U  a voted halt is scheduled above the tip, then P1 served:
+#                    patch-deferred halt-scheduled, no restart
 #   status      supervisor state file, node A height and version
 #   down        stop the supervisor and node A this script started
 #   rm-registry remove the registry container and the release images
@@ -67,9 +80,11 @@
 # (5047), REGISTRY_NAME (container name, gnosupervisor-live-registry),
 # OLD_VERSION (v9.0.0), NEW_VERSION (v9.1.0), A_RPC/A_P2P (46657/46656),
 # N_RPC/N_P2P (46667/46666), PROXY_PORT (46676), SNAP_PORT (46686),
+# LEDGER_PORT (46696), PATCH_VERSIONS (P1 P2 P3: v9.0.1 v9.0.2 v9.0.3),
 # SUPERVISOR_BIN (another gnosupervisor binary to run, default the one setup builds),
 # HALT_OFFSET (25). Linux only; needs docker (registry and image builds only:
-# the supervisor itself pulls over the registry HTTP API), curl and jq; zstd and python3 for L..Q.
+# the supervisor itself pulls over the registry HTTP API), curl and jq; zstd and python3 for L..Q,
+# python3 for R..U.
 #
 # Release images are pushed as 127.0.0.1:$REGISTRY_PORT/gnolang/gno/gnoland:<v>
 # and hold what gnolang's Dockerfile.release puts in theirs: /usr/bin/gnoland
@@ -95,6 +110,8 @@ CA="$R/ca"              # test CA, trusted_root.json, policy.json
 RUN="$R/run"            # one scenario's chain; removed by the next run
 OLD="${OLD_VERSION:-v9.0.0}"
 NEW="${NEW_VERSION:-v9.1.0}"
+# Rolling patches of OLD (same MAJOR.MINOR), in increasing order.
+read -r P1 P2 P3 <<<"${PATCH_VERSIONS:-v9.0.1 v9.0.2 v9.0.3}"
 CHAIN_ID=dev # r/gov/dao/init/v0 only works on chain "dev"
 A_RPC="${A_RPC:-46657}" A_P2P="${A_P2P:-46656}"
 N_RPC="${N_RPC:-46667}" N_P2P="${N_P2P:-46666}" PROXY_PORT="${PROXY_PORT:-46676}"
@@ -124,6 +141,13 @@ KILLER="devnet-live-killer:$RUN"
 SNAP_DIR="$RUN/snapshots"  # scenarios L..Q: what the snapshot server serves
 SNAP_SLOW="$RUN/snap.slow" # while it exists, the server sends snapshots slowly
 SNAP_CMD="python3 -I $SCRIPTS/devnet-snapserver.py $SNAP_PORT"
+LEDGER_PORT="${LEDGER_PORT:-46696}"
+LEDGER_WWW="$RUN/ledger-www" # scenarios R..U: what the ledger server serves
+LEDGER_CMD="python3 -I -m http.server --bind 127.0.0.1 --directory $LEDGER_WWW $LEDGER_PORT"
+# A non-root supervisor cannot switch user for the release check: it runs
+# the release's binary as itself, under Landlock.
+VC_ARGS=()
+[ "$(id -u)" = 0 ] || VC_ARGS=(--version-check-same-user)
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 die() {
@@ -144,7 +168,14 @@ cmd_setup() {
 	need_gnoroot
 	DEVCHAIN_DIR="$DEVCHAIN_DIR" OLD_VERSION="$OLD" NEW_VERSION="$NEW" "$SCRIPTS/devchain.sh" build
 	mkdir -p "$TOOLS"
-	(cd "$REPO" && go build -o "$TOOLS/gnosupervisor" ./cmd/gnosupervisor &&
+	local v
+	for v in "$P1" "$P2" "$P3"; do # as devchain.sh builds OLD and NEW
+		(cd "$GNOROOT" && CGO_ENABLED=0 go build -trimpath \
+			-ldflags "-X github.com/gnolang/gno/tm2/pkg/version.Version=$v -X github.com/gnolang/gno/gnovm/pkg/gnoenv._GNOROOT=/gnoroot" \
+			-o "$BIN/gnoland-$v" ./gno.land/cmd/gnoland)
+	done
+	# Static, as make build: a cgo binary cannot run under Landlock.
+	(cd "$REPO" && CGO_ENABLED=0 go build -o "$TOOLS/gnosupervisor" ./cmd/gnosupervisor &&
 		go build -o "$TOOLS/testsign" ./scripts/testsign)
 
 	if [ -z "$(docker ps -q --filter "name=^${REGISTRY_NAME}$")" ]; then
@@ -156,7 +187,7 @@ cmd_setup() {
 
 	# One build context: the gnoroot subset release images carry, and the
 	# binaries. FROM scratch: gnoland is static (CGO_ENABLED=0).
-	local ctx="$R/image-context" v
+	local ctx="$R/image-context"
 	rm -rf "$ctx"
 	mkdir -p "$ctx/gnoroot/gnovm/tests" "$ctx/gnoroot/gno.land/genesis"
 	cp -r "$GNOROOT/examples" "$ctx/gnoroot/"
@@ -171,7 +202,7 @@ COPY gnoland-${VERSION} /usr/bin/gnoland
 COPY gnoroot/ /gnoroot/
 ENTRYPOINT ["/usr/bin/gnoland"]
 EOF
-	for v in "$OLD" "$NEW"; do
+	for v in "$OLD" "$NEW" "$P1" "$P2" "$P3"; do
 		cp "$BIN/gnoland-$v" "$ctx/"
 		docker build -q --platform linux/amd64 --build-arg "VERSION=$v" -t "$IMAGE:$v" "$ctx" >/dev/null
 		docker push -q "$IMAGE:$v" >/dev/null
@@ -339,7 +370,7 @@ sup_start() {
 	"$SUPERVISOR" run --ledger "$RUN/upgrades.json" --genesis "$GENESIS" \
 		--data-dir "$SUP_DIR" --cache-dir "$RUN/cache" --registry "$REG" \
 		--release-policy "$CA/policy.json" --poll-interval 1s --halt-confirm-after 10s \
-		"${SUP_ARGS[@]}" -- --chainid "$CHAIN_ID" --skip-genesis-sig-verification --log-level info \
+		"${VC_ARGS[@]}" "${SUP_ARGS[@]}" -- --chainid "$CHAIN_ID" --skip-genesis-sig-verification --log-level info \
 		>>"$SUPLOG" 2>&1 &
 	SUP_PID=$!
 	echo "$SUP_PID" >"$RUN/supervisor.pid"
@@ -979,9 +1010,162 @@ scenario_Q() {
 	pass "restore refused while the halt at $H is pending; db untouched; secrets unchanged"
 }
 
+# ---------------------------------------------------------------- rolling patches (R..U)
+# The shortest timings the supervisor takes: a fetch a minute, no delay, a
+# window all day. A, the only validator, waits for no sentry.
+PATCH_ARGS=(--role validator --auto-patch --patch-ledger-url "http://127.0.0.1:$LEDGER_PORT/upgrades.json"
+	--patch-check-interval 1m --patch-delay 0 --patch-window 00:00-00:00)
+
+ledger_server_start() {
+	port_free "$LEDGER_PORT" || die "port $LEDGER_PORT busy"
+	mkdir -p "$LEDGER_WWW"
+	python3 -I -m http.server --bind 127.0.0.1 --directory "$LEDGER_WWW" "$LEDGER_PORT" >>"$LOGS/ledgerserver.log" 2>&1 &
+	echo $! >"$RUN/ledgerserver.pid"
+	for _ in $(seq 50); do port_free "$LEDGER_PORT" || return 0; sleep 0.1; done
+	die "the ledger server does not listen"
+}
+
+# serve_ledger [VERSION...]: the ledger the server serves: write_ledger's
+# genesis entry (its digest replaced by GENESIS_DIGEST when set), then one
+# rolling entry per VERSION, at the digest the registry serves for it.
+serve_ledger() {
+	local args=() v
+	for v in "$@"; do args+=(--rolling "$v@$(digest_of "$v")"); done
+	"$TOOLS/testsign" ledger --out "$LEDGER_WWW/upgrades.json.tmp" --genesis "$GENESIS" --chain-id "$CHAIN_ID" \
+		--version "$OLD" --image-digest "${GENESIS_DIGEST:-$(digest_of "$OLD")}" --binary "$BIN/gnoland-$OLD" \
+		"${args[@]}" >/dev/null
+	# A rename: a fetch never reads half a ledger.
+	mv "$LEDGER_WWW/upgrades.json.tmp" "$LEDGER_WWW/upgrades.json"
+	log "ledger served: $OLD@${GENESIS_DIGEST:-$(digest_of "$OLD")}${*:+, then rolling $*}"
+}
+
+# patch_up: a fresh chain, A stopped, the ledger server up (serving nothing yet).
+patch_up() {
+	chain_up
+	H0=$(height)
+	stop_native
+	write_ledger
+	ledger_server_start
+}
+
+# patch_sup VERSION: A under the supervisor with --auto-patch, running VERSION.
+patch_sup() {
+	SUP_ARGS=("${PATCH_ARGS[@]}")
+	sup_start
+	wait_height $((H0 + 2)) 120 || fail "node A does not run under the supervisor"
+	[ "$(node_version)" = "$1" ] || fail "node A runs $(node_version), not $1"
+}
+
+alert_line() { grep -E "alert=$1" "$SUPLOG" | head -1 | sed -E 's/^time=[^ ]+ //' | cut -c1-400; }
+
+no_patch_restart_for() { # no_patch_restart_for SECONDS VERSION: A keeps running VERSION
+	local i
+	for ((i = 0; i < $1; i++)); do
+		grep -qE 'alert=patch-applying' "$SUPLOG" && fail "the supervisor restarted A on a patch"
+		sleep 1
+	done
+	kill -0 "$SUP_PID" 2>/dev/null || fail "the supervisor exited"
+	[ "$(node_version)" = "$2" ] || fail "node A runs $(node_version), not $2"
+}
+
+scenario_R() {
+	sign "$P1" --replace
+	patch_up
+	serve_ledger "$P1"
+	patch_sup "$OLD"
+	local a n prev=0
+	for a in patch-available patch-ready patch-applying patch-applied; do
+		wait_log "alert=$a " 240 || fail "no $a"
+		n=$(grep -nE "alert=$a " "$SUPLOG" | head -1 | cut -d: -f1)
+		[ "$n" -gt "$prev" ] || fail "$a came before the step it follows"
+		prev=$n
+		alert_line "$a " >&2
+	done
+	[ "$(node_version)" = "$P1" ] || fail "build_version is $(node_version), not $P1"
+	local h
+	h=$(height)
+	wait_height $((h + 3)) 60 || fail "A does not commit on $P1"
+	[ -f "$A_DIR/gnosupervisor.ledger.json" ] || fail "no stored ledger"
+	state | jq -e --arg v "$P1" '.patch.last_fetch_result == "accepted" and ([.. | strings] | any(contains($v)))' >/dev/null ||
+		{ state >&2; fail "the state file does not record $P1"; }
+	pass "patch $P1 applied from $OLD: available, ready, applying, applied; build_version $P1 at height $(height)"
+}
+
+scenario_S() {
+	sign "$P1" --replace
+	sign "$P3" --identity-subject "$WRONG_SUBJECT" --replace
+	patch_up
+	serve_ledger "$P1" "$P3"
+	patch_sup "$OLD"
+	wait_log "alert=patch-refused version=$P3 " 240 || fail "no patch-refused for $P3"
+	alert_line "patch-refused " >&2
+	alert_line "patch-refused " | grep -q 'reason=prepare' || fail "$P3 refused for another reason"
+	# Past the next fetch: the refusal holds, nothing restarts A.
+	no_patch_restart_for 75 "$OLD"
+	grep -qE 'alert=patch-ready' "$SUPLOG" && fail "a patch became ready"
+	pass "wrongly signed $P3 refused (prepare), A stays on $OLD"
+}
+
+scenario_T() {
+	sign "$P2" --replace
+	sign "$P1" --replace
+	patch_up
+	# A, stopped, is recorded as running P2 from its next block.
+	"$SUPERVISOR" init --ledger "$RUN/upgrades.json" --genesis "$GENESIS" --data-dir "$A_DIR" \
+		--cache-dir "$RUN/cache" --registry "$REG" --release-policy "$CA/policy.json" "${VC_ARGS[@]}" \
+		--version "$P2@$(digest_of "$P2")" >"$LOGS/init.log" 2>&1 || { cat "$LOGS/init.log" >&2; die "gnosupervisor init refused $P2"; }
+	tail -1 "$LOGS/init.log" >&2
+	serve_ledger "$P1"
+	patch_sup "$P2"
+	# A runs the range init recorded, which the ledger does not know: the
+	# rolling patch of OLD's range is no candidate for it (the downgrade
+	# refusal, for an init at a halt the ledger records, is a unit test).
+	local i
+	for ((i = 0; i < 150; i++)); do
+		[ "$(grep -c 'GET /upgrades.json' "$LOGS/ledgerserver.log")" -ge 2 ] && break
+		sleep 1
+	done
+	[ "$i" -lt 150 ] || fail "the supervisor did not fetch the ledger twice"
+	no_patch_restart_for 3 "$P2"
+	state | jq -e '.patch.last_fetch_result == "accepted" and .patch.state == "none"' >/dev/null ||
+		{ state >&2; fail "the ledger was not accepted, or a patch is tracked"; }
+	grep -qE 'alert=patch-(available|refused|ready)' "$SUPLOG" && fail "$P1 was taken as a candidate below $P2"
+	log "two fetches with rolling $P1 accepted: no candidate, A on $P2"
+	# OLD's digest changed: a known fact of the history.
+	GENESIS_DIGEST=$(digest_of "$P3") serve_ledger "$P1"
+	wait_log 'alert=patch-source-refused ' 150 || fail "no patch-source-refused"
+	alert_line "patch-source-refused " >&2
+	alert_line "patch-source-refused " | grep -q 'reason=history' || fail "the ledger was refused for another reason"
+	local h
+	h=$(height)
+	no_patch_restart_for 5 "$P2"
+	wait_height $((h + 3)) 60 || fail "A does not commit after the refusal"
+	state | jq -e '.patch.last_fetch_result | startswith("refused")' >/dev/null || { state >&2; fail "last fetch not recorded as refused"; }
+	pass "$P1 no candidate below $P2 (init range), no restart; changed $OLD digest refused (history), A on $P2, supervisor running"
+}
+
+scenario_U() {
+	sign "$NEW" --replace
+	sign "$P1" --replace
+	patch_up
+	serve_ledger
+	patch_sup "$OLD"
+	# Far enough above the tip for a fetch and the preparation to come first.
+	H=$(($(height) + 300))
+	echo "$H" >"$RUN/halt_height"
+	propose_halt "$H" "$NEW"
+	wait_log 'alert=halt-scheduled' 120 || fail "no halt-scheduled"
+	serve_ledger "$P1"
+	wait_log 'alert=patch-deferred .*reason=halt-scheduled' 200 || fail "no patch-deferred halt-scheduled"
+	alert_line "patch-deferred " >&2
+	no_patch_restart_for 30 "$OLD"
+	[ "$(height)" -lt "$H" ] || fail "the chain reached H=$H before the check"
+	pass "$P1 deferred (halt-scheduled) with the halt at $H pending, no restart, A on $OLD at $(height)"
+}
+
 cmd_run() {
 	SCENARIO=${1:-}
-	case "$SCENARIO" in [A-Q]) ;; *) die "scenario: one of A..Q" ;; esac
+	case "$SCENARIO" in [A-U]) ;; *) die "scenario: one of A..U" ;; esac
 	need_gnoroot
 	local t0=$SECONDS
 	"scenario_$SCENARIO"
@@ -1002,6 +1186,7 @@ cmd_down() {
 	stop_pid killer "$KILLER"
 	stop_pid proxy "$PROXY_CMD"
 	stop_pid snapserver "$SNAP_CMD"
+	stop_pid ledgerserver "$LEDGER_CMD"
 	rm -f "$FREEZE" "$SNAP_SLOW"
 	# A gnoland the supervisor started and left behind (it should not).
 	local d p
@@ -1014,8 +1199,8 @@ cmd_down() {
 
 cmd_rm_registry() {
 	docker rm -f "$REGISTRY_NAME" >/dev/null 2>&1 || true
-	docker rmi "$IMAGE:$OLD" "$IMAGE:$NEW" >/dev/null 2>&1 || true
-	log "removed $REGISTRY_NAME and $IMAGE:{$OLD,$NEW}"
+	docker rmi "$IMAGE:$OLD" "$IMAGE:$NEW" "$IMAGE:$P1" "$IMAGE:$P2" "$IMAGE:$P3" >/dev/null 2>&1 || true
+	log "removed $REGISTRY_NAME and $IMAGE:{$OLD,$NEW,$P1,$P2,$P3}"
 }
 
 case "${1:-}" in
