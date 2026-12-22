@@ -497,9 +497,10 @@ func Run(ctx context.Context, c Config) error {
 			// the ledger, read while the halt state was unknown; restarting
 			// this release could then run the next release's blocks. The
 			// refusal is written to the data directory, so that a restarted
-			// supervisor (by hand, or by systemd) refuses too. A patch being
-			// applied is the exception when the params put no halt there: it
-			// crashed, and counts toward its rollback.
+			// supervisor (by hand, or by systemd) refuses too. A patch on trial
+			// (restarted on less than an hour ago) is the exception when the
+			// params put no halt there: it crashed, and counts toward its
+			// rollback.
 			if err := writeHaltMarker(c.DataDir, after); err != nil {
 				return err
 			}
@@ -512,10 +513,10 @@ func Run(ctx context.Context, c Config) error {
 			failures, probed = 0, 0
 			continue
 		}
-		if after > height && !l.applyingPatch(leg) {
-			// It made progress before failing. Not for a patch being applied:
-			// one that commits a block before each exit would otherwise never
-			// be rolled back.
+		if after > height && !l.patchOnTrial(leg) {
+			// It made progress before failing. Not for a patch on trial: one
+			// that commits blocks before each exit would otherwise never be
+			// rolled back.
 			failures = 0
 		}
 		failures++

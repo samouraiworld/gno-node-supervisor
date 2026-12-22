@@ -939,9 +939,6 @@ func rolledBackAfterPanics(t *testing.T, chain fakeChain) {
 	t.Helper()
 	chain.CrashVersion, chain.CrashCode = "v1.2.1", 2
 	h, _, al := newApplyHarness(t, chain)
-	// A patch-applied, between two runs that commit a block each, would end
-	// the apply before the rollback.
-	h.cfg.NodeVersion = nil
 	require.NoError(t, h.runUntil(t, func() bool {
 		b, _ := os.ReadFile(filepath.Join(h.dataDir, "runs.log"))
 		runs := strings.Split(strings.TrimSpace(string(b)), "\n")
@@ -951,7 +948,6 @@ func rolledBackAfterPanics(t *testing.T, chain fakeChain) {
 	assert.Equal(t, h.cfg.MaxRestarts+1, countStarts(runs, "v1.2.1"), "%v", runs)
 	require.Len(t, al.named("patch-failed"), 1)
 	assert.Contains(t, al.named("patch-failed")[0].Detail, "exit_code=2")
-	assert.Empty(t, al.named("patch-applied"))
 	st := h.state(t)
 	assert.Nil(t, st.Stopped, "no stop")
 	assert.Equal(t, []string{"v1.2.1"}, st.Patch.Refused)
@@ -975,7 +971,53 @@ func TestPatchPanicAfterBlocksRollsBack(t *testing.T) {
 	rolledBackAfterPanics(t, chain)
 }
 
-// While a patch is applied, its code 2 is a halt only when the chain's halt
+// patch-applied does not end the patch's trial: a patch confirmed, that
+// then panics after more blocks within the hour of its restart, is rolled
+// back all the same.
+func TestPatchPanicAfterConfirmationRollsBack(t *testing.T) {
+	chain := patchChain()
+	chain.CrashVersion, chain.CrashCode, chain.CrashBlocks = "v1.2.1", 2, 30
+	h, _, al := newApplyHarness(t, chain)
+	require.NoError(t, h.runUntil(t, func() bool {
+		b, _ := os.ReadFile(filepath.Join(h.dataDir, "runs.log"))
+		runs := strings.Split(strings.TrimSpace(string(b)), "\n")
+		return al.sent("patch-failed")() && strings.HasPrefix(runs[len(runs)-1], "start v1.2.0 ")
+	}))
+	names := al.names()
+	applied, failed := slices.Index(names, "patch-applied"), slices.Index(names, "patch-failed")
+	require.GreaterOrEqual(t, applied, 0, "confirmed first: %v", names)
+	assert.Less(t, applied, failed, "%v", names)
+	runs := h.runs(t)
+	assert.Equal(t, h.cfg.MaxRestarts+1, countStarts(runs, "v1.2.1"), "%v", runs)
+	assert.Contains(t, al.named("patch-failed")[0].Detail, "exit_code=2")
+	st := h.state(t)
+	assert.Nil(t, st.Stopped, "no stop")
+	assert.Equal(t, []string{"v1.2.1"}, st.Patch.Refused)
+	assert.NoFileExists(t, filepath.Join(h.dataDir, HaltMarkerFile))
+}
+
+// An hour after its restart the patch is an ordinary release: its panic
+// after blocks is a halt the ledger does not record, as before.
+func TestPatchPanicAfterTheHourStops(t *testing.T) {
+	chain := patchChain()
+	chain.CrashVersion, chain.CrashCode, chain.CrashBlocks = "v1.2.1", 2, 1
+	h, _, al := newApplyHarness(t, chain)
+	require.NoError(t, SaveStoredLedger(h.dataDir, patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling})))
+	applied := patchNow.Add(-patchApplyBound - time.Minute)
+	st := &State{Patch: &PatchState{Version: "v1.2.1", Digest: patchDigest, RangeVersion: "v1.2.0", From: "v1.2.0",
+		SeenAt: applied.Add(-time.Hour), Ready: true, ApplyHeight: 80, AppliedAt: applied, LastRestart: applied}}
+	require.NoError(t, st.Save(h.dataDir))
+
+	err := h.runUntil(t, func() bool { return false })
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "which the ledger does not record as a halt")
+	assert.FileExists(t, filepath.Join(h.dataDir, HaltMarkerFile))
+	assert.Empty(t, al.named("patch-failed"))
+	assert.Equal(t, 1, countStarts(h.runs(t), "v1.2.1"))
+	assert.Empty(t, h.state(t).Patch.Refused)
+}
+
+// For a patch on trial, its code 2 is a halt only when the chain's halt
 // params put one at the height it stopped at. Params that cannot be read now
 // (the node is gone) are taken from the last read while it ran; with none,
 // the exit is a halt, as before.
@@ -988,7 +1030,7 @@ func TestPatchPanicUnlessTheParamsHaltThere(t *testing.T) {
 		g.params = params
 		g.pmu.Unlock()
 	}
-	assert.False(t, g.l.patchPanicked(ctx, leg, 90), "no patch being applied")
+	assert.False(t, g.l.patchPanicked(ctx, leg, 90), "no patch on trial")
 
 	require.NoError(t, g.l.update(func(st *State) bool {
 		st.Patch = &PatchState{Version: "v1.2.1", Digest: patchDigest, RangeVersion: "v1.2.0", From: "v1.2.0",
@@ -998,6 +1040,11 @@ func TestPatchPanicUnlessTheParamsHaltThere(t *testing.T) {
 	assert.True(t, g.l.patchPanicked(ctx, leg, 90), "the params show the old halt only")
 	assert.False(t, g.l.patchPanicked(ctx, Leg{Version: "v1.2.0", Range: leg.Range}, 90), "not the patch")
 	assert.False(t, g.l.patchPanicked(ctx, Leg{Version: "v1.2.1", Range: upgrades.Range{From: 31, To: 60}}, 50), "not the last range")
+	require.NoError(t, g.l.update(func(st *State) bool { st.Patch.Applying = false; return true }))
+	assert.True(t, g.l.patchPanicked(ctx, leg, 90), "confirmed, still on trial")
+	g.clock.add(patchApplyBound)
+	assert.False(t, g.l.patchPanicked(ctx, leg, 90), "an hour after its restart")
+	g.clock.add(-patchApplyBound)
 	set(HaltParams{Height: 90, Floor: "v1.3.0"})
 	assert.False(t, g.l.patchPanicked(ctx, leg, 90), "a halt at that height")
 	set(HaltParams{Height: 90})

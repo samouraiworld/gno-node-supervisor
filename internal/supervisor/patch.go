@@ -876,20 +876,32 @@ func (l *live) applyPatch(ledger *upgrades.Ledger, height int64) error {
 	return nil
 }
 
-// applyingPatch reports whether leg is the patch being applied: restarted
-// on it, not confirmed yet, less than patchApplyBound ago.
-func (l *live) applyingPatch(leg Leg) bool {
-	if !leg.Last() || !l.patchApplying() {
+// onTrial reports whether p, the state's patch record, is a patch to
+// version the node was restarted on less than patchApplyBound before now,
+// and not refused since. patch-applied does not end the trial: a patch that
+// fails after a minute is as likely bad as one that fails at once, and the
+// release before it serves the same blocks.
+func onTrial(p *PatchState, version string, now time.Time) bool {
+	return p != nil && p.Version == version && !p.AppliedAt.IsZero() &&
+		now.Sub(p.AppliedAt) < patchApplyBound && !slices.Contains(p.Refused, version)
+}
+
+// patchOnTrial reports whether leg is a patch on trial (see onTrial): its
+// exits count toward its rollback.
+func (l *live) patchOnTrial(leg Leg) bool {
+	if !leg.Last() {
 		return false
 	}
+	// Clears a restart left unconfirmed past the bound, and logs it.
+	l.patchApplying()
+	now := l.c.patchClock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	p := l.st.Patch
-	return p != nil && p.Applying && p.Version == leg.Version
+	return onTrial(l.st.Patch, leg.Version, now)
 }
 
 // patchPanicked reports whether code 2 from leg, after it committed block
-// after, is a crash of the patch being applied rather than a halt the ledger
+// after, is a crash of a patch on trial rather than a halt the ledger
 // does not record: the chain's halt params put no halt, nor a pause, at
 // after. Code 2 is any Go panic, the likeliest failure of a bad binary, and
 // the rollback must reach it. The release before the patch serves the same
@@ -898,7 +910,7 @@ func (l *live) applyingPatch(leg Leg) bool {
 // from the last read while it ran; with neither, the exit is a halt, as for
 // any release.
 func (l *live) patchPanicked(ctx context.Context, leg Leg, after int64) bool {
-	if !l.applyingPatch(leg) {
+	if !l.patchOnTrial(leg) {
 		return false
 	}
 	l.mu.Lock()
@@ -920,18 +932,19 @@ func (l *live) patchPanicked(ctx context.Context, leg Leg, after int64) bool {
 	return p.Height != after
 }
 
-// rollBackPatch handles leg, the patch being applied, exiting too often or
+// rollBackPatch handles leg, a patch on trial, exiting too often or
 // failing its preparation (why says how: its last exit code, or the error):
 // it is refused for this node, and the plan runs the release before it
 // again, the stored ledger unchanged. It reports whether it did.
 func (l *live) rollBackPatch(leg Leg, why ...any) (bool, error) {
-	if !l.patchApplying() {
+	if !l.patchOnTrial(leg) {
 		return false, nil
 	}
+	now := l.c.patchClock()
 	var p PatchState
 	rolled := false
 	if err := l.update(func(st *State) bool {
-		if st.Patch == nil || !st.Patch.Applying || st.Patch.Version != leg.Version {
+		if !onTrial(st.Patch, leg.Version, now) {
 			return false
 		}
 		if !slices.Contains(st.Patch.Refused, leg.Version) {
