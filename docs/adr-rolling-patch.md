@@ -20,7 +20,10 @@ removed again; "supervisors that installed it keep it until their operator acts"
 
 ## Decision
 
-Off by default: `--auto-patch`. Everything below applies only with it.
+Off by default: `--auto-patch`. The fetch, the gate and the restart below apply only with it.
+Two parts apply to every node: a stored ledger (below) is used at every start, with or without
+`--auto-patch`; and a node past a live switch the state file records runs the last rolling patch
+its ledger lists for that range, when it is above the switch's release.
 
 ### 1. Source: the ledger on `chain/mainnet`, checked against the registry
 
@@ -36,9 +39,11 @@ Off by default: `--auto-patch`. Everything below applies only with it.
   running, and `patch-source-refused` names the reason:
   - it parses and passes gno's own `upgrades.Validate`;
   - same `chain_id` and `genesis_sha256` as `--ledger` (and so as the genesis file);
-  - it extends what the supervisor already trusts: every complete entry of `--ledger` and of the
-    last accepted fetch is in it, unchanged and in the same place. Only entries still pending
-    their build (no digest), and new entries at the end, may differ;
+  - it extends what the supervisor already trusts: every entry of `--ledger` and of the last
+    accepted fetch is in it, in the same place, compared field by field. A fact still null may be
+    filled in later, even on a complete entry (a halt time, a proposal, a digest); a non-null
+    value never changes nor becomes null. Only the last entry may still be pending (changed or
+    dropped); new entries may follow it;
   - every coordinated upgrade it adds after `--ledger` agrees with the switch the state file
     records (height, version, digest). A disagreement is refused, never a stop: a remote file
     must not be able to stop a node.
