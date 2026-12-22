@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gnolang/gno/gno.land/pkg/upgrades"
 	"golang.org/x/mod/semver"
@@ -267,7 +268,7 @@ func (w *patchWatch) tick(ctx context.Context) bool {
 	}
 	now := w.now()
 	if err != nil {
-		w.fetched(now, false, "unreachable: "+err.Error())
+		w.fetched(now, false, "unreachable: "+reportedErr(err))
 		return true
 	}
 	v := w.l.patchView()
@@ -276,10 +277,10 @@ func (w *patchWatch) tick(ctx context.Context) bool {
 	}
 	accepted, err := AcceptLedger(c.Plan.Ledger(), data, v.switches)
 	if err != nil {
-		w.fetched(now, false, "refused: "+err.Error())
+		w.fetched(now, false, "refused: "+reportedErr(err))
 		category := refusalCategory(err)
 		if w.rep.due("source-refused " + category) {
-			c.alert("patch-source-refused", "url", c.Patch.URL, "reason", category, "err", err.Error(),
+			c.alert("patch-source-refused", "url", RedactPatchURL(c.Patch.URL), "reason", category, "err", reportedErr(err),
 				"note", "the node keeps running on the ledger it trusts")
 		}
 		return true
@@ -293,6 +294,31 @@ func (w *patchWatch) tick(ctx context.Context) bool {
 		w.gate(ctx, now, accepted, *p)
 	}
 	return true
+}
+
+// maxReportedErr bounds the error text a fetch leaves in the state file,
+// the logs, the alerts and status.
+const maxReportedErr = 512
+
+// reportedErr is err as a fetch reports it: on one line, at most
+// maxReportedErr bytes. A ledger's validation error quotes the remote
+// file's fields, each several times, so the 1 MiB body bound does not bound
+// it, and the state file is rewritten at every update.
+func reportedErr(err error) string {
+	msg := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, err.Error())
+	if len(msg) <= maxReportedErr {
+		return msg
+	}
+	cut := maxReportedErr
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return fmt.Sprintf("%s... (%d bytes in all)", msg[:cut], len(msg))
 }
 
 // refusalCategory names what AcceptLedger refused a ledger for, in words
@@ -318,10 +344,11 @@ func refusalCategory(err error) string {
 // ledger) for patchUnreachableAfter, the source is reported.
 func (w *patchWatch) fetched(now time.Time, ok bool, result string) {
 	c := w.c
+	shown := RedactPatchURL(c.Patch.URL)
 	var src PatchSource
 	if err := w.l.update(func(st *State) bool {
-		if st.Source == nil || st.Source.URL != c.Patch.URL {
-			st.Source = &PatchSource{URL: c.Patch.URL}
+		if st.Source == nil || st.Source.URL != shown {
+			st.Source = &PatchSource{URL: shown}
 		}
 		st.Source.LastTry, st.Source.LastResult = now.UTC(), result
 		if ok {
@@ -341,13 +368,13 @@ func (w *patchWatch) fetched(now time.Time, ok bool, result string) {
 		w.rep.clear("unreachable")
 		return
 	}
-	c.Log.Warn("auto-patch: ledger not accepted", "url", c.Patch.URL, "result", result)
+	c.Log.Warn("auto-patch: ledger not accepted", "url", shown, "result", result)
 	since, lastOK := src.LastOK, src.LastOK.Format(time.RFC3339)
 	if since.IsZero() {
 		since, lastOK = w.start, "never"
 	}
 	if now.Sub(since) > patchUnreachableAfter && w.rep.due("unreachable") {
-		c.alert("patch-source-unreachable", "url", c.Patch.URL, "last_ok", lastOK, "last_result", result)
+		c.alert("patch-source-unreachable", "url", shown, "last_ok", lastOK, "last_result", result)
 	}
 }
 

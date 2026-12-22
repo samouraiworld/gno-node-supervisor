@@ -683,6 +683,64 @@ func TestWatchPatchSourceUnreachable(t *testing.T) {
 	assert.True(t, st.source.LastOK.IsZero())
 }
 
+// A token in the ledger URL's query reaches no alert, log line, state file
+// or status: they all show the URL without it.
+func TestWatchPatchURLQueryRedacted(t *testing.T) {
+	const secret = "s3cret"
+	g := newGateHarness(t)
+	notFound := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(notFound.Close)
+	other := patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling})
+	other.ChainID = "other-1"
+	g.ls.set(t, other)
+	for _, u := range []string{
+		"http://127.0.0.1:1/upgrades.json?token=" + secret,                // unreachable
+		notFound.URL + "/upgrades.json?token=" + secret,                   // a status error
+		g.l.c.Patch.URL + "/upgrades.json?token=" + secret + "#" + secret, // refused
+	} {
+		g.l.c.Patch.URL = u
+		g.w = newPatchWatch(g.l)
+		g.clock.add(25 * time.Hour)
+		g.w.tick(g.l.ctx)
+		g.w.tick(g.l.ctx)
+	}
+	require.NotEmpty(t, g.al.named("patch-source-unreachable"))
+	require.NotEmpty(t, g.al.named("patch-source-refused"))
+	g.al.mu.Lock()
+	for _, e := range g.al.events {
+		assert.NotContains(t, e.Detail, secret, e.Event)
+	}
+	g.al.mu.Unlock()
+	assert.Contains(t, g.logs.String(), "status 404")
+	assert.NotContains(t, g.logs.String(), secret)
+	b, err := os.ReadFile(filepath.Join(g.l.c.DataDir, StateFile))
+	require.NoError(t, err)
+	assert.NotContains(t, string(b), secret)
+	assert.Contains(t, g.l.patchView().source.URL, "/upgrades.json?xxxxx")
+}
+
+// A hostile ledger's validation error quotes its fields, several times
+// each: what the state file, the logs and the alert keep of it is bounded,
+// on one line.
+func TestWatchPatchRefusalErrorBounded(t *testing.T) {
+	g := newGateHarness(t)
+	hostile := patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling})
+	hostile.Upgrades[4].Version = "v1.2.1\n" + strings.Repeat("A", 200_000)
+	g.ls.set(t, hostile)
+	g.w.tick(g.l.ctx)
+
+	refused := g.al.named("patch-source-refused")
+	require.Len(t, refused, 1)
+	assert.Contains(t, refused[0].Detail, "reason=invalid")
+	assert.Less(t, len(refused[0].Detail), 2*maxReportedErr)
+	assert.NotContains(t, refused[0].Detail, "\n")
+	result := g.l.patchView().source.LastResult
+	assert.True(t, strings.HasPrefix(result, "refused: ledger is invalid"), result)
+	assert.LessOrEqual(t, len(result), maxReportedErr+len("refused: ")+64)
+	assert.NotContains(t, result, "\n")
+	assert.Less(t, len(g.logs.String()), 8*maxReportedErr)
+}
+
 // Between fetches the gate is asked every minute while a prepared patch
 // waits: it goes when the window opens, with no new fetch. The delay and
 // the window are logged, not alerted.

@@ -226,6 +226,27 @@ func TestValidPatchURL(t *testing.T) {
 	for _, bad := range []string{"http://example.com", "file:///x", "http://localhost/u.json", "https://", "ftp://x", "::"} {
 		assert.Error(t, ValidPatchURL(bad), bad)
 	}
+	assert.NoError(t, ValidPatchURL("https://x/u.json?token=s3cret"), "a query is kept, and redacted when shown")
+	// Credentials would be quoted in alerts and logs: refused, and not
+	// quoted in the error either.
+	for _, bad := range []string{"https://me:s3cret@x/u.json", "https://s3cret@x/u.json", "http://me:s3cret@127.0.0.1/u.json"} {
+		err := ValidPatchURL(bad)
+		require.Error(t, err, bad)
+		assert.NotContains(t, err.Error(), "s3cret")
+	}
+	assert.NotContains(t, ValidPatchURL("http://example.com/u.json?token=s3cret").Error(), "s3cret")
+}
+
+func TestRedactPatchURL(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://x/u.json":                    "https://x/u.json",
+		"https://x/u.json?token=s3cret#frag":  "https://x/u.json?xxxxx",
+		"https://me:s3cret@x:8443/u.json?a=b": "https://x:8443/u.json?xxxxx",
+		"http://127.0.0.1:8080/u.json":        "http://127.0.0.1:8080/u.json",
+		"::not a url?token=s3cret":            "(unparseable URL)",
+	} {
+		assert.Equal(t, want, RedactPatchURL(raw), raw)
+	}
 }
 
 func TestDefaultPatchURL(t *testing.T) {
@@ -249,11 +270,20 @@ func TestNewPatchClient(t *testing.T) {
 	var tlsTarget, plainTarget, localhostTarget string
 	remoteTarget := "http://example.com/u.json"
 
+	var tlsSameHost, tlsOtherPort, tlsOtherHost string
 	tlsMux := http.NewServeMux()
 	tlsMux.HandleFunc("/ok", okHandler)
 	tlsMux.HandleFunc("/to-http", redirect(&plainTarget))
+	tlsMux.HandleFunc("/same-host", redirect(&tlsSameHost))
+	tlsMux.HandleFunc("/to-other-port", redirect(&tlsOtherPort))
+	tlsMux.HandleFunc("/to-other-host", redirect(&tlsOtherHost))
 	tlsSrv := httptest.NewTLSServer(tlsMux)
 	defer tlsSrv.Close()
+	tlsSrv2 := httptest.NewTLSServer(http.HandlerFunc(okHandler))
+	defer tlsSrv2.Close()
+	tlsSameHost = tlsSrv.URL + "/ok"
+	tlsOtherPort = tlsSrv2.URL + "/ok"
+	tlsOtherHost = strings.Replace(tlsSrv.URL, "127.0.0.1", "localhost", 1) + "/ok"
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ok", okHandler)
@@ -281,8 +311,19 @@ func TestNewPatchClient(t *testing.T) {
 		return err
 	}
 	assert.NoError(t, get(srv.URL+"/same-host"), "http on the same loopback host")
-	assert.NoError(t, get(srv.URL+"/to-https"), "to https")
-	err := get(tlsSrv.URL + "/to-http")
+	// A redirect stays on the scheme and the host it starts from: another
+	// service, even on the same machine, is not the ledger's source.
+	err := get(srv.URL + "/to-https")
+	require.Error(t, err, "http to https on another port")
+	assert.Contains(t, err.Error(), "redirect")
+	assert.NoError(t, get(tlsSrv.URL+"/same-host"), "https on the same host")
+	err = get(tlsSrv.URL + "/to-other-port")
+	require.Error(t, err, "https to another port")
+	assert.Contains(t, err.Error(), "redirect")
+	err = get(tlsSrv.URL + "/to-other-host")
+	require.Error(t, err, "https to another host")
+	assert.Contains(t, err.Error(), "redirect")
+	err = get(tlsSrv.URL + "/to-http")
 	require.Error(t, err, "https to http")
 	assert.Contains(t, err.Error(), "redirect")
 	err = get(srv.URL + "/to-localhost")

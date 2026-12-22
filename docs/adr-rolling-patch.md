@@ -32,6 +32,8 @@ its ledger lists for that range, when it is above the switch's release.
   (`<folder>` from the chain id: `mainnet.gno.land` for `gnoland-1`, `onyx.gno.land` for
   `onyx-1`; another chain needs `--patch-ledger-url`). `chain/mainnet` is never rebased and holds
   both ledgers. Every `--patch-check-interval` (1 h, with jitter), 30 s timeout, at most 1 MiB.
+  A redirect stays on the scheme, host and port the fetch started from. The URL may carry no
+  credentials; a query is shown as `xxxxx` wherever the URL is reported.
 - Registry tags are not a signal: gno publishes a release before its switch day (a pre-release on
   GitHub), so a new tag does not mean "switch now". The registry is used only as a check: the
   entry's tag must resolve to the entry's digest.

@@ -8,9 +8,10 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/url"
+	neturl "net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gnolang/gno/gno.land/pkg/upgrades"
@@ -146,32 +147,60 @@ func keeps[T comparable](want, got *T) bool {
 // fetchLedger reads the ledger at url. The caller's client sets the
 // timeout and the redirect rule (NewPatchClient).
 func fetchLedger(ctx context.Context, client *http.Client, url string) ([]byte, error) {
+	shown := RedactPatchURL(url)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("fetch %s: the URL does not parse", shown)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		// The error quotes the URL, query included: it is reported.
+		var ue *neturl.Error
+		if errors.As(err, &ue) {
+			ue.URL = shown
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetch %s: status %s", url, resp.Status)
+		return nil, fmt.Errorf("fetch %s: status %s", shown, resp.Status)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxLedgerBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("fetch %s: %w", url, err)
+		return nil, fmt.Errorf("fetch %s: %w", shown, err)
 	}
 	// A truncated ledger could still parse as an older one: refuse it whole.
 	if len(data) > maxLedgerBytes {
-		return nil, fmt.Errorf("fetch %s: the body is larger than 1 MiB", url)
+		return nil, fmt.Errorf("fetch %s: the body is larger than 1 MiB", shown)
 	}
 	return data, nil
 }
 
-// NewPatchClient is the client the ledger is fetched with. A redirect may
-// not leave https; plain http is followed only on the loopback host the
-// request already used, for a devnet.
+// RedactPatchURL is the ledger URL as alerts, logs, the state file and
+// status show it: without credentials, query or fragment. A private mirror
+// may take a token in the query, and those outputs leave the node.
+func RedactPatchURL(raw string) string {
+	u, err := neturl.Parse(raw)
+	if err != nil {
+		return "(unparseable URL)"
+	}
+	return redactURL(u)
+}
+
+func redactURL(u *neturl.URL) string {
+	r := *u
+	r.User, r.Fragment, r.RawFragment = nil, "", ""
+	if r.RawQuery != "" || r.ForceQuery {
+		r.RawQuery, r.ForceQuery = "xxxxx", false
+	}
+	return r.String()
+}
+
+// NewPatchClient is the client the ledger is fetched with. A redirect is
+// followed only on the scheme, host and port the fetch started from: a
+// ledger host, or a redirect on a mirror, could otherwise make the
+// supervisor send requests to any service it reaches, the node's own
+// included. Plain http is followed only on a loopback host, for a devnet.
 func NewPatchClient() *http.Client {
 	return &http.Client{
 		Timeout: patchFetchTimeout,
@@ -179,35 +208,50 @@ func NewPatchClient() *http.Client {
 			if len(via) >= 10 {
 				return errors.New("stopped after 10 redirects")
 			}
-			if req.URL.Scheme == "https" {
+			first, to := via[0].URL, req.URL
+			if to.Scheme == first.Scheme && strings.EqualFold(to.Hostname(), first.Hostname()) &&
+				urlPort(to) == urlPort(first) && (to.Scheme == "https" || (to.Scheme == "http" && isLoopback(to.Hostname()))) {
 				return nil
 			}
-			prev := via[len(via)-1].URL
-			if req.URL.Scheme == "http" && prev.Scheme == "http" &&
-				isLoopback(req.URL.Hostname()) && req.URL.Hostname() == prev.Hostname() {
-				return nil
-			}
-			return fmt.Errorf("refused redirect from %s to %s: it must stay on https", prev.Redacted(), req.URL.Redacted())
+			return fmt.Errorf("refused redirect from %s to %s: it must stay on the scheme and host of %s",
+				redactURL(via[len(via)-1].URL), redactURL(to), redactURL(first))
 		},
 	}
+}
+
+// urlPort is the port u is fetched on, the scheme's default when it has
+// none.
+func urlPort(u *neturl.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
 }
 
 func isLoopback(host string) bool { return host == "127.0.0.1" || host == "::1" }
 
 // ValidPatchURL refuses a ledger URL that is not https, except plain http to
-// the loopback address of a devnet.
+// the loopback address of a devnet, and one with credentials: the URL is
+// shown in alerts and logs. A token in the query is accepted; it is
+// redacted wherever the URL is shown (RedactPatchURL).
 func ValidPatchURL(raw string) error {
-	u, err := url.Parse(raw)
+	u, err := neturl.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("patch ledger URL %q: %w", raw, err)
+		return fmt.Errorf("patch ledger URL %s: does not parse", RedactPatchURL(raw))
 	}
+	shown := redactURL(u)
 	switch {
+	case u.User != nil:
+		return fmt.Errorf("patch ledger URL %s: must not carry credentials, which alerts and logs would show", shown)
 	case u.Scheme == "https" && u.Host != "":
 		return nil
 	case u.Scheme == "http" && isLoopback(u.Hostname()):
 		return nil
 	}
-	return fmt.Errorf("patch ledger URL %q: must be https (plain http only to 127.0.0.1 or [::1])", raw)
+	return fmt.Errorf("patch ledger URL %s: must be https (plain http only to 127.0.0.1 or [::1])", shown)
 }
 
 // DefaultPatchURL is where the ledger of chainID is published, for the

@@ -454,7 +454,7 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		if probe == nil {
 			log.Warn("auto-patch: the node's RPC does not listen on TCP: its sync cannot be read, so no patch is applied")
 		}
-		log.Info("auto-patch", "ledger_url", patch.URL, "check_interval", c.patchInterval, "delay", c.patchDelay,
+		log.Info("auto-patch", "ledger_url", supervisor.RedactPatchURL(patch.URL), "check_interval", c.patchInterval, "delay", c.patchDelay,
 			"window_utc", c.patchWindow, "patch_after", len(followers), "soak", c.patchSoak)
 	} else if ignored := c.ignoredPatchFlags(); len(ignored) > 0 {
 		log.Warn("patch flags given without --auto-patch do nothing: no patch is fetched nor applied", "flags", strings.Join(ignored, " "))
