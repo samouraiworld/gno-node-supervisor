@@ -53,6 +53,7 @@ func newStatusCmd(io commands.IO) *commands.Command {
 			if err != nil {
 				out.PlannedRemovalErr = err.Error()
 			}
+			out.Patch = patchStatusOf(st, cfg.dataDir)
 			b, err := json.MarshalIndent(out, "", "  ")
 			if err != nil {
 				return err
@@ -76,6 +77,58 @@ type status struct {
 	// set (gnosupervisor plan-removal), which is not in the state file.
 	PlannedRemoval    *supervisor.PlannedRemoval `json:"planned_removal,omitempty"`
 	PlannedRemovalErr string                     `json:"planned_removal_err,omitempty"`
+	// Patch shadows the state file's own patch record (embedded above):
+	// the same facts, with the source and the veto beside them.
+	Patch *patchStatus `json:"patch,omitempty"`
+}
+
+// patchStatus is the patch object of gnosupervisor status. status has no
+// --patch-delay, so it shows when the candidate was seen: the time it may be
+// applied is left to the metrics and the alerts.
+type patchStatus struct {
+	Source          string                 `json:"source,omitempty"`
+	LastFetch       time.Time              `json:"last_fetch,omitzero"`
+	LastFetchResult string                 `json:"last_fetch_result,omitempty"`
+	Candidate       string                 `json:"candidate,omitempty"` // version@digest
+	SeenAt          time.Time              `json:"seen_at,omitzero"`
+	State           string                 `json:"state"`
+	Detail          *supervisor.PatchState `json:"detail,omitempty"`
+	Veto            *supervisor.PatchVeto  `json:"veto,omitempty"`
+	VetoErr         string                 `json:"veto_err,omitempty"`
+}
+
+// patchStatusOf returns nil when the node has no patch to show: an older
+// supervisor's state file, or auto-patch never on.
+func patchStatusOf(st *supervisor.State, dataDir string) *patchStatus {
+	veto, vetoErr := supervisor.ReadPatchVeto(dataDir)
+	if st.Patch == nil && st.Source == nil && veto == nil {
+		return nil
+	}
+	ps := &patchStatus{State: "none", Veto: veto}
+	if vetoErr != nil {
+		ps.VetoErr = vetoErr.Error()
+	}
+	if s := st.Source; s != nil {
+		ps.Source, ps.LastFetch, ps.LastFetchResult = s.URL, s.LastTry, s.LastResult
+	}
+	if p := st.Patch; p != nil && p.Version != "" {
+		ps.Detail = p
+		ps.Candidate = p.Version + "@" + p.Digest
+		ps.SeenAt = p.SeenAt
+		switch {
+		case p.Applying:
+			ps.State = "applying"
+		case veto.Vetoes(p.Version):
+			ps.State = "vetoed"
+		case len(p.Refused) > 0 || p.Withdrawn != "":
+			ps.State = "refused"
+		case p.Ready:
+			ps.State = "ready"
+		default:
+			ps.State = "waiting"
+		}
+	}
+	return ps
 }
 
 func statusOf(st *supervisor.State, now time.Time) status {
@@ -145,11 +198,13 @@ switches to the release resolved for the halt (still verified first).`,
 type resumeCfg struct {
 	dataDirCfg
 	dropRestore bool
+	patch       bool
 }
 
 func (c *resumeCfg) RegisterFlags(fs *flag.FlagSet) {
 	c.dataDirCfg.RegisterFlags(fs)
 	fs.BoolVar(&c.dropRestore, "drop-restore", false, "forget a restore in progress, after repairing the node's db by hand")
+	fs.BoolVar(&c.patch, "patch", false, "forget the patches refused or withdrawn, and the stored ledger")
 }
 
 func newResumeCmd(io commands.IO) *commands.Command {
@@ -157,7 +212,7 @@ func newResumeCmd(io commands.IO) *commands.Command {
 	return commands.NewCommand(
 		commands.Metadata{
 			Name:       "resume",
-			ShortUsage: "resume [--data-dir <dir>] [--drop-restore]",
+			ShortUsage: "resume [--data-dir <dir>] [--drop-restore] [--patch]",
 			ShortHelp:  "lift a stop the supervisor recorded (a failed switch, a crash loop, heal-exhausted)",
 			LongHelp: `Lifts a stop only the operator can lift: a failed switch, a crash loop
 (crash-loop), or a heal that spent its restart budget (heal-exhausted). It
@@ -167,10 +222,17 @@ first: this command takes the data directory lock.
 --drop-restore forgets a restore the supervisor could not finish or roll back
 (it resumes one at every start). Use it only after putting the node's db/ and
 WAL back by hand: the supervisor no longer touches them, nor the db.bak-*
-backups.`,
+backups.
+
+--patch clears the patches the supervisor refused or saw withdrawn, and
+deletes the stored ledger (gnosupervisor.ledger.json), so that the next start
+takes the operator's --ledger again. It lifts no stop and needs none.`,
 		},
 		cfg,
 		func(_ context.Context, _ []string) error {
+			if cfg.patch {
+				return resumePatch(cfg, io)
+			}
 			return editState(cfg.dataDir, func(st *supervisor.State) error {
 				exhausted := st.Heal != nil && st.Heal.Exhausted != nil
 				switch {
@@ -207,6 +269,27 @@ backups.`,
 			})
 		},
 	)
+}
+
+// resumePatch is resume --patch. It touches nothing else: no stop is lifted.
+func resumePatch(cfg *resumeCfg, io commands.IO) error {
+	if cfg.dropRestore {
+		return errors.New("--patch and --drop-restore are separate: run them one at a time")
+	}
+	return editState(cfg.dataDir, func(st *supervisor.State) error {
+		if p := st.Patch; p != nil && (len(p.Refused) > 0 || p.Withdrawn != "") {
+			io.Printf("cleared the refused patches (%d) and the withdrawn one (%q)\n", len(p.Refused), p.Withdrawn)
+			p.Refused, p.Withdrawn = nil, ""
+		}
+		err := os.Remove(filepath.Join(cfg.dataDir, supervisor.StoredLedgerFile))
+		switch {
+		case err == nil:
+			io.Printf("deleted the stored ledger %s\n", supervisor.StoredLedgerFile)
+		case !errors.Is(err, os.ErrNotExist):
+			return err
+		}
+		return nil
+	})
 }
 
 type initCfg struct {

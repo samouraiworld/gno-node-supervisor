@@ -44,6 +44,44 @@ type State struct {
 	// LastRestore is how the last restore ended, for gnosupervisor restore
 	// and status.
 	LastRestore *RestoreResult `json:"last_restore,omitempty"`
+	// Patch is the rolling patch the supervisor tracks (see PatchState).
+	Patch *PatchState `json:"patch,omitempty"`
+	// Source is the remote ledger last fetched, for status and the alerts.
+	Source *PatchSource `json:"patch_source,omitempty"`
+}
+
+// PatchState is the rolling patch the supervisor tracks: the candidate
+// release it found in the remote ledger, and how far it got. It is kept
+// here so that the delay and the soak survive a restart of the supervisor.
+type PatchState struct {
+	// Version and Digest name the candidate; RangeVersion is the release
+	// of the ledger range it patches, From the one the node runs.
+	Version      string `json:"version,omitempty"`
+	Digest       string `json:"digest,omitempty"`
+	RangeVersion string `json:"range_version,omitempty"`
+	From         string `json:"from,omitempty"`
+	// SeenAt is when the candidate was first seen: the delay counts from it.
+	SeenAt time.Time `json:"seen_at,omitzero"`
+	// Ready is set once the artifact is in the cache, verified.
+	Ready bool `json:"ready,omitempty"`
+	// Applying is set from the moment the node is stopped for the patch
+	// until it runs the new release; ApplyHeight is the height it stopped at.
+	Applying    bool      `json:"applying,omitempty"`
+	ApplyHeight int64     `json:"apply_height,omitempty"`
+	AppliedAt   time.Time `json:"applied_at,omitzero"`
+	// Refused lists the reasons the candidate was refused; Withdrawn is the
+	// version the remote ledger no longer offers. Both stay until
+	// gnosupervisor resume --patch.
+	Refused   []string `json:"refused,omitempty"`
+	Withdrawn string   `json:"withdrawn,omitempty"`
+}
+
+// PatchSource is the remote ledger and the outcome of the last fetches.
+type PatchSource struct {
+	URL        string    `json:"url"`
+	LastOK     time.Time `json:"last_ok,omitzero"`
+	LastTry    time.Time `json:"last_try,omitzero"`
+	LastResult string    `json:"last_result,omitempty"`
 }
 
 // Restore steps, in order. Before RestoreSwap the node's data is untouched;
@@ -236,6 +274,11 @@ func (st *State) checkVersions() error {
 	if st.Switching != nil {
 		if err := check("switch in progress", *st.Switching, prev); err != nil {
 			return err
+		}
+	}
+	if p := st.Patch; p != nil && p.Version != "" {
+		if v, ok := upgrades.ParseVersion(p.Version); !ok || v != p.Version {
+			return fmt.Errorf("patch: %q is not a release tag", p.Version)
 		}
 	}
 	return nil
