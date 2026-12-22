@@ -293,6 +293,29 @@ func TestWatchPatchWithdrawnAfterApply(t *testing.T) {
 	assert.Equal(t, []string{"start v1.2.1 85"}, h.runs(t))
 }
 
+// A patch this node rolled back that the remote ledger then drops: the
+// alert and the fetch result say the node rolled it back, not that it runs
+// it.
+func TestWatchPatchWithdrawnAfterRollback(t *testing.T) {
+	h, ls, al, _ := newPatchHarness(t, patchChain())
+	require.NoError(t, SaveStoredLedger(h.dataDir, patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling})))
+	st := &State{Patch: &PatchState{Version: "v1.2.1", Digest: patchDigest, RangeVersion: "v1.2.0", From: "v1.2.0",
+		SeenAt: patchNow.Add(-48 * time.Hour), Ready: true, ApplyHeight: 80, AppliedAt: patchNow.Add(-24 * time.Hour),
+		Refused: []string{"v1.2.1"}}}
+	require.NoError(t, st.Save(h.dataDir))
+	ls.set(t, patchLedger(t))
+
+	require.NoError(t, h.runUntil(t, h.startedAnd(func() bool { return ls.hitCount() >= 4 })))
+	require.Len(t, al.named("patch-withdrawn"), 1)
+	detail := al.named("patch-withdrawn")[0].Detail
+	assert.Contains(t, detail, "this node rolled back: the node keeps v1.2.0")
+	assert.NotContains(t, detail, "the node keeps it")
+	got := h.state(t)
+	assert.Equal(t, "v1.2.1", got.Patch.Withdrawn)
+	assert.Contains(t, got.Source.LastResult, "which this node rolled back")
+	assert.Equal(t, []string{"start v1.2.0"}, slices.Compact(trimHeights(h.runs(t))))
+}
+
 func TestWatchPatchSourceRefused(t *testing.T) {
 	h, ls, al, _ := newPatchHarness(t, testChain)
 	other := patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling})
@@ -716,6 +739,26 @@ func TestPatchRecheckOnReceipt(t *testing.T) {
 	assert.Contains(t, why, "not ready")
 }
 
+// A ledger that ends the patch's range with a coordinated upgrade overtakes
+// the patch. A candidate the state still holds (its drop could not be
+// written) is then neither sent between fetches nor applied: the halt is
+// not the operator's.
+func TestPatchOvertakenByAHaltIsNotApplied(t *testing.T) {
+	g := newGateHarness(t)
+	g.ready(t)
+	halted := patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling}, fixtureEntry{version: "v1.3.0", halt: 2000})
+	p, why := g.l.patchRecheck(halted, 1000)
+	assert.Equal(t, "v1.2.1", p.Version)
+	assert.Contains(t, why, "halt")
+
+	g.w.accepted = halted
+	g.w.regate(g.l.ctx)
+	assert.Nil(t, g.sent())
+	g.w.accepted = patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling})
+	g.w.regate(g.l.ctx)
+	assert.NotNil(t, g.sent(), "on the last range it goes")
+}
+
 // The apply tests run the node at the tip of patchChain, a block every
 // 20 ms, with no delay and an all-day window: the gate opens at once.
 
@@ -972,6 +1015,31 @@ func TestPatchPanicUnlessTheParamsHaltThere(t *testing.T) {
 	assert.False(t, g.l.patchPanicked(ctx, leg, 90), "the last read shows a halt there")
 	g.l.setRunning(leg)
 	assert.False(t, g.l.patchPanicked(ctx, leg, 90), "a new run forgets the last read")
+}
+
+// The run loop cannot prepare the patch it just applied (the cached
+// artifact gone, the registry down): the patch is rolled back, as one that
+// keeps exiting, rather than the supervisor stopping. A restarted supervisor
+// would resolve the same patch from the stored ledger.
+func TestPatchPrepareFailureRollsBack(t *testing.T) {
+	h, _, al := newApplyHarness(t, patchChain())
+	h.cfg.Patch.Enabled = false
+	require.NoError(t, SaveStoredLedger(h.dataDir, patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling})))
+	st := &State{Patch: &PatchState{Version: "v1.2.1", Digest: patchDigest, RangeVersion: "v1.2.0", From: "v1.2.0",
+		SeenAt: patchNow.Add(-time.Hour), Ready: true, Applying: true, ApplyHeight: 85, AppliedAt: patchNow, LastRestart: patchNow}}
+	require.NoError(t, st.Save(h.dataDir))
+	h.arts.fail = map[string]error{"v1.2.1": errors.New("registry unreachable")}
+
+	require.NoError(t, h.runUntil(t, h.startedAnd(al.sent("patch-failed"))))
+	require.Len(t, al.named("patch-failed"), 1)
+	e := al.named("patch-failed")[0]
+	assert.Contains(t, e.Detail, "registry unreachable")
+	assert.Contains(t, e.Detail, "back_to=v1.2.0")
+	assert.Equal(t, []string{"start v1.2.0 85"}, h.runs(t))
+	got := h.state(t)
+	assert.Nil(t, got.Stopped)
+	assert.Equal(t, []string{"v1.2.1"}, got.Patch.Refused)
+	assert.False(t, got.Patch.Applying)
 }
 
 // I1: an Applying older than patchApplyBound is no patch restart any more:
@@ -1285,7 +1353,7 @@ func TestPatchMetricsFollowTheWatcher(t *testing.T) {
 	leg, err := g.l.c.Plan.Resolve(1001)
 	require.NoError(t, err)
 	require.Equal(t, "v1.2.1", leg.Version)
-	rolled, err := g.l.rollBackPatch(leg, 1)
+	rolled, err := g.l.rollBackPatch(leg, "exit_code", 1)
 	require.NoError(t, err)
 	require.True(t, rolled)
 	out = scrapeMetrics(t, m)

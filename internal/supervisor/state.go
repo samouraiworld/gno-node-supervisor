@@ -52,7 +52,9 @@ type State struct {
 
 // PatchState is the rolling patch the supervisor tracks: the candidate
 // release it found in the remote ledger, and how far it got. It is kept
-// here so that the delay and the soak survive a restart of the supervisor.
+// here so that the delay and the daily limit survive a restart of the
+// supervisor. The soak is not: a restarted validator waits for its sentries
+// for the whole --patch-soak again, the safe side.
 type PatchState struct {
 	// Version and Digest name the candidate; RangeVersion is the release
 	// of the ledger range it patches, From the one the node runs.

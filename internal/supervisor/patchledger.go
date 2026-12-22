@@ -232,7 +232,8 @@ func LoadStoredLedger(dataDir string, pinned *upgrades.Ledger, switches []Switch
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w; it is state this node made: make it readable, or delete it with gnosupervisor resume --data-dir %s --patch",
+			err, dataDir)
 	}
 	stored, err := AcceptLedger(pinned, data, switches)
 	if err == nil {
@@ -245,7 +246,8 @@ func LoadStoredLedger(dataDir string, pinned *upgrades.Ledger, switches []Switch
 			return nil, nil
 		}
 	}
-	return nil, fmt.Errorf("stored ledger %s conflicts with --ledger or the state file: %w", path, err)
+	return nil, fmt.Errorf("stored ledger %s conflicts with --ledger or the state file: %w; "+
+		"update --ledger past it, or run gnosupervisor resume --data-dir %s --patch to delete it", path, err, dataDir)
 }
 
 // SaveStoredLedger writes l durably: a new file, synced, renamed over the

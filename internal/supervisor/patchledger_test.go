@@ -319,6 +319,18 @@ func TestStoredLedger(t *testing.T) {
 		assert.Nil(t, got)
 		assert.Contains(t, err.Error(), filepath.Join(dir, StoredLedgerFile))
 		assert.Contains(t, err.Error(), "--ledger")
+		assert.Contains(t, err.Error(), "update --ledger past it, or run gnosupervisor resume --data-dir "+dir+" --patch")
+	})
+
+	t.Run("unreadable", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(dir, StoredLedgerFile), 0o700))
+
+		got, err := LoadStoredLedger(dir, pinned, switches)
+		require.Error(t, err)
+		assert.Nil(t, got)
+		assert.Contains(t, err.Error(), filepath.Join(dir, StoredLedgerFile))
+		assert.Contains(t, err.Error(), "gnosupervisor resume --data-dir "+dir+" --patch")
 	})
 
 	t.Run("stored fills a fact", func(t *testing.T) {

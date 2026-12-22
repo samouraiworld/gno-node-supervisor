@@ -318,6 +318,15 @@ func Run(ctx context.Context, c Config) error {
 			if ctx.Err() != nil {
 				return nil
 			}
+			// The patch just applied, whose artifact the watcher prepared:
+			// the release before it serves the same blocks, while a stop
+			// would only resolve the same patch again from the stored ledger.
+			if rolled, rerr := l.rollBackPatch(leg, "err", err.Error()); rerr != nil {
+				return rerr
+			} else if rolled {
+				failures = 0
+				continue
+			}
 			return err
 		}
 		if ctx.Err() != nil {
@@ -513,7 +522,7 @@ func Run(ctx context.Context, c Config) error {
 		if failures > c.MaxRestarts {
 			// A patch that keeps exiting: the release before it serves the
 			// same blocks.
-			if rolled, err := l.rollBackPatch(leg, code); err != nil {
+			if rolled, err := l.rollBackPatch(leg, "exit_code", code); err != nil {
 				return err
 			} else if rolled {
 				failures = 0
@@ -548,7 +557,7 @@ func Run(ctx context.Context, c Config) error {
 				return err
 			}
 			if out != restartAllowed {
-				if rolled, err := l.rollBackPatch(leg, code); err != nil {
+				if rolled, err := l.rollBackPatch(leg, "exit_code", code); err != nil {
 					return err
 				} else if rolled {
 					failures = 0

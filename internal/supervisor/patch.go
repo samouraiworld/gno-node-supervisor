@@ -241,6 +241,12 @@ func (w *patchWatch) regate(ctx context.Context) {
 		!p.AppliedAt.IsZero() || p.RangeVersion != running.Range.Version || !hasEntry(w.accepted, p.Version, p.Digest) {
 		return
 	}
+	// Still the candidate the last accepted ledger offers: a record its
+	// drop could not clear may name a patch a halt has overtaken since.
+	if leg, ok := w.candidate(running, w.accepted, p); !ok || leg.Version != p.Version ||
+		*leg.Entry.Image.Digest != p.Digest || leg.Range.Version != p.RangeVersion {
+		return
+	}
 	defer w.l.reportPatch(w)
 	w.gate(ctx, w.now(), w.accepted, *p)
 }
@@ -357,6 +363,11 @@ func (w *patchWatch) withdrawnAfterApply(now time.Time, data []byte, p *PatchSta
 		l.GenesisSHA256 != w.c.Plan.Ledger().GenesisSHA256 || hasEntry(l, p.Version, "") {
 		return false // AcceptLedger says why, or accepts it
 	}
+	what, keeps := "this node runs", "the node keeps it"
+	if slices.Contains(p.Refused, p.Version) {
+		// Rolled back: the node runs the release before it.
+		what, keeps = "this node rolled back", "the node keeps "+p.From
+	}
 	if p.Withdrawn != p.Version {
 		if err := w.l.update(func(st *State) bool {
 			if st.Patch == nil || st.Patch.Version != p.Version {
@@ -368,10 +379,10 @@ func (w *patchWatch) withdrawnAfterApply(now time.Time, data []byte, p *PatchSta
 			w.c.Log.Error("auto-patch: could not record the withdrawn patch", "err", err)
 		} else {
 			w.c.alert("patch-withdrawn", "version", p.Version, "digest", p.Digest,
-				"note", "the ledger no longer has the patch this node runs: the node keeps it; gnosupervisor resume --patch drops it")
+				"note", "the ledger no longer has the patch "+what+": "+keeps+"; gnosupervisor resume --patch drops it")
 		}
 	}
-	w.fetched(now, false, "withdrawn: the ledger no longer has "+p.Version+", which the node runs")
+	w.fetched(now, false, "withdrawn: the ledger no longer has "+p.Version+", which "+what)
 	return true
 }
 
@@ -782,8 +793,14 @@ func (l *live) patchRecheck(ledger *upgrades.Ledger, height int64) (PatchState, 
 	}
 	tmp := newPlan(ledger)
 	tmp.SetRefused(p.Refused)
-	if leg, err := tmp.Resolve(height + 1); err != nil || leg.Version != p.Version || *leg.Entry.Image.Digest != p.Digest {
+	leg, err := tmp.Resolve(height + 1)
+	if err != nil || leg.Version != p.Version || *leg.Entry.Image.Digest != p.Digest {
 		return *p, fmt.Sprintf("the ledger does not run %s@%s from block %d", p.Version, p.Digest, height+1)
+	}
+	if !leg.Last() {
+		// The plan would take in a coordinated upgrade the operator did not
+		// pin: the patch is overtaken by its halt.
+		return *p, fmt.Sprintf("the ledger ends the range of %s with a halt at %d", p.Version, leg.Range.To)
 	}
 	if v, err := ReadPatchVeto(l.c.DataDir); err != nil || v.Vetoes(p.Version) {
 		return *p, "a patch veto is in place"
@@ -903,11 +920,11 @@ func (l *live) patchPanicked(ctx context.Context, leg Leg, after int64) bool {
 	return p.Height != after
 }
 
-// rollBackPatch handles leg, the patch being applied, exiting too often
-// (code is its last exit code): it is refused for this node, and the plan
-// runs the release before it again, the stored ledger unchanged. It reports
-// whether it did.
-func (l *live) rollBackPatch(leg Leg, code int) (bool, error) {
+// rollBackPatch handles leg, the patch being applied, exiting too often or
+// failing its preparation (why says how: its last exit code, or the error):
+// it is refused for this node, and the plan runs the release before it
+// again, the stored ledger unchanged. It reports whether it did.
+func (l *live) rollBackPatch(leg Leg, why ...any) (bool, error) {
 	if !l.patchApplying() {
 		return false, nil
 	}
@@ -929,8 +946,9 @@ func (l *live) rollBackPatch(leg Leg, code int) (bool, error) {
 	}
 	l.c.Plan.SetRefused(p.Refused)
 	l.reportPatch(nil)
-	l.c.alert("patch-failed", "version", p.Version, "digest", p.Digest, "exit_code", code, "back_to", p.From,
-		"note", "refused for this node: gnosupervisor resume --patch lets it run again")
+	args := append([]any{"version", p.Version, "digest", p.Digest}, why...)
+	l.c.alert("patch-failed", append(args, "back_to", p.From,
+		"note", "refused for this node: gnosupervisor resume --patch lets it run again")...)
 	return true, nil
 }
 
