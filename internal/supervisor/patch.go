@@ -700,7 +700,7 @@ func (w *patchWatch) inputs(ctx context.Context, now time.Time, p PatchState) pa
 	if c.Probe == nil {
 		in.nodeErr = errNoProbe
 	} else {
-		s := c.Probe.Sample(ctx)
+		s := samplePeers(ctx, c.Probe)
 		in.nodeErr, in.height, in.catchingUp = s.Err, s.Height, s.CatchingUp
 		in.behind = w.det.MostAhead(s)
 		in.blockAge = now.Sub(s.BlockTime)
@@ -1007,7 +1007,7 @@ func (w *patchWatch) confirmApplied(ctx context.Context) {
 			return
 		}
 	case c.Probe != nil:
-		s := c.Probe.Sample(ctx)
+		s := samplePeers(ctx, c.Probe)
 		if s.Err != nil {
 			return
 		}

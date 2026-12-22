@@ -584,6 +584,33 @@ func TestWatchPatchDeferred(t *testing.T) {
 	assert.NotNil(t, g.sent())
 }
 
+// peersProbe is a node that commits blocks, so heal's sample reads no peer
+// evidence, while most of its trusted peers work ahead of it.
+type peersProbe struct{ staticProbe }
+
+func (p *peersProbe) SampleWithPeers(ctx context.Context) heal.Sample {
+	s := p.Sample(ctx)
+	s.Peers = []heal.Peer{{ID: "g1peer1", Working: 1010}, {ID: "g1peer2", Working: 1010}}
+	return s
+}
+
+// The gate's "not behind its trusted peers" check reads the peers on every
+// sample: a node that commits blocks while lagging its peers waits.
+func TestWatchPatchBehindItsPeersWaits(t *testing.T) {
+	g := newGateHarness(t)
+	g.l.c.Probe = &peersProbe{staticProbe{clock: g.clock.now, s: heal.Sample{Height: 1000, Working: 1001}}}
+	g.l.c.Heal.Trusted = map[string]bool{"g1peer1": true, "g1peer2": true}
+	g.restart(t)
+	g.ready(t)
+	for range 3 {
+		g.w.tick(g.l.ctx)
+	}
+	assert.Nil(t, g.sent())
+	deferred := g.al.named("patch-deferred")
+	require.Len(t, deferred, 1)
+	assert.Contains(t, deferred[0].Detail, "reason=not-in-sync")
+}
+
 func TestWatchPatchVetoed(t *testing.T) {
 	g := newGateHarness(t)
 	require.NoError(t, WritePatchVeto(g.l.c.DataDir, PatchVeto{Version: "v1.2.1", Reason: "checking", At: patchNow}))

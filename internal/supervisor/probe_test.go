@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -96,4 +97,37 @@ func TestProbeRPCDown(t *testing.T) {
 	srv.Close()
 	p := &rpcProbe{base: srv.URL, client: &http.Client{Timeout: time.Second}}
 	assert.Error(t, p.Sample(context.Background()).Err)
+}
+
+// The patch gate reads the trusted peers on every sample, a moving height or
+// not, and leaves heal's record of the last height alone: the two watchers
+// sample the same node at once.
+func TestProbeSampleWithPeers(t *testing.T) {
+	srv := fakeRPC(t)
+	p := &rpcProbe{base: srv.URL, client: &http.Client{Timeout: 5 * time.Second}}
+	s := p.SampleWithPeers(context.Background())
+	require.NoError(t, s.Err)
+	assert.Equal(t, int64(41), s.Height)
+	assert.Equal(t, int64(42), s.Working)
+	assert.Len(t, s.Peers, 3, "a new height, peers read all the same")
+	assert.Nil(t, p.Sample(context.Background()).Peers, "heal still sees a new height")
+}
+
+// Heal's watcher and the patch watcher sample one probe at once (run with
+// -race).
+func TestProbeSampledByTwoWatchers(t *testing.T) {
+	srv := fakeRPC(t)
+	p := &rpcProbe{base: srv.URL, client: &http.Client{Timeout: 5 * time.Second}}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 10 {
+			p.Sample(context.Background())
+		}
+	})
+	wg.Go(func() {
+		for range 10 {
+			assert.NotNil(t, samplePeers(context.Background(), p).Peers)
+		}
+	})
+	wg.Wait()
 }
