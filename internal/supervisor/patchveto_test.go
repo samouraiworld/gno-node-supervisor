@@ -60,6 +60,15 @@ func TestPatchVetoRoundTrip(t *testing.T) {
 	assert.Empty(t, v.Version)
 	require.NoError(t, os.Remove(path))
 
+	// So does one that parses but names no release: it would veto nothing.
+	require.NoError(t, os.WriteFile(path, []byte(`{"version":"not-a-release","at":"2026-12-22T10:00:00Z"}`), 0o600))
+	v, err = ReadPatchVeto(dir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not-a-release")
+	require.NotNil(t, v)
+	assert.True(t, v.Vetoes("v1.2.1"), "every patch")
+	require.NoError(t, os.Remove(path))
+
 	// Refused as a symbolic link.
 	target := filepath.Join(dir, "target")
 	require.NoError(t, os.WriteFile(target, []byte(`{"at":"2026-12-22T10:00:00Z"}`), 0o600))

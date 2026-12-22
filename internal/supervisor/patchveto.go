@@ -99,6 +99,11 @@ func ReadPatchVeto(dataDir string) (*PatchVeto, error) {
 	if err := json.Unmarshal(b, &v); err != nil {
 		return &PatchVeto{}, fmt.Errorf("%s: %w", path, err)
 	}
+	// A veto written by hand for a version that is not a release tag
+	// would match no patch: the operator meant to stop one.
+	if err := v.check(); err != nil {
+		return &PatchVeto{}, fmt.Errorf("%s: %w", path, err)
+	}
 	return &v, nil
 }
 
