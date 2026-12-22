@@ -71,6 +71,10 @@ type live struct {
 	// storeFailed is the patch (patchKey) whose ledger could not be stored,
 	// under mu: it is not handed to the run loop again in this run.
 	storeFailed string
+	// recheckRefused is the patch (patchKey) the run loop refused once the
+	// node stopped, under mu: it is not handed over again before the next
+	// accepted fetch.
+	recheckRefused string
 }
 
 func prepKey(p Pending) string { return fmt.Sprintf("%d/%s", p.Height, p.Floor) }

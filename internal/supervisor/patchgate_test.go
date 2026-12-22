@@ -120,6 +120,13 @@ func TestPatchBlocked(t *testing.T) {
 		}, "window"},
 		{"unreadable before scheduled", func(in *patchInputs) { in.haltErr, in.pending = errors.New("x"), true }, "halt-params-unreadable"},
 		{"held before not in sync", func(in *patchInputs) { in.held, in.catchingUp = true, true }, "held"},
+		// An unknown height says nothing of the halt: the node is not in
+		// sync, whatever the halt rules would make of height 0.
+		{"rpc down before the halt rules", func(in *patchInputs) {
+			in.nodeErr, in.height, in.haltHeight = errors.New("connection refused"), 0, 60
+		}, "not-in-sync"},
+		{"height 0 before the halt rules", func(in *patchInputs) { in.height = 0 }, "not-in-sync"},
+		{"rpc down before unreadable params", func(in *patchInputs) { in.nodeErr, in.haltErr = errors.New("x"), errors.New("y") }, "not-in-sync"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := greenInputs()

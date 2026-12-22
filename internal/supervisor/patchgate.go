@@ -146,6 +146,10 @@ func patchBlocked(in patchInputs) string {
 		return patchDelay
 	case !in.window.Contains(in.now):
 		return patchWindow
+	case in.nodeErr != nil, in.height <= 0:
+		// The halt rules compare the node's height: unknown, it is not in
+		// sync, whatever they would make of it.
+		return patchNotInSync
 	case in.haltErr != nil:
 		return patchHaltUnreadable
 	case in.pending, in.switching, in.haltMarker,

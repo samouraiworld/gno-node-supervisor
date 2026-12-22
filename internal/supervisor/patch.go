@@ -61,6 +61,10 @@ const (
 	// while a prepared patch waits: it goes at the first moment every check
 	// holds.
 	patchGateEvery = time.Minute
+	// patchApplyBound is how long after its restart a patch not confirmed
+	// still counts as applying, for the rollback and the validator-down
+	// grace: a patch that fails spends --max-restarts within minutes.
+	patchApplyBound = time.Hour
 )
 
 // patchKey names a candidate: a version at a digest.
@@ -261,6 +265,9 @@ func (w *patchWatch) tick(ctx context.Context) bool {
 	}
 	w.fetched(now, true, "accepted")
 	w.accepted = accepted
+	w.l.mu.Lock()
+	w.l.recheckRefused = ""
+	w.l.mu.Unlock()
 	if p := w.track(ctx, now, running, accepted); p != nil {
 		w.gate(ctx, now, accepted, *p)
 	}
@@ -541,10 +548,13 @@ func (w *patchWatch) gate(ctx context.Context, now time.Time, accepted *upgrades
 		return
 	}
 	w.l.mu.Lock()
-	storeFailed := w.l.storeFailed == key
+	// The ledger could not be stored (patch-refused said so): not in this
+	// run. The run loop refused it once the node stopped: not before the
+	// next accepted fetch.
+	held := w.l.storeFailed == key || w.l.recheckRefused == key
 	w.l.mu.Unlock()
-	if storeFailed {
-		return // patch-refused said so: not in this run
+	if held {
+		return
 	}
 	in := w.inputs(ctx, now, p)
 	why := patchBlocked(in)
@@ -698,11 +708,35 @@ func (c *Config) patchClock() time.Time {
 }
 
 // patchApplying reports whether a patch restart is under way: applied, not
-// confirmed yet.
+// confirmed yet, less than patchApplyBound ago. An older one is cleared: a
+// crash of the patch past it is no patch failure, and an outage no planned
+// restart.
 func (l *live) patchApplying() bool {
+	now := l.c.patchClock()
+	fresh := func(p *PatchState) bool { return now.Sub(p.AppliedAt) < patchApplyBound }
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.st.Patch != nil && l.st.Patch.Applying
+	p := l.st.Patch
+	applying, expired := p != nil && p.Applying && fresh(p), p != nil && p.Applying && !fresh(p)
+	l.mu.Unlock()
+	if !expired {
+		return applying // read only: watchDown asks at every poll
+	}
+	var stale PatchState
+	if err := l.update(func(st *State) bool {
+		if p := st.Patch; p != nil && p.Applying && !fresh(p) {
+			p.Applying, stale = false, *p
+			return true
+		}
+		return false
+	}); err != nil {
+		l.c.Log.Error("auto-patch: could not clear an unconfirmed patch restart", "err", err)
+		return false
+	}
+	if stale.Version != "" {
+		l.c.Log.Warn("auto-patch: the patch restart was not confirmed in time; it is no longer counted as a patch restart",
+			"version", stale.Version, "applied_at", stale.AppliedAt, "bound", patchApplyBound)
+	}
+	return false
 }
 
 // patchFor reports whether the state still has a candidate, prepared and not
@@ -745,29 +779,30 @@ func (l *live) patchRecheck(ledger *upgrades.Ledger, height int64) (PatchState, 
 }
 
 // applyPatch restarts the node on the patch ledger offers, the node stopped
-// at height: the ledger is stored first, so that a restarted supervisor
-// runs the patch too, then the restart is recorded and the plan replaced.
-// A patch that may no longer be applied, or whose ledger cannot be stored,
-// is not: the release that ran starts again.
+// at height. The restart is recorded first, then the ledger stored, so that
+// a restarted supervisor runs the patch too, then the plan replaced. A
+// crash between the two leaves Applying without the stored ledger: the old
+// release runs, and patchApplyBound clears it. A patch that may no longer
+// be applied, or whose ledger cannot be stored, is not: the release that
+// ran starts again.
 func (l *live) applyPatch(ledger *upgrades.Ledger, height int64) error {
 	c := l.c
 	p, why := l.patchRecheck(ledger, height)
 	if why != "" {
-		c.Log.Info("auto-patch: the patch may no longer be applied; restarting the same release", "version", p.Version, "why", why)
+		if p.Version != "" {
+			l.mu.Lock()
+			l.recheckRefused = patchKey(p)
+			l.mu.Unlock()
+		}
+		c.Log.Warn("auto-patch: the patch may no longer be applied; restarting the same release until the next fetch",
+			"version", p.Version, "why", why)
 		return nil
 	}
-	if err := SaveStoredLedger(c.DataDir, ledger); err != nil {
-		l.mu.Lock()
-		l.storeFailed = patchKey(p)
-		l.mu.Unlock()
-		c.alert("patch-refused", "version", p.Version, "digest", p.Digest, "reason", "store", "err", err.Error(),
-			"note", "the node keeps "+p.From+"; restart the supervisor to try again")
-		return nil
-	}
+	key := patchKey(p)
 	now := c.patchClock().UTC()
 	applied := false
 	if err := l.update(func(st *State) bool {
-		if st.Patch == nil || patchKey(*st.Patch) != patchKey(p) {
+		if st.Patch == nil || patchKey(*st.Patch) != key {
 			return false
 		}
 		st.Patch.Applying, st.Patch.ApplyHeight, st.Patch.AppliedAt, st.Patch.LastRestart = true, height, now, now
@@ -782,6 +817,24 @@ func (l *live) applyPatch(ledger *upgrades.Ledger, height int64) error {
 		c.Log.Warn("auto-patch: the candidate changed as the node stopped; restarting the same release", "version", p.Version)
 		return nil
 	}
+	if err := SaveStoredLedger(c.DataDir, ledger); err != nil {
+		// Not applied after all; the restart stays counted (LastRestart).
+		if uerr := l.update(func(st *State) bool {
+			if st.Patch == nil || patchKey(*st.Patch) != key {
+				return false
+			}
+			st.Patch.Applying, st.Patch.ApplyHeight, st.Patch.AppliedAt = false, 0, time.Time{}
+			return true
+		}); uerr != nil {
+			return uerr
+		}
+		l.mu.Lock()
+		l.storeFailed = key
+		l.mu.Unlock()
+		c.alert("patch-refused", "version", p.Version, "digest", p.Digest, "reason", "store", "err", err.Error(),
+			"note", "the node keeps "+p.From+"; restart the supervisor to try again")
+		return nil
+	}
 	c.Plan.Replace(ledger)
 	// The downtime counts from now: the stop was the patch's.
 	l.down.restart()
@@ -794,6 +847,9 @@ func (l *live) applyPatch(ledger *upgrades.Ledger, height int64) error {
 // runs the release before it again, the stored ledger unchanged. It reports
 // whether it did.
 func (l *live) rollBackPatch(leg Leg, code int) (bool, error) {
+	if !l.patchApplying() {
+		return false, nil
+	}
 	var p PatchState
 	rolled := false
 	if err := l.update(func(st *State) bool {
@@ -820,6 +876,9 @@ func (l *live) rollBackPatch(leg Leg, code int) (bool, error) {
 // applied and has committed 2 blocks past the height it was applied at.
 func (w *patchWatch) confirmApplied(ctx context.Context) {
 	c := w.c
+	if !w.l.patchApplying() {
+		return
+	}
 	p := w.l.patchView().patch
 	if p == nil || !p.Applying || w.l.runningLeg().Version != p.Version || c.NodeVersion == nil {
 		return

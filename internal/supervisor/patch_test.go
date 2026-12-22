@@ -21,6 +21,7 @@ import (
 
 	"github.com/gnolang/gno/gno.land/pkg/upgrades"
 
+	"github.com/samouraiworld/gno-node-supervisor/internal/alert"
 	"github.com/samouraiworld/gno-node-supervisor/internal/heal"
 )
 
@@ -855,6 +856,80 @@ func TestPatchFailedRollsBackOnTheHealBudget(t *testing.T) {
 	assert.Contains(t, al.named("patch-failed")[0].Detail, "back_to=v1.2.0")
 }
 
+// I1: an Applying older than patchApplyBound is no patch restart any more:
+// a crash loop of the patch then is a crash loop, and Applying is cleared.
+// The same without --auto-patch.
+func TestPatchApplyingExpiresBeforeACrashLoop(t *testing.T) {
+	chain := patchChain()
+	chain.CrashVersion = "v1.2.1"
+	h, _, al := newApplyHarness(t, chain)
+	h.cfg.Patch.Enabled = false
+	require.NoError(t, SaveStoredLedger(h.dataDir, patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling})))
+	applied := patchNow.Add(-2 * time.Hour)
+	st := &State{Patch: &PatchState{Version: "v1.2.1", Digest: patchDigest, RangeVersion: "v1.2.0", From: "v1.2.0",
+		SeenAt: applied.Add(-time.Hour), Ready: true, Applying: true, ApplyHeight: 80, AppliedAt: applied, LastRestart: applied}}
+	require.NoError(t, st.Save(h.dataDir))
+
+	err := h.runUntil(t, func() bool { return false })
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "giving up")
+	assert.Empty(t, al.named("patch-failed"))
+	runs := h.runs(t)
+	assert.Equal(t, h.cfg.MaxRestarts+1, countStarts(runs, "v1.2.1"), "%v", runs)
+	assert.Zero(t, countStarts(runs, "v1.2.0"), "no rollback: %v", runs)
+	got := h.state(t).Patch
+	assert.False(t, got.Applying, "cleared")
+	assert.Empty(t, got.Refused)
+	assert.Contains(t, h.logs.String(), "no longer counted as a patch restart")
+}
+
+// I1: the validator-down grace lasts patchApplyBound at most.
+func TestValidatorDownAfterTheApplyBound(t *testing.T) {
+	g := newGateHarness(t)
+	set := func(at time.Time) {
+		require.NoError(t, g.l.update(func(st *State) bool {
+			st.Patch = &PatchState{Version: "v1.2.1", Digest: patchDigest, RangeVersion: "v1.2.0", From: "v1.2.0",
+				Ready: true, Applying: true, ApplyHeight: 1000, AppliedAt: at, LastRestart: at}
+			return true
+		}))
+	}
+	set(patchNow.Add(-30 * time.Minute))
+	assert.True(t, g.l.patchApplying())
+	set(patchNow.Add(-patchApplyBound))
+	assert.False(t, g.l.patchApplying())
+	assert.False(t, g.l.patchView().patch.Applying, "cleared")
+
+	// End to end: past the bound, validator-down is sent as for any outage.
+	c := *g.l.c
+	c.PollInterval = 5 * time.Millisecond
+	c.Heal.DowntimeAlertAfter, c.Heal.AlertRepeat = 20*time.Millisecond, time.Hour
+	set(patchNow.Add(-2 * time.Hour))
+	d := &downtime{}
+	d.set(false)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { c.watchDown(ctx, d, g.l.patchApplying); close(done) }()
+	require.Eventually(t, func() bool { return len(g.al.named("validator-down")) == 1 }, 5*time.Second, 5*time.Millisecond)
+	cancel()
+	<-done
+}
+
+// M3: a ledger the run loop refused once the node stopped is not sent
+// again until the next accepted fetch.
+func TestWatchPatchNoResendAfterARecheckRefusal(t *testing.T) {
+	g := newGateHarness(t)
+	g.ready(t)
+	// The ledger the run loop got no longer runs the patch at that height.
+	require.NoError(t, g.l.applyPatch(patchLedger(t), 1000))
+	g.w.regate(g.l.ctx)
+	assert.Nil(t, g.sent(), "not between fetches")
+	g.w.regate(g.l.ctx)
+	assert.Nil(t, g.sent())
+	g.w.tick(g.l.ctx) // an accepted fetch
+	assert.NotNil(t, g.sent())
+	assert.False(t, g.l.patchView().patch.Applying)
+}
+
 func trimHeights(runs []string) []string {
 	out := make([]string, len(runs))
 	for i, r := range runs {
@@ -866,10 +941,19 @@ func trimHeights(runs []string) []string {
 func TestPatchDeferredNearHalt(t *testing.T) {
 	h, _, al := newApplyHarness(t, testChain)
 	h.cfg.HaltParams = func(context.Context) (HaltParams, error) { return HaltParams{Height: 200, Floor: "v1.3.0"}, nil }
-	require.NoError(t, h.runUntil(t, h.startedAnd(al.sent("patch-deferred"))))
-	e := al.named("patch-deferred")[0]
-	assert.Equal(t, "v1.2.1", e.Version)
-	assert.Contains(t, e.Detail, "reason=halt-scheduled")
+	// The first deferral may be not-in-sync: the node's RPC comes up after
+	// its start.
+	halt := func() []alert.Event {
+		var out []alert.Event
+		for _, e := range al.named("patch-deferred") {
+			if strings.Contains(e.Detail, "reason=halt-scheduled") {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	require.NoError(t, h.runUntil(t, h.startedAnd(func() bool { return len(halt()) > 0 })))
+	assert.Equal(t, "v1.2.1", halt()[0].Version)
 	assert.Empty(t, al.named("patch-applying"))
 	assert.Equal(t, []string{"start v1.2.0 85"}, h.runs(t))
 }
@@ -901,6 +985,8 @@ func TestPatchStoreFailedKeepsTheRelease(t *testing.T) {
 	st := h.state(t)
 	assert.False(t, st.Patch.Applying)
 	assert.True(t, st.Patch.AppliedAt.IsZero())
+	// M4: the restart was recorded before the store, which then failed.
+	assert.Equal(t, patchNow, st.Patch.LastRestart)
 	_, err := os.Stat(filepath.Join(h.dataDir, StoredLedgerFile))
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
