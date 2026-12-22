@@ -21,6 +21,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gnolang/gno/gno.land/pkg/upgrades"
+
 	"github.com/samouraiworld/gno-node-supervisor/internal/metrics"
 )
 
@@ -112,6 +114,10 @@ type Config struct {
 	// pause). 0 refuses every such stop.
 	ContinueAfterHalt int64
 
+	// Patch applies the rolling patches of the release the node runs, from
+	// the chain's ledger (--auto-patch).
+	Patch PatchConfig
+
 	// Heal restarts a node at the chain's tip that is stuck (spec 4),
 	// through Probe. Nil Probe disables the health watch.
 	Heal    HealConfig
@@ -166,7 +172,7 @@ func Run(ctx context.Context, c Config) error {
 	if stored != nil {
 		c.Plan.Replace(stored)
 	}
-	l := &live{c: &c, st: st, down: &downtime{}}
+	l := &live{c: &c, st: st, down: &downtime{}, patchApply: make(chan *upgrades.Ledger, 1)}
 	if st.Stopped != nil {
 		c.alert(st.Stopped.Reason, "height", st.Stopped.Height, "detail", st.Stopped.Detail)
 		return l.stoppedError()
@@ -187,6 +193,11 @@ func Run(ctx context.Context, c Config) error {
 	}
 	if c.Role == RoleValidator && c.Heal.DowntimeAlertAfter > 0 {
 		prefetch.Go(func() { c.watchDown(ctx, l.down) })
+	}
+	if c.Patch.Enabled {
+		// Beside the children, not in one: the delay, the soak and the
+		// alerts' rates outlive a restart of the node.
+		prefetch.Go(func() { l.watchPatch(ctx) })
 	}
 
 	failures := 0
@@ -327,7 +338,9 @@ func Run(ctx context.Context, c Config) error {
 		}
 		c.Log.Info("starting gnoland", "version", leg.Version, "next_block", height+1,
 			"range_from", leg.Range.From, "range_to", leg.Range.To, "digest", art.Digest)
+		l.setRunning(leg)
 		code, ev, err := c.runChild(ctx, l, leg, art)
+		l.setRunning(Leg{})
 		if ctx.Err() != nil {
 			c.Log.Info("gnoland stopped", "exit_code", code)
 			// A halt can end the child just as the supervisor is told to

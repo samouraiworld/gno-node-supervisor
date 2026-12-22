@@ -61,6 +61,13 @@ type live struct {
 
 	// confirm follows a restored node until it caught up, under mu.
 	confirming confirmation
+
+	// running is the leg the child runs, under mu; unset (no Version)
+	// while none runs. The patch watcher compares candidates with it.
+	running Leg
+	// patchApply carries, from the patch watcher to the run loop, the
+	// accepted ledger whose patch may restart the node now.
+	patchApply chan *upgrades.Ledger
 }
 
 func prepKey(p Pending) string { return fmt.Sprintf("%d/%s", p.Height, p.Floor) }
