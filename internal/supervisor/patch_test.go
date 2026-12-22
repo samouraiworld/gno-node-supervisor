@@ -362,14 +362,12 @@ func TestWatchPatchDowngradeRefused(t *testing.T) {
 	assert.Equal(t, []string{"start v1.2.2 85"}, h.runs(t))
 }
 
-// A live switch at a halt runs the halt's floor, which the ledger records
-// as the upgrade there; its rolling patches are above it. The only state in
-// which a lower rolling patch could reach the downgrade check is a switch to
-// a later patch of the range, which the operator's ledger lists (v1.2.2,
-// pending its build, after v1.2.1): the node runs it, but every fetched
-// ledger records v1.2.0 at that halt and is refused (switches), once, so no
-// candidate is tracked and the node is not restarted. The downgrade refusal
-// is reached through gnosupervisor init (TestWatchPatchDowngradeRefused).
+// The node runs v1.2.2, a later patch of the last range that a live switch
+// at its halt recorded. Every fetched ledger records v1.2.0 as the upgrade at
+// that halt, so it is refused once (switches), no candidate is tracked and
+// the node is not restarted. The downgrade refusal of v1.2.1 cannot be
+// reached from here, because no fetched ledger is accepted:
+// TestWatchPatchDowngradeRefused reaches it through gnosupervisor init.
 func TestWatchPatchAfterLiveSwitchToALaterPatch(t *testing.T) {
 	chain := testChain
 	chain.Ranges = []fakeRange{{1, 30, []string{"v1.0.0"}}, {31, 60, []string{"v1.1.0", "v1.1.1"}}, {61, 0, []string{"v1.2.0", "v1.2.1", "v1.2.2"}}}
