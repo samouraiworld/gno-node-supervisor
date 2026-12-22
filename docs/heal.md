@@ -87,6 +87,8 @@ Heal raises the following alerts. A lasting condition is raised again every 30 m
 
 The halt and switch alerts of milestone 2 (`halt-scheduled`, `halt-ready`, `switching`, `switch-done`, `switch-failed`, and the others) go to the webhook too, and so does `version-sandbox-failed`: the self-test of the release check's sandbox failed (`at=start`, `at=halt` while a halt's release is prepared, `at=switch`), so the release check most likely refuses every release until it is fixed (README, Artifacts); raised again every 30 minutes while it lasts. At a switch it is an alert only: the release starting then was checked before.
 
+With `--auto-patch`, the rolling patch alerts go to the webhook too: `patch-available`, `patch-ready`, `patch-deferred`, `patch-waiting`, `patch-applying`, `patch-applied`, `patch-refused`, `patch-vetoed`, `patch-withdrawn`, `patch-failed`, `patch-source-unreachable` and `patch-source-refused`. What each one means, and when it repeats, is in the README ([Rolling patches](../README.md#rolling-patches)). `validator-down` is not raised during a patch's planned restart.
+
 The signature check reads the validator address from `/status`, never from a key file. It then reads each new block's commit (`/commit`), and the validator set (`/validators`) when the address is missing from the commit. It works with a remote signer (tmkms), where gnoland keeps syncing while the signer is unreachable. A block whose validator set lacks the address is no miss; while the latest block checked lacks it, `validator-not-in-set` is raised instead (a key that left the set, or a node started with the wrong key).
 
 ### Planned removal from the validator set
@@ -122,6 +124,7 @@ docker compose exec gnosupervisor gnosupervisor plan-removal --data-dir /data --
 | `gnosupervisor_planned_removal_until_seconds` | `--role validator`: Unix time the operator's planned removal ends, past once it has ended (0: none, or a file that cannot be read) |
 | `gnosupervisor_version_sandbox_ok` | 1 if the last self-test of the release check's sandbox ran a binary and passed, 0 if it failed or stopped at the dry run (a dynamically linked supervisor) (served once the first test ends; `gnosupervisor_validator_in_set` likewise once the first block is checked) |
 | `gnosupervisor_restore_step{step}`, `gnosupervisor_restores_total{result}`, `gnosupervisor_restore_budget_left` | the snapshot restore ([`restore.md`](restore.md)) |
+| `gnosupervisor_patch_candidate_info{version}`, `gnosupervisor_patch_apply_after_seconds`, `gnosupervisor_patch_state{state}`, `gnosupervisor_patch_source_last_ok_seconds` | `--auto-patch`: the rolling patch, when it may apply, its state, the last accepted fetch of the ledger (README, [Rolling patches](../README.md#rolling-patches)); served once auto-patch has first checked the ledger |
 
 ## Replacing the Ansible autoheal, node by node
 

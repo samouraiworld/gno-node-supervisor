@@ -82,8 +82,9 @@ all of these hold:
 
 - the delay has passed, and the clock is inside `--patch-window` (UTC, daily; default
   `07:00-11:00`, team hours, so someone is there if it goes wrong);
-- no halt is pending or scheduled (no `Pending`, no `Switching`, chain halt param `halt_height` 0)
-  and no switch happened in the last 24 h. A patch overtaken by a halt is dropped: the next range
+- no halt is pending or scheduled (no `Pending`, no `Switching`, no chain halt param `halt_height`
+  above the node's height - 2: gno leaves it set, and a halt the node has crossed is past) and no
+  switch happened in the last 24 h. A patch overtaken by a halt is dropped: the next range
   has its own release;
 - no hold, no stop the operator lifts, no restore in progress, heal budget not exhausted, no heal
   restart in the last hour;
@@ -93,8 +94,12 @@ all of these hold:
 - validators only: every node in `--patch-after` (the operator's own sentries, RPC URLs) reports
   the patch version in `/status` and is in sync, for at least `--patch-soak` (2 h).
 
-Each blocked attempt is logged; `patch-deferred` is sent once per reason, then every 6 h.
-At most one patch restart per day per node.
+While a patch is ready the gate is checked every minute (the fetch stays at the interval). Each
+blocked attempt is logged; the delay and the window are only logged (`patch-available` gave the
+time), any other reason sends `patch-deferred` once per reason, then every 6 h. At most one patch
+restart per day per node. Once the node is stopped for the patch, the candidate, the ledger, the
+veto and the hold are checked again; a refusal there starts the same release again, and the
+patch is not sent again before the next accepted fetch.
 
 Sentry first without a controller: sentries have no `--patch-after`, so they patch first, in the
 window after the delay; a validator lists its sentries in `--patch-after` and follows them after
@@ -107,23 +112,25 @@ restart. `validator-down` is not sent during a planned patch restart; `patch-app
 After the restart: `patch-applied` once the node reports the new version and commits 2 blocks.
 If the patch keeps exiting (`--max-restarts`), the supervisor starts the previous release again
 (allowed: same range, it serves the same blocks), records the patch as refused for this node and
-sends `patch-failed`. It does not retry that patch until `gnosupervisor resume --patch`.
+sends `patch-failed`. It does not retry that patch until `gnosupervisor resume --patch`. A restart
+not confirmed within 1 h no longer counts as the patch's: a later crash loop is an ordinary one.
 
 ### 4. Operator view
 
 - Alerts (log and webhook): `patch-available`, `patch-ready`, `patch-deferred`, `patch-waiting`,
-  `patch-applying`, `patch-applied`, `patch-refused` (signature, digest, version, downgrade, not
-  approved), `patch-vetoed`, `patch-withdrawn`, `patch-failed`, `patch-source-unreachable`,
-  `patch-source-refused`.
+  `patch-applying`, `patch-applied`, `patch-refused` (reason `digest`, `not-approved`, `prepare`
+  for the pull, signature and version check, `downgrade`, `version`, `store`), `patch-vetoed`,
+  `patch-withdrawn`, `patch-failed`, `patch-source-unreachable`, `patch-source-refused`.
 - Metrics: `gnosupervisor_patch_candidate_info{version}`, `gnosupervisor_patch_apply_after_seconds`,
   `gnosupervisor_patch_state{state="none|waiting|deferred|applying|failed|vetoed"}`,
   `gnosupervisor_patch_source_last_ok_seconds`.
 - `gnosupervisor status`: a `patch` block with the source URL, last fetch and its result, the
-  candidate `version@digest`, its state, when it may apply, and any veto.
-- Commands, no lock (like `hold`), so they work beside a running supervisor:
-  `gnosupervisor patch-veto --data-dir <dir> [--version vX.Y.Z] [--reason <text>]` (no version:
-  pause every patch) and `patch-veto --cancel`; `gnosupervisor resume --patch` clears a failed or
-  withdrawn patch.
+  candidate `version@digest`, its state, when it was seen (`seen_at`; it may apply
+  `--patch-delay` later, which the metric gives), and any veto.
+- `gnosupervisor patch-veto --data-dir <dir> [--version vX.Y.Z] [--reason <text>]` (no version:
+  pause every patch) and `patch-veto --cancel` take no lock (like `hold`), so they work beside a
+  running supervisor. `gnosupervisor resume --patch` clears a failed or withdrawn patch and
+  deletes the stored ledger; it takes the data directory lock, so the supervisor is stopped first.
 - The team sees all of it in the webhook channel and Grafana. Nothing needs Ansible.
 
 ### 5. Role impact (later row, listed only)
