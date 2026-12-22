@@ -156,6 +156,16 @@ func Run(ctx context.Context, c Config) error {
 	if err := st.checkVersions(); err != nil {
 		return fmt.Errorf("state file %s: %w", filepath.Join(c.DataDir, StateFile), err)
 	}
+	// A ledger accepted from the patch source before this restart is
+	// honoured even if --auto-patch was removed since: the node keeps the
+	// patch it runs. One that conflicts with --ledger stops the supervisor.
+	stored, err := LoadStoredLedger(c.DataDir, c.Plan.Ledger(), st.Switches)
+	if err != nil {
+		return err
+	}
+	if stored != nil {
+		c.Plan.Replace(stored)
+	}
 	l := &live{c: &c, st: st, down: &downtime{}}
 	if st.Stopped != nil {
 		c.alert(st.Stopped.Reason, "height", st.Stopped.Height, "detail", st.Stopped.Detail)
