@@ -354,7 +354,7 @@ func Run(ctx context.Context, c Config) error {
 				if err != nil {
 					return err
 				}
-				if c.unknownHalt(leg, height, after) && !l.scheduledAt(leg, after) {
+				if c.unknownHalt(leg, height, after) && !l.scheduledAt(leg, after) && !l.patchPanicked(ctx, leg, after) {
 					return writeHaltMarker(c.DataDir, after)
 				}
 			}
@@ -481,14 +481,16 @@ func Run(ctx context.Context, c Config) error {
 			failures = 0
 			continue
 		}
-		if code == 2 && c.unknownHalt(leg, height, after) {
+		if code == 2 && c.unknownHalt(leg, height, after) && !l.patchPanicked(ctx, leg, after) {
 			// Code 2 is an unrecovered panic, and a governance halt is one: a
 			// halt neither the ledger nor the chain's params (as last read)
 			// explain. It may be an upgrade whose entry is not in this copy of
 			// the ledger, read while the halt state was unknown; restarting
 			// this release could then run the next release's blocks. The
 			// refusal is written to the data directory, so that a restarted
-			// supervisor (by hand, or by systemd) refuses too.
+			// supervisor (by hand, or by systemd) refuses too. A patch being
+			// applied is the exception when the params put no halt there: it
+			// crashed, and counts toward its rollback.
 			if err := writeHaltMarker(c.DataDir, after); err != nil {
 				return err
 			}
@@ -501,8 +503,11 @@ func Run(ctx context.Context, c Config) error {
 			failures, probed = 0, 0
 			continue
 		}
-		if after > height {
-			failures = 0 // it made progress before failing
+		if after > height && !l.applyingPatch(leg) {
+			// It made progress before failing. Not for a patch being applied:
+			// one that commits a block before each exit would otherwise never
+			// be rolled back.
+			failures = 0
 		}
 		failures++
 		if failures > c.MaxRestarts {
@@ -1018,6 +1023,7 @@ func (c Config) watchLive(ctx context.Context, l *live, leg Leg, events chan<- c
 				c.Log.Info("halt params readable again")
 				paramsWarned = false
 			}
+			l.sawParams(p)
 			l.observe(leg, h, p)
 			if pend := l.pending(); pend != nil && pend.Height == p.Height && pend.Floor == p.Floor &&
 				pend.Height >= leg.Range.From && (h == pend.Height || h == pend.Height+1) && idle >= c.HaltConfirmAfter {

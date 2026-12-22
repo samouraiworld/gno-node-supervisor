@@ -75,6 +75,9 @@ type live struct {
 	// node stopped, under mu: it is not handed over again before the next
 	// accepted fetch.
 	recheckRefused string
+	// lastParams is the chain's halt params as the watcher last read them
+	// while the child runs, under mu; nil before the first read of a run.
+	lastParams *HaltParams
 }
 
 func prepKey(p Pending) string { return fmt.Sprintf("%d/%s", p.Height, p.Floor) }

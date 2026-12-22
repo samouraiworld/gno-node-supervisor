@@ -52,8 +52,12 @@ type fakeChain struct {
 	CrashAt int64       `json:"crash_at"` // exit 1 once before this block
 	// CrashFrom: every start at or above this height exits 1 at once.
 	CrashFrom int64 `json:"crash_from"`
-	// CrashVersion: every start of this version exits 1 at once.
+	// CrashVersion: every start of this version exits with CrashCode (1
+	// when unset) once it has committed CrashBlocks blocks, at once when
+	// CrashBlocks is 0. Code 2 is a Go panic, which a halt also is.
 	CrashVersion string `json:"crash_version"`
+	CrashCode    int    `json:"crash_code"`
+	CrashBlocks  int64  `json:"crash_blocks"`
 	PanicAt      int64  `json:"panic_at"` // exit 2 after this block, every time
 	// Once it panicked at PanicAt, every later start exits with this code
 	// (a kill, a timeout): not gnoland's refusal.
@@ -147,9 +151,13 @@ func fakeGnoland(args []string) int {
 	}
 	h := readHeight(*dataDir)
 	logRun(*dataDir, fmt.Sprintf("start %s %d", version, h))
-	if chain.CrashVersion == version {
+	crashCode := chain.CrashCode
+	if crashCode == 0 {
+		crashCode = 1
+	}
+	if chain.CrashVersion == version && chain.CrashBlocks == 0 {
 		fmt.Fprintf(os.Stderr, "panic: %s crashes at start\n", version)
-		return 1
+		return crashCode
 	}
 	// What /status reports, while the process runs.
 	rpc := filepath.Join(*dataDir, "rpc")
@@ -229,6 +237,10 @@ func fakeGnoland(args []string) int {
 			return 1
 		}
 		writeHeight(*dataDir, b)
+		if chain.CrashVersion == version && b == h+chain.CrashBlocks {
+			fmt.Fprintf(os.Stderr, "panic: %s crashes after block %d\n", version, b)
+			return crashCode
+		}
 		for _, halt := range chain.Halts {
 			if halt.Height == b && b >= chain.Past {
 				if chain.StayAtHalt || chain.StayAt == b {

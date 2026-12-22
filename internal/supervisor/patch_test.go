@@ -892,6 +892,88 @@ func TestPatchFailedRollsBackOnTheHealBudget(t *testing.T) {
 	assert.Contains(t, al.named("patch-failed")[0].Detail, "back_to=v1.2.0")
 }
 
+// rolledBackAfterPanics runs chain, whose patch exits with code 2, until the
+// patch is rolled back, and checks that no stop was recorded on the way.
+func rolledBackAfterPanics(t *testing.T, chain fakeChain) {
+	t.Helper()
+	chain.CrashVersion, chain.CrashCode = "v1.2.1", 2
+	h, _, al := newApplyHarness(t, chain)
+	// A patch-applied, between two runs that commit a block each, would end
+	// the apply before the rollback.
+	h.cfg.NodeVersion = nil
+	require.NoError(t, h.runUntil(t, func() bool {
+		b, _ := os.ReadFile(filepath.Join(h.dataDir, "runs.log"))
+		runs := strings.Split(strings.TrimSpace(string(b)), "\n")
+		return al.sent("patch-failed")() && strings.HasPrefix(runs[len(runs)-1], "start v1.2.0 ")
+	}))
+	runs := h.runs(t)
+	assert.Equal(t, h.cfg.MaxRestarts+1, countStarts(runs, "v1.2.1"), "%v", runs)
+	require.Len(t, al.named("patch-failed"), 1)
+	assert.Contains(t, al.named("patch-failed")[0].Detail, "exit_code=2")
+	assert.Empty(t, al.named("patch-applied"))
+	st := h.state(t)
+	assert.Nil(t, st.Stopped, "no stop")
+	assert.Equal(t, []string{"v1.2.1"}, st.Patch.Refused)
+	assert.NoFileExists(t, filepath.Join(h.dataDir, HaltMarkerFile))
+}
+
+// A patch that panics (code 2) as it starts is rolled back like any patch
+// that keeps exiting.
+func TestPatchPanicAtStartRollsBack(t *testing.T) {
+	rolledBackAfterPanics(t, patchChain())
+}
+
+// A patch that panics after committing blocks is rolled back too, not
+// stopped as a halt the ledger does not record: the chain's params show no
+// halt there, and the release before it serves the same blocks. Its progress
+// does not reset the count, or a patch that commits a block before each panic
+// would restart for ever.
+func TestPatchPanicAfterBlocksRollsBack(t *testing.T) {
+	chain := patchChain()
+	chain.CrashBlocks = 1
+	rolledBackAfterPanics(t, chain)
+}
+
+// While a patch is applied, its code 2 is a halt only when the chain's halt
+// params put one at the height it stopped at. Params that cannot be read now
+// (the node is gone) are taken from the last read while it ran; with none,
+// the exit is a halt, as before.
+func TestPatchPanicUnlessTheParamsHaltThere(t *testing.T) {
+	g := newGateHarness(t)
+	ctx := context.Background()
+	leg := Leg{Version: "v1.2.1", Range: upgrades.Range{From: 61, Version: "v1.2.0"}}
+	set := func(params HaltParams) {
+		g.pmu.Lock()
+		g.params = params
+		g.pmu.Unlock()
+	}
+	assert.False(t, g.l.patchPanicked(ctx, leg, 90), "no patch being applied")
+
+	require.NoError(t, g.l.update(func(st *State) bool {
+		st.Patch = &PatchState{Version: "v1.2.1", Digest: patchDigest, RangeVersion: "v1.2.0", From: "v1.2.0",
+			Ready: true, Applying: true, ApplyHeight: 88, AppliedAt: patchNow, LastRestart: patchNow}
+		return true
+	}))
+	assert.True(t, g.l.patchPanicked(ctx, leg, 90), "the params show the old halt only")
+	assert.False(t, g.l.patchPanicked(ctx, Leg{Version: "v1.2.0", Range: leg.Range}, 90), "not the patch")
+	assert.False(t, g.l.patchPanicked(ctx, Leg{Version: "v1.2.1", Range: upgrades.Range{From: 31, To: 60}}, 50), "not the last range")
+	set(HaltParams{Height: 90, Floor: "v1.3.0"})
+	assert.False(t, g.l.patchPanicked(ctx, leg, 90), "a halt at that height")
+	set(HaltParams{Height: 90})
+	assert.False(t, g.l.patchPanicked(ctx, leg, 90), "a pause at that height")
+
+	// The node's RPC is gone with it.
+	g.l.c.HaltParams = func(context.Context) (HaltParams, error) { return HaltParams{}, errors.New("connection refused") }
+	g.l.setRunning(leg)
+	assert.False(t, g.l.patchPanicked(ctx, leg, 90), "never read while it ran")
+	g.l.sawParams(HaltParams{Height: 60, Floor: "v1.2.0"})
+	assert.True(t, g.l.patchPanicked(ctx, leg, 90), "the last read shows no halt there")
+	g.l.sawParams(HaltParams{Height: 90, Floor: "v1.3.0"})
+	assert.False(t, g.l.patchPanicked(ctx, leg, 90), "the last read shows a halt there")
+	g.l.setRunning(leg)
+	assert.False(t, g.l.patchPanicked(ctx, leg, 90), "a new run forgets the last read")
+}
+
 // I1: an Applying older than patchApplyBound is no patch restart any more:
 // a crash loop of the patch then is a crash loop, and Applying is cleared.
 // The same without --auto-patch.

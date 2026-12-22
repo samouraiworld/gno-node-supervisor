@@ -74,6 +74,18 @@ func patchKey(p PatchState) string { return p.Version + "@" + p.Digest }
 func (l *live) setRunning(leg Leg) {
 	l.mu.Lock()
 	l.running = leg
+	if leg.Version != "" {
+		// A new run: the halt params the last one read say nothing of it.
+		l.lastParams = nil
+	}
+	l.mu.Unlock()
+}
+
+// sawParams records the chain's halt params as the running node reported
+// them: once it has exited, its RPC is gone with it.
+func (l *live) sawParams(p HaltParams) {
+	l.mu.Lock()
+	l.lastParams = &p
 	l.mu.Unlock()
 }
 
@@ -845,6 +857,50 @@ func (l *live) applyPatch(ledger *upgrades.Ledger, height int64) error {
 	l.reportPatch(nil)
 	c.alert("patch-applying", "version", p.Version, "digest", p.Digest, "from", p.From, "height", height)
 	return nil
+}
+
+// applyingPatch reports whether leg is the patch being applied: restarted
+// on it, not confirmed yet, less than patchApplyBound ago.
+func (l *live) applyingPatch(leg Leg) bool {
+	if !leg.Last() || !l.patchApplying() {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	p := l.st.Patch
+	return p != nil && p.Applying && p.Version == leg.Version
+}
+
+// patchPanicked reports whether code 2 from leg, after it committed block
+// after, is a crash of the patch being applied rather than a halt the ledger
+// does not record: the chain's halt params put no halt, nor a pause, at
+// after. Code 2 is any Go panic, the likeliest failure of a bad binary, and
+// the rollback must reach it. The release before the patch serves the same
+// range, so starting it again runs no block the ledger gives another
+// release. The params are read now or, the node's RPC gone with it, taken
+// from the last read while it ran; with neither, the exit is a halt, as for
+// any release.
+func (l *live) patchPanicked(ctx context.Context, leg Leg, after int64) bool {
+	if !l.applyingPatch(leg) {
+		return false
+	}
+	l.mu.Lock()
+	last := l.lastParams
+	l.mu.Unlock()
+	var (
+		p   HaltParams
+		err = errors.New("the node's RPC is not on TCP")
+	)
+	if l.c.HaltParams != nil {
+		p, err = l.c.HaltParams(ctx)
+	}
+	if err != nil {
+		if last == nil {
+			return false
+		}
+		p = *last
+	}
+	return p.Height != after
 }
 
 // rollBackPatch handles leg, the patch being applied, exiting too often
