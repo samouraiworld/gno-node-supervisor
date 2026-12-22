@@ -61,7 +61,7 @@ cmd_build() {
 	mkdir -p "$BIN"
 	local t0=$SECONDS v
 	for v in "$OLD" "$NEW"; do
-		# The release build's ldflags (.github/goreleaser.yaml): GNOROOT
+		# The upstream release build's ldflags: GNOROOT
 		# defaults to /gnoroot, where release images keep it, so that
 		# `gnoland version` runs with no environment (the supervisor's
 		# release check); a native run sets GNOROOT or --gnoroot-dir.

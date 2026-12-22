@@ -111,7 +111,13 @@ RUN="$R/run"            # one scenario's chain; removed by the next run
 OLD="${OLD_VERSION:-v9.0.0}"
 NEW="${NEW_VERSION:-v9.1.0}"
 # Rolling patches of OLD (same MAJOR.MINOR), in increasing order.
-read -r P1 P2 P3 <<<"${PATCH_VERSIONS:-v9.0.1 v9.0.2 v9.0.3}"
+read -ra PATCHES <<<"${PATCH_VERSIONS:-v9.0.1 v9.0.2 v9.0.3}"
+# Checked here, before die exists: a missing patch would fail far from here.
+[ "${#PATCHES[@]}" = 3 ] || {
+	echo "PATCH_VERSIONS needs exactly three versions, got: ${PATCHES[*]}" >&2
+	exit 1
+}
+P1=${PATCHES[0]} P2=${PATCHES[1]} P3=${PATCHES[2]}
 CHAIN_ID=dev # r/gov/dao/init/v0 only works on chain "dev"
 A_RPC="${A_RPC:-46657}" A_P2P="${A_P2P:-46656}"
 N_RPC="${N_RPC:-46667}" N_P2P="${N_P2P:-46666}" PROXY_PORT="${PROXY_PORT:-46676}"
@@ -1059,9 +1065,12 @@ patch_sup() {
 alert_line() { grep -E "alert=$1" "$SUPLOG" | head -1 | sed -E 's/^time=[^ ]+ //' | cut -c1-400; }
 
 no_patch_restart_for() { # no_patch_restart_for SECONDS VERSION: A keeps running VERSION
-	local i
+	local i starts
+	# A restart of gnoland for any reason, not only the patch's alert.
+	starts=$(grep -c 'starting gnoland' "$SUPLOG")
 	for ((i = 0; i < $1; i++)); do
 		grep -qE 'alert=patch-applying' "$SUPLOG" && fail "the supervisor restarted A on a patch"
+		[ "$(grep -c 'starting gnoland' "$SUPLOG")" = "$starts" ] || fail "the supervisor restarted A"
 		sleep 1
 	done
 	kill -0 "$SUP_PID" 2>/dev/null || fail "the supervisor exited"
@@ -1141,7 +1150,7 @@ scenario_T() {
 	no_patch_restart_for 5 "$P2"
 	wait_height $((h + 3)) 60 || fail "A does not commit after the refusal"
 	state | jq -e '.patch.last_fetch_result | startswith("refused")' >/dev/null || { state >&2; fail "last fetch not recorded as refused"; }
-	pass "$P1 no candidate below $P2 (init range), no restart; changed $OLD digest refused (history), A on $P2, supervisor running"
+	pass "$P1 no candidate on the init range of $P2, no restart; changed $OLD digest refused (history), A on $P2, supervisor running"
 }
 
 scenario_U() {
@@ -1150,8 +1159,9 @@ scenario_U() {
 	patch_up
 	serve_ledger
 	patch_sup "$OLD"
-	# Far enough above the tip for a fetch and the preparation to come first.
-	H=$(($(height) + 300))
+	# Far enough above the tip, at a block a second, for the fetch, the
+	# preparation and the checks below (up to 350 s) to come first.
+	H=$(($(height) + 600))
 	echo "$H" >"$RUN/halt_height"
 	propose_halt "$H" "$NEW"
 	wait_log 'alert=halt-scheduled' 120 || fail "no halt-scheduled"
