@@ -149,7 +149,9 @@ func patchBlocked(in patchInputs) string {
 	case in.haltErr != nil:
 		return patchHaltUnreadable
 	case in.pending, in.switching, in.haltMarker,
-		// As heal's guard: the param names a halt not two blocks behind.
+		// gno leaves halt_height set once its halt is crossed: a halt at or
+		// below height-2 is past, the rule of heal.Guard. Any other
+		// non-zero halt_height is a halt scheduled, or one not left yet.
 		in.haltHeight > 0 && in.height < in.haltHeight+2:
 		return patchHaltScheduled
 	case within(in.lastSwitch, patchSwitchQuiet):

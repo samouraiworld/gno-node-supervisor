@@ -269,6 +269,7 @@ type fakeArtifacts struct {
 	dir      string
 	mu       sync.Mutex
 	prepared []string
+	legs     []Leg // the legs Prepare was given
 	fail     map[string]error
 }
 
@@ -276,6 +277,7 @@ func (f *fakeArtifacts) Prepare(_ context.Context, leg Leg) (Artifact, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.prepared = append(f.prepared, leg.Version)
+	f.legs = append(f.legs, leg)
 	if err := f.fail[leg.Version]; err != nil {
 		return Artifact{}, err
 	}

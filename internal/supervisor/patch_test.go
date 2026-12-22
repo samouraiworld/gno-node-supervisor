@@ -62,11 +62,13 @@ func (s *ledgerServer) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 type fakeTags struct {
 	mu      sync.Mutex
 	digests map[string]string
+	refs    []string // the repositories asked for
 }
 
-func (f *fakeTags) resolve(_ context.Context, version string) (string, error) {
+func (f *fakeTags) resolve(_ context.Context, ref, version string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.refs = append(f.refs, ref)
 	if d, ok := f.digests[version]; ok {
 		return d, nil
 	}
@@ -134,7 +136,7 @@ func (f *fakeArtifacts) didPrepare(version string) bool {
 }
 
 func TestWatchPatchAnnouncesAndPrepares(t *testing.T) {
-	h, _, al, _ := newPatchHarness(t, testChain)
+	h, _, al, tags := newPatchHarness(t, testChain)
 	require.NoError(t, h.runUntil(t, h.startedAnd(al.sent("patch-ready"))))
 
 	names := al.names()
@@ -156,6 +158,17 @@ func TestWatchPatchAnnouncesAndPrepares(t *testing.T) {
 	assert.Equal(t, h.cfg.Patch.URL, st.Source.URL)
 	assert.Equal(t, patchNow, st.Source.LastOK)
 	assert.True(t, h.arts.didPrepare("v1.2.1"))
+	// The patch is not the operator's: its signature is checked, from a
+	// bundle the store fetches.
+	for _, leg := range h.arts.legsOf("v1.2.1") {
+		assert.True(t, leg.Signed, "the patch leg is prepared Signed")
+		assert.Nil(t, leg.Bundle)
+		assert.Equal(t, patchDigest, *leg.Entry.Image.Digest)
+	}
+	// The tag is resolved in the repository of the entry's own image.
+	tags.mu.Lock()
+	assert.Equal(t, "ghcr.io/gnolang/gno/gnoland", tags.refs[0])
+	tags.mu.Unlock()
 	// Announced and prepared, not applied: the node was not restarted.
 	assert.Equal(t, []string{"start v1.2.0 85"}, h.runs(t))
 
@@ -165,6 +178,18 @@ func TestWatchPatchAnnouncesAndPrepares(t *testing.T) {
 	assert.Len(t, al.named("patch-available"), 1)
 	assert.Len(t, al.named("patch-ready"), 1)
 	assert.Equal(t, patchNow, h.state(t).Patch.SeenAt)
+}
+
+func (f *fakeArtifacts) legsOf(version string) []Leg {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []Leg
+	for _, leg := range f.legs {
+		if leg.Version == version {
+			out = append(out, leg)
+		}
+	}
+	return out
 }
 
 func (f *fakeArtifacts) countPrepared(version string) int {
@@ -277,6 +302,7 @@ func TestWatchPatchSourceRefused(t *testing.T) {
 	refused := al.named("patch-source-refused")
 	require.Len(t, refused, 1, "once per reason")
 	assert.Contains(t, refused[0].Detail, `chain id "other-1"`)
+	assert.Contains(t, refused[0].Detail, "reason=chain-id")
 	assert.Empty(t, al.named("patch-available"))
 	st := h.state(t)
 	assert.Nil(t, st.Stopped)
@@ -367,28 +393,40 @@ type gateHarness struct {
 	l      *live
 	w      *patchWatch
 	al     *fakeAlerts
+	ls     *ledgerServer
+	tags   *fakeTags
+	logs   *syncBuffer
 	clock  *testClock
 	params HaltParams
 	pmu    sync.Mutex
+	cancel context.CancelFunc
 }
 
 func newGateHarness(t *testing.T) *gateHarness {
 	t.Helper()
+	return newGateHarnessWith(t, testEntries, patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling}), &State{})
+}
+
+// newGateHarnessWith runs the operator's ledger at height 1000, with served
+// as the remote ledger and st as the state on disk.
+func newGateHarnessWith(t *testing.T, operator []fixtureEntry, served *upgrades.Ledger, st *State) *gateHarness {
+	t.Helper()
 	ls := &ledgerServer{}
-	ls.set(t, patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling}))
+	ls.set(t, served)
 	srv := httptest.NewServer(ls)
 	t.Cleanup(srv.Close)
-	g := &gateHarness{al: &fakeAlerts{}, clock: &testClock{t: patchNow}, params: HaltParams{Height: 60, Floor: "v1.2.0"}}
+	g := &gateHarness{al: &fakeAlerts{}, ls: ls, tags: &fakeTags{digests: map[string]string{}}, logs: &syncBuffer{},
+		clock: &testClock{t: patchNow}, params: HaltParams{Height: 60, Floor: "v1.2.0"}}
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, LockFile), nil, 0o600))
-	tags := &fakeTags{digests: map[string]string{}}
+	require.NoError(t, st.Save(dir))
 	cfg := &Config{
-		Plan:       newPlan(fixtureLedger(t, testSHA, testEntries...)),
+		Plan:       newPlan(fixtureLedger(t, testSHA, operator...)),
 		Artifacts:  &fakeArtifacts{dir: t.TempDir()},
 		DataDir:    dir,
 		BackoffMin: time.Millisecond,
 		BackoffMax: 10 * time.Millisecond,
-		Log:        slogTo(&syncBuffer{}),
+		Log:        slogTo(g.logs),
 		Alerts:     g.al,
 		NodeName:   "node-1", Role: RoleSentry, ChainID: testChainID,
 		HaltParams: func(context.Context) (HaltParams, error) {
@@ -399,16 +437,33 @@ func newGateHarness(t *testing.T) *gateHarness {
 		Probe: &staticProbe{clock: g.clock.now, s: heal.Sample{Height: 1000, Working: 1001}},
 		Heal:  HealConfig{StuckAfter: 2 * time.Minute},
 		Patch: PatchConfig{Enabled: true, URL: srv.URL, Interval: time.Hour, Window: PatchWindow{},
-			ResolveTag: tags.resolve, now: g.clock.now},
+			ResolveTag: g.tags.resolve, now: g.clock.now},
 	}
+	g.start(t, cfg)
+	t.Cleanup(func() { g.cancel(); g.w.wg.Wait() })
+	return g
+}
+
+// start builds the live and its watcher from the state on disk, as Run does.
+func (g *gateHarness) start(t *testing.T, cfg *Config) {
+	t.Helper()
+	st, err := LoadState(cfg.DataDir)
+	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
-	l := &live{c: cfg, st: &State{}, down: &downtime{}, ctx: ctx, patchApply: make(chan *upgrades.Ledger, 1)}
-	t.Cleanup(func() { cancel(); l.prepWG.Wait() })
+	l := &live{c: cfg, st: st, down: &downtime{}, ctx: ctx, patchApply: make(chan *upgrades.Ledger, 1)}
 	leg, err := cfg.Plan.Resolve(1001)
 	require.NoError(t, err)
 	l.setRunning(leg)
-	g.l, g.w = l, newPatchWatch(l)
-	return g
+	g.l, g.w, g.cancel = l, newPatchWatch(l), cancel
+}
+
+// restart stops the watcher and starts a new one from the state file: a
+// restarted supervisor.
+func (g *gateHarness) restart(t *testing.T) {
+	t.Helper()
+	g.cancel()
+	g.w.wg.Wait()
+	g.start(t, g.l.c)
 }
 
 // ready ticks until the candidate is prepared.
@@ -474,6 +529,7 @@ func TestWatchPatchVetoed(t *testing.T) {
 	}
 	assert.Nil(t, g.sent())
 	require.Len(t, g.al.named("patch-vetoed"), 1, "once per veto")
+	assert.Contains(t, g.al.named("patch-vetoed")[0].Detail, "gnosupervisor patch-veto --data-dir "+g.l.c.DataDir+" --cancel")
 	assert.Empty(t, g.al.named("patch-deferred"))
 
 	_, err := RemovePatchVeto(g.l.c.DataDir)
@@ -534,4 +590,133 @@ func TestWatchPatchSourceUnreachable(t *testing.T) {
 	st := g.l.patchView()
 	assert.Contains(t, st.source.LastResult, "unreachable")
 	assert.True(t, st.source.LastOK.IsZero())
+}
+
+// Between fetches the gate is asked every minute while a prepared patch
+// waits: it goes when the window opens, with no new fetch. The delay and
+// the window are logged, not alerted.
+func TestWatchPatchGateBetweenFetches(t *testing.T) {
+	g := newGateHarness(t)
+	g.l.c.Patch.Window = PatchWindow{Start: 7 * time.Hour, End: 11 * time.Hour}
+	g.l.c.Patch.Delay = 30 * time.Minute
+	g.clock.add(-2 * time.Hour) // 06:00
+	assert.Equal(t, time.Hour, g.w.gateWait(time.Hour), "nothing waits for the gate yet")
+	g.ready(t)
+	assert.Equal(t, patchGateEvery, g.w.gateWait(time.Hour))
+	assert.Equal(t, 10*time.Second, g.w.gateWait(10*time.Second))
+
+	g.w.regate(g.l.ctx)
+	assert.Nil(t, g.sent())
+	assert.Contains(t, g.logs.String(), "reason=delay")
+	g.clock.add(45 * time.Minute)
+	g.w.regate(g.l.ctx)
+	assert.Nil(t, g.sent())
+	assert.Contains(t, g.logs.String(), "reason=window")
+	g.clock.add(15 * time.Minute) // 07:00
+	g.w.regate(g.l.ctx)
+	assert.NotNil(t, g.sent())
+	assert.Empty(t, g.al.named("patch-deferred"))
+	g.ls.mu.Lock()
+	assert.Equal(t, 1, g.ls.hits, "no fetch for the gate")
+	g.ls.mu.Unlock()
+	assert.Equal(t, time.Hour, g.w.gateWait(time.Hour), "sent: back to the fetch interval")
+}
+
+// The last patch restart is in the state file: a new candidate keeps it,
+// and a restarted supervisor still waits 24 h from it.
+func TestWatchPatchDailyLimitAcrossRestart(t *testing.T) {
+	applied := patchNow.Add(-time.Hour)
+	st := &State{Patch: &PatchState{Version: "v1.2.1", Digest: patchDigest, RangeVersion: "v1.2.0", From: "v1.2.0",
+		SeenAt: applied.Add(-time.Hour), Ready: true, ApplyHeight: 900, AppliedAt: applied, LastRestart: applied}}
+	operator := slices.Concat(testEntries, []fixtureEntry{{version: "v1.2.1", halt: rolling}})
+	served := patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling}, fixtureEntry{version: "v1.2.2", halt: rolling})
+	g := newGateHarnessWith(t, operator, served, st)
+	g.tags.digests["v1.2.2"] = "sha256:" + strings.Repeat("6", 64)
+	g.ready(t)
+	rec := g.l.patchView().patch
+	require.NotNil(t, rec)
+	assert.Equal(t, "v1.2.2", rec.Version)
+	assert.Equal(t, applied, rec.LastRestart, "kept by the new candidate")
+
+	g.restart(t)
+	g.ready(t)
+	g.w.regate(g.l.ctx)
+	assert.Nil(t, g.sent())
+	deferred := g.al.named("patch-deferred")
+	require.Len(t, deferred, 1)
+	assert.Contains(t, deferred[0].Detail, "reason=daily-limit")
+	g.clock.add(22 * time.Hour)
+	g.w.regate(g.l.ctx)
+	assert.Nil(t, g.sent())
+	g.clock.add(time.Hour) // 24 h after the last restart
+	g.w.regate(g.l.ctx)
+	assert.NotNil(t, g.sent())
+}
+
+func TestPatchCandidatePreReleaseOnGnoland1(t *testing.T) {
+	g := newGateHarness(t)
+	running := g.l.runningLeg()
+	rc := patchLedger(t, fixtureEntry{version: "v1.2.1-rc.1", halt: rolling})
+	leg, ok := g.w.candidate(running, rc, nil)
+	require.True(t, ok, "a test chain may run a pre-release")
+	assert.Equal(t, "v1.2.1-rc.1", leg.Version)
+
+	rc.ChainID = "gnoland-1"
+	_, ok = g.w.candidate(running, rc, nil)
+	assert.False(t, ok)
+	refused := g.al.named("patch-refused")
+	require.Len(t, refused, 1)
+	assert.Contains(t, refused[0].Detail, "reason=version")
+}
+
+// An approval withdrawn at the gate is reported once; restored, the patch
+// is ready again without a second patch-ready.
+func TestWatchPatchApprovalWithdrawnAtTheGate(t *testing.T) {
+	g := newGateHarness(t)
+	path := filepath.Join(t.TempDir(), "approved")
+	writeApprovals(t, path, "v1.2.1@"+patchDigest)
+	g.l.c.Approvals = &Approvals{Path: path}
+	g.ready(t)
+	require.Eventually(t, g.al.sent("patch-ready"), 5*time.Second, time.Millisecond)
+
+	writeApprovals(t, path, "v1.2.0@sha256:"+strings.Repeat("9", 64))
+	g.w.tick(g.l.ctx)
+	assert.Nil(t, g.sent())
+	assert.Len(t, g.al.named("patch-refused"), 1)
+	assert.False(t, g.l.patchView().patch.Ready)
+	g.w.tick(g.l.ctx) // prepared again: still not approved
+	require.Eventually(t, func() bool { return strings.Contains(g.logs.String(), "the patch is not ready; retrying") },
+		5*time.Second, time.Millisecond)
+
+	writeApprovals(t, path, "v1.2.1@"+patchDigest)
+	require.Eventually(t, func() bool { return g.w.readyFor() != "" }, 5*time.Second, time.Millisecond)
+	g.w.tick(g.l.ctx)
+	assert.NotNil(t, g.sent())
+	assert.Len(t, g.al.named("patch-refused"), 1)
+	assert.Len(t, g.al.named("patch-ready"), 1)
+}
+
+// The repeat key of patch-source-refused does not carry the error's
+// details.
+func TestPatchSourceRefusalCategory(t *testing.T) {
+	base := patchLedger(t)
+	accept := func(edit func(l *upgrades.Ledger), switches ...Switch) error {
+		l := patchLedger(t)
+		edit(l)
+		b, err := json.Marshal(l)
+		require.NoError(t, err)
+		_, err = AcceptLedger(base, b, switches)
+		require.Error(t, err)
+		return err
+	}
+	_, err := AcceptLedger(base, []byte("not json"), nil)
+	require.Error(t, err)
+	assert.Equal(t, "parse", refusalCategory(err))
+	assert.Equal(t, "invalid", refusalCategory(accept(func(l *upgrades.Ledger) { l.Upgrades[1].Commit = "x" })))
+	assert.Equal(t, "chain-id", refusalCategory(accept(func(l *upgrades.Ledger) { l.ChainID = "other-1" })))
+	assert.Equal(t, "genesis", refusalCategory(accept(func(l *upgrades.Ledger) { l.GenesisSHA256 = strings.Repeat("b", 64) })))
+	assert.Equal(t, "history", refusalCategory(accept(func(l *upgrades.Ledger) { l.Upgrades[1].Commit = strings.Repeat("e", 40) })))
+	assert.Equal(t, "history", refusalCategory(accept(func(l *upgrades.Ledger) { l.Upgrades = l.Upgrades[:2] })))
+	assert.Equal(t, "switches", refusalCategory(accept(func(*upgrades.Ledger) {},
+		Switch{Height: 60, Version: "v1.2.5", Digest: "sha256:" + strings.Repeat("a", 64)})))
 }

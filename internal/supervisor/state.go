@@ -69,11 +69,16 @@ type PatchState struct {
 	Applying    bool      `json:"applying,omitempty"`
 	ApplyHeight int64     `json:"apply_height,omitempty"`
 	AppliedAt   time.Time `json:"applied_at,omitzero"`
-	// Refused lists the reasons the candidate was refused; Withdrawn is the
-	// version the remote ledger no longer offers. Both stay until
-	// gnosupervisor resume --patch.
+	// Refused lists the versions of the rolling patches refused on this
+	// node (Plan.SetRefused passes over them); Withdrawn is the version the
+	// remote ledger no longer offers. Both stay until gnosupervisor resume
+	// --patch.
 	Refused   []string `json:"refused,omitempty"`
 	Withdrawn string   `json:"withdrawn,omitempty"`
+	// LastRestart is when the node was last restarted for a patch. It is
+	// kept when a new candidate replaces the record: at most one patch
+	// restart in 24 h, across restarts of the supervisor.
+	LastRestart time.Time `json:"last_restart,omitzero"`
 }
 
 // PatchSource is the remote ledger and the outcome of the last fetches.

@@ -40,9 +40,10 @@ type PatchConfig struct {
 	// before it does.
 	Followers []string
 	Soak      time.Duration
-	// ResolveTag resolves a release's image tag in the registry: the
+	// ResolveTag resolves the tag version of the image repository ref (the
+	// ledger entry's image.ref, without its tag) in the registry: the
 	// ledger's digest must be the one the tag names.
-	ResolveTag func(ctx context.Context, version string) (string, error)
+	ResolveTag func(ctx context.Context, ref, version string) (string, error)
 
 	// now, when set, replaces the clock (tests).
 	now func() time.Time
@@ -56,6 +57,10 @@ const (
 	patchUnreachableAfter = 24 * time.Hour
 	followerTimeout       = 10 * time.Second
 	defaultPatchInterval  = time.Hour
+	// patchGateEvery is how often the gate is asked again, between fetches,
+	// while a prepared patch waits: it goes at the first moment every check
+	// holds.
+	patchGateEvery = time.Minute
 )
 
 // patchKey names a candidate: a version at a digest.
@@ -110,22 +115,26 @@ type patchWatch struct {
 	// source is unreachable since then.
 	start time.Time
 
+	// wg tracks the preparation; the watcher waits for it before it
+	// returns.
+	wg sync.WaitGroup
+
 	// Under mu, shared with the preparation: the candidate prepared or
-	// being prepared, and the one this run prepared successfully.
+	// being prepared, the one this run prepared successfully, and the
+	// alerts sent once per candidate ("<candidate> <alert>").
 	mu         sync.Mutex
 	prepKey    string
 	prepCancel context.CancelFunc
 	readyKey   string
+	sentOnce   map[string]bool
 
 	// The watcher's goroutine only.
-	sent       string    // the candidate handed to the run loop
-	soakKey    string    // the candidate soakStart is for
-	soakStart  time.Time // since when every follower runs it, in sync
-	vetoKey    string    // the veto patch-vetoed was sent for
-	refusedKey string    // the candidate a downgrade or version refusal was sent for
-	// lastPatch is when the last patch was applied, once a new candidate
-	// replaced its record.
-	lastPatch time.Time
+	accepted   *upgrades.Ledger // the last ledger accepted
+	sent       string           // the candidate handed to the run loop
+	soakKey    string           // the candidate soakStart is for
+	soakStart  time.Time        // since when every follower runs it, in sync
+	vetoKey    string           // the veto patch-vetoed was sent for
+	refusedKey string           // the candidate a downgrade or version refusal was sent for
 }
 
 func newPatchWatch(l *live) *patchWatch {
@@ -133,6 +142,7 @@ func newPatchWatch(l *live) *patchWatch {
 	w := &patchWatch{l: l, c: c, now: c.Patch.now, ledgerClient: c.Patch.Client,
 		followerClient: &http.Client{Timeout: followerTimeout},
 		rep:            &repeater{c: c, every: patchAlertRepeat, last: map[string]time.Time{}},
+		sentOnce:       map[string]bool{},
 		det: heal.NewDetector(heal.Params{StuckAfter: c.Heal.StuckAfter, MaxPlausibleGap: c.Heal.MaxPlausibleGap,
 			Trusted: c.Heal.Trusted, Validator: c.Role == RoleValidator}),
 	}
@@ -163,20 +173,46 @@ func (l *live) watchPatch(ctx context.Context) {
 	if retry <= 0 {
 		retry = time.Second
 	}
+	next := time.Now()
 	for {
-		wait := retry // the node does not run the last range yet
-		if w.tick(ctx) {
+		if time.Now().Before(next) {
+			w.regate(ctx)
+		} else if w.tick(ctx) {
 			// The jitter only spreads the fetches of many nodes: the
 			// clock's nanoseconds vary enough for it.
-			wait = interval + time.Duration(time.Now().UnixNano())%(interval/10+1)
+			next = time.Now().Add(interval + time.Duration(time.Now().UnixNano())%(interval/10+1))
+		} else {
+			next = time.Now().Add(retry) // the node does not run the last range yet
 		}
 		select {
 		case <-ctx.Done():
-			w.cancelPrep()
+			w.stopPrep()
+			w.wg.Wait()
 			return
-		case <-time.After(wait):
+		case <-time.After(w.gateWait(time.Until(next))):
 		}
 	}
+}
+
+// gateWait is how long the watcher sleeps when the next fetch is
+// untilFetch away: at most patchGateEvery while a prepared patch waits for
+// the gate.
+func (w *patchWatch) gateWait(untilFetch time.Duration) time.Duration {
+	if r := w.readyFor(); r != "" && r != w.sent && untilFetch > patchGateEvery {
+		return patchGateEvery
+	}
+	return untilFetch
+}
+
+// regate asks the gate again between fetches, against the last accepted
+// ledger, for the candidate the state holds.
+func (w *patchWatch) regate(ctx context.Context) {
+	running, p := w.l.runningLeg(), w.l.patchView().patch
+	if w.accepted == nil || running.Version == "" || !running.Last() || p == nil || p.Applying ||
+		!p.AppliedAt.IsZero() || p.RangeVersion != running.Range.Version || !hasEntry(w.accepted, p.Version, p.Digest) {
+		return
+	}
+	w.gate(ctx, w.now(), w.accepted, *p)
 }
 
 // tick fetches the ledger once and acts on it. It fetches nothing, and
@@ -204,17 +240,38 @@ func (w *patchWatch) tick(ctx context.Context) bool {
 	accepted, err := AcceptLedger(c.Plan.Ledger(), data, v.switches)
 	if err != nil {
 		w.fetched(now, false, "refused: "+err.Error())
-		if w.rep.due("source-refused " + err.Error()) {
-			c.alert("patch-source-refused", "url", c.Patch.URL, "reason", err.Error(),
+		category := refusalCategory(err)
+		if w.rep.due("source-refused " + category) {
+			c.alert("patch-source-refused", "url", c.Patch.URL, "reason", category, "err", err.Error(),
 				"note", "the node keeps running on the ledger it trusts")
 		}
 		return true
 	}
 	w.fetched(now, true, "accepted")
+	w.accepted = accepted
 	if p := w.track(ctx, now, running, accepted); p != nil {
 		w.gate(ctx, now, accepted, *p)
 	}
 	return true
+}
+
+// refusalCategory names what AcceptLedger refused a ledger for, in words
+// that do not change from one fetch to the next: the alert's repeat key.
+func refusalCategory(err error) string {
+	msg := err.Error()
+	switch {
+	case strings.HasPrefix(msg, "parse "):
+		return "parse"
+	case strings.HasPrefix(msg, "ledger is invalid"):
+		return "invalid"
+	case strings.HasPrefix(msg, "chain id "):
+		return "chain-id"
+	case strings.HasPrefix(msg, "genesis sha256 "):
+		return "genesis"
+	case strings.Contains(msg, "the trusted ledger"):
+		return "history"
+	}
+	return "switches"
 }
 
 // fetched records the outcome of a fetch. Without a good fetch (an accepted
@@ -352,9 +409,6 @@ func (w *patchWatch) track(ctx context.Context, now time.Time, running Leg, acce
 	if !ok {
 		return nil
 	}
-	if cur != nil && !cur.AppliedAt.IsZero() {
-		w.lastPatch = cur.AppliedAt
-	}
 	next := PatchState{Version: leg.Version, Digest: *leg.Entry.Image.Digest, RangeVersion: leg.Range.Version,
 		From: running.Version, SeenAt: now.UTC()}
 	recorded := false
@@ -362,8 +416,8 @@ func (w *patchWatch) track(ctx context.Context, now time.Time, running Leg, acce
 		if st.Patch != nil && st.Patch.Applying {
 			return false
 		}
-		if st.Patch != nil {
-			next.Refused, next.Withdrawn = slices.Clone(st.Patch.Refused), st.Patch.Withdrawn
+		if p := st.Patch; p != nil {
+			next.Refused, next.Withdrawn, next.LastRestart = slices.Clone(p.Refused), p.Withdrawn, lastRestart(*p)
 		}
 		rec := next // the state's own copy: the preparation changes it
 		st.Patch, recorded = &rec, true
@@ -381,6 +435,15 @@ func (w *patchWatch) track(ctx context.Context, now time.Time, running Leg, acce
 	return &next
 }
 
+// lastRestart is the last patch restart a record holds: its own apply, or
+// the one it kept from the record before it.
+func lastRestart(p PatchState) time.Time {
+	if p.AppliedAt.After(p.LastRestart) {
+		return p.AppliedAt
+	}
+	return p.LastRestart
+}
+
 func (w *patchWatch) applyAfter(p PatchState) string {
 	return p.SeenAt.Add(w.c.Patch.Delay).UTC().Format(time.RFC3339)
 }
@@ -389,7 +452,7 @@ func (w *patchWatch) applyAfter(p PatchState) string {
 // longer offers: withdrawn when its entry is gone, else overtaken (a later
 // patch, or a halt). It reports whether the state no longer holds it.
 func (w *patchWatch) drop(accepted *upgrades.Ledger, cur PatchState) bool {
-	w.cancelPrep()
+	w.forget()
 	dropped := false
 	if err := w.l.update(func(st *State) bool {
 		p := st.Patch
@@ -397,10 +460,10 @@ func (w *patchWatch) drop(accepted *upgrades.Ledger, cur PatchState) bool {
 			return false
 		}
 		dropped = true
-		if len(p.Refused) == 0 && p.Withdrawn == "" {
+		if len(p.Refused) == 0 && p.Withdrawn == "" && p.LastRestart.IsZero() {
 			st.Patch = nil
 		} else {
-			st.Patch = &PatchState{Refused: p.Refused, Withdrawn: p.Withdrawn}
+			st.Patch = &PatchState{Refused: p.Refused, Withdrawn: p.Withdrawn, LastRestart: p.LastRestart}
 		}
 		return true
 	}); err != nil {
@@ -419,14 +482,22 @@ func (w *patchWatch) drop(accepted *upgrades.Ledger, cur PatchState) bool {
 	return true
 }
 
-// cancelPrep stops the preparation of the candidate, and forgets what this
-// run did for it.
-func (w *patchWatch) cancelPrep() {
+// stopPrep stops the preparation of the candidate; the next fetch starts
+// it again.
+func (w *patchWatch) stopPrep() {
 	w.mu.Lock()
 	if w.prepCancel != nil {
 		w.prepCancel()
 	}
 	w.prepKey, w.prepCancel, w.readyKey = "", nil, ""
+	w.mu.Unlock()
+}
+
+// forget drops what this run did for the candidate: it is no longer one.
+func (w *patchWatch) forget() {
+	w.stopPrep()
+	w.mu.Lock()
+	clear(w.sentOnce)
 	w.mu.Unlock()
 	w.sent, w.soakKey, w.soakStart = "", "", time.Time{}
 	for k := range w.rep.last {
@@ -436,112 +507,17 @@ func (w *patchWatch) cancelPrep() {
 	}
 }
 
-// readyFor is the candidate this run prepared, if any.
-func (w *patchWatch) readyFor() string {
+// once reports whether the alert name was not sent yet for candidate key,
+// and records it as sent.
+func (w *patchWatch) once(key, name string) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.readyKey
-}
-
-// prepare resolves, checks and pulls the candidate in the background, once
-// per candidate in this run, retrying until it is ready or dropped. A
-// candidate an earlier run made ready is checked again, quietly.
-func (w *patchWatch) prepare(ctx context.Context, p PatchState, leg Leg) {
-	key := patchKey(p)
-	w.mu.Lock()
-	if w.prepKey == key {
-		w.mu.Unlock()
-		return
+	k := key + " " + name
+	if w.sentOnce[k] {
+		return false
 	}
-	if w.prepCancel != nil {
-		w.prepCancel()
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	w.prepKey, w.prepCancel, w.readyKey = key, cancel, ""
-	w.mu.Unlock()
-	w.l.prepWG.Go(func() {
-		defer cancel()
-		alerted := map[string]bool{}
-		for attempt := 1; ; attempt++ {
-			reason, err := w.prepareOnce(ctx, p, leg)
-			if ctx.Err() != nil {
-				return
-			}
-			if err == nil {
-				w.ready(p)
-				return
-			}
-			wait := w.c.prepareBackoff(attempt)
-			args := []any{"version", p.Version, "digest", p.Digest, "reason", reason, "err", err, "retry_in", wait}
-			if !alerted[reason] {
-				alerted[reason] = true
-				w.c.alert("patch-refused", args...)
-			} else {
-				w.c.Log.Warn("auto-patch: the patch is not ready; retrying", args...)
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(wait):
-			}
-		}
-	})
-}
-
-// prepareOnce runs every check of the candidate, the pull last; on a
-// failure it returns the patch-refused reason.
-func (w *patchWatch) prepareOnce(ctx context.Context, p PatchState, leg Leg) (string, error) {
-	c := w.c
-	if c.Patch.ResolveTag == nil {
-		return "digest", errors.New("no registry to resolve the release tag with")
-	}
-	got, err := c.Patch.ResolveTag(ctx, p.Version)
-	if err != nil {
-		return "digest", fmt.Errorf("resolve the tag of %s: %w", p.Version, err)
-	}
-	if got != p.Digest {
-		return "digest", fmt.Errorf("the tag %s resolves to %s, the ledger records %s", p.Version, got, p.Digest)
-	}
-	// Before the pull: a patch the operator did not approve is never
-	// downloaded.
-	if err := c.approved(p.Version, p.Digest); err != nil {
-		return "not-approved", err
-	}
-	if _, err := c.Artifacts.Prepare(ctx, leg); err != nil {
-		return "prepare", err
-	}
-	return "", nil
-}
-
-// ready records that p is prepared, if it is still the candidate.
-func (w *patchWatch) ready(p PatchState) {
-	matched, changed := false, false
-	if err := w.l.update(func(st *State) bool {
-		cur := st.Patch
-		if cur == nil || patchKey(*cur) != patchKey(p) || cur.Applying || !cur.AppliedAt.IsZero() {
-			return false
-		}
-		matched = true
-		if cur.Ready {
-			return false
-		}
-		cur.Ready, changed = true, true
-		return true
-	}); err != nil {
-		w.c.Log.Error("auto-patch: could not record the patch as ready", "version", p.Version, "err", err)
-		return
-	}
-	if !matched {
-		return
-	}
-	w.mu.Lock()
-	if w.prepKey == patchKey(p) {
-		w.readyKey = w.prepKey
-	}
-	w.mu.Unlock()
-	if changed {
-		w.c.alert("patch-ready", "version", p.Version, "digest", p.Digest, "apply_after", w.applyAfter(p))
-	}
+	w.sentOnce[k] = true
+	return true
 }
 
 // gate hands the accepted ledger to the run loop once the patch is ready
@@ -561,7 +537,12 @@ func (w *patchWatch) gate(ctx context.Context, now time.Time, accepted *upgrades
 		// Read again right before: an approval withdrawn since the
 		// preparation stops the patch, which is prepared again.
 		if err := c.approved(p.Version, p.Digest); err != nil {
-			c.alert("patch-refused", "version", p.Version, "digest", p.Digest, "reason", "not-approved", "err", err)
+			args := []any{"version", p.Version, "digest", p.Digest, "reason", "not-approved", "err", err}
+			if w.once(key, "refused not-approved") {
+				c.alert("patch-refused", args...)
+			} else {
+				c.Log.Warn("auto-patch: the patch is not approved", args...)
+			}
 			w.unready(p)
 			return
 		}
@@ -588,7 +569,7 @@ func (w *patchWatch) gate(ctx context.Context, now time.Time, accepted *upgrades
 			if in.veto != nil {
 				veto = append(veto, "veto_version", in.veto.Version, "veto_reason", in.veto.Reason)
 			}
-			c.alert("patch-vetoed", append(veto, "note", "gnosupervisor patch-veto --cancel lifts it")...)
+			c.alert("patch-vetoed", append(veto, "note", "gnosupervisor patch-veto --data-dir "+c.DataDir+" --cancel lifts it")...)
 		}
 	case patchWaitSentries:
 		if w.rep.due("waiting") {
@@ -603,24 +584,12 @@ func (w *patchWatch) gate(ctx context.Context, now time.Time, accepted *upgrades
 			}
 			c.alert("patch-waiting", "version", p.Version, "digest", p.Digest, "followers", strings.Join(fs, "; "), "soak", c.Patch.Soak)
 		}
+	case patchDelay, patchWindow:
+		// Logged only: patch-available said when the patch may go.
 	default:
 		if w.rep.due("deferred " + why) {
 			c.alert("patch-deferred", args...)
 		}
-	}
-}
-
-// unready clears Ready on p and lets the next fetch prepare it again.
-func (w *patchWatch) unready(p PatchState) {
-	w.cancelPrep()
-	if err := w.l.update(func(st *State) bool {
-		if st.Patch == nil || patchKey(*st.Patch) != patchKey(p) || !st.Patch.Ready {
-			return false
-		}
-		st.Patch.Ready = false
-		return true
-	}); err != nil {
-		w.c.Log.Error("auto-patch: could not record the patch as not ready", "version", p.Version, "err", err)
 	}
 }
 
@@ -629,7 +598,7 @@ func (w *patchWatch) unready(p PatchState) {
 func (w *patchWatch) inputs(ctx context.Context, now time.Time, p PatchState) patchInputs {
 	c, l := w.c, w.l
 	in := patchInputs{now: now, version: p.Version, seenAt: p.SeenAt, delay: c.Patch.Delay, window: c.Patch.Window,
-		lastPatch: w.lastPatch, role: c.Role, soak: c.Patch.Soak}
+		lastPatch: lastRestart(p), role: c.Role, soak: c.Patch.Soak}
 	var err error
 	if in.veto, err = ReadPatchVeto(c.DataDir); err != nil {
 		c.Log.Error("auto-patch: unreadable patch veto: no patch", "err", err)
