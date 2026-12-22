@@ -911,6 +911,48 @@ func TestPatchFailedRollsBack(t *testing.T) {
 	assert.Len(t, al.named("patch-available"), 1)
 }
 
+// A rollback goes back to the release the node ran before the patch, not to
+// an older patch of the range that was never the candidate: v1.2.0 runs, the
+// ledger adds v1.2.1 and v1.2.2, v1.2.2 is applied and fails, and v1.2.0, not
+// v1.2.1, runs next.
+func TestPatchFailedRollsBackToTheReleaseBefore(t *testing.T) {
+	chain := patchChain()
+	chain.Ranges[2].Versions = []string{"v1.2.0", "v1.2.1", "v1.2.2"}
+	chain.CrashVersion = "v1.2.2"
+	h, ls, al, tags := newPatchHarness(t, chain)
+	h.cfg.Patch.Delay = 0
+	h.cfg.Patch.Window = PatchWindow{}
+	h.cfg.Probe = heightProbe{h.dataDir}
+	served := patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling}, fixtureEntry{version: "v1.2.2", halt: rolling})
+	e, ok := served.Entry("v1.2.2")
+	require.True(t, ok)
+	tags.digests["v1.2.2"] = *e.Image.Digest
+	ls.set(t, served)
+
+	require.NoError(t, h.runUntil(t, func() bool {
+		b, _ := os.ReadFile(filepath.Join(h.dataDir, "runs.log"))
+		runs := strings.Split(strings.TrimSpace(string(b)), "\n")
+		return al.sent("patch-failed")() && strings.HasPrefix(runs[len(runs)-1], "start v1.2.0 ")
+	}))
+
+	runs := h.runs(t)
+	assert.Equal(t, h.cfg.MaxRestarts+1, countStarts(runs, "v1.2.2"), "%v", runs)
+	assert.Zero(t, countStarts(runs, "v1.2.1"), "the intermediate patch never starts: %v", runs)
+	assert.True(t, strings.HasPrefix(runs[len(runs)-1], "start v1.2.0 "), "back on the release before: %v", runs)
+	require.Len(t, al.named("patch-failed"), 1)
+	ev := al.named("patch-failed")[0]
+	assert.Equal(t, "v1.2.2", ev.Version)
+	assert.Contains(t, ev.Detail, "back_to=v1.2.0")
+
+	leg, err := h.cfg.Plan.Resolve(1 << 30)
+	require.NoError(t, err)
+	assert.Equal(t, "v1.2.0", leg.Version, "the next leg is the release before the patch")
+	st := h.state(t)
+	require.NotNil(t, st.Patch)
+	assert.ElementsMatch(t, []string{"v1.2.1", "v1.2.2"}, st.Patch.Refused)
+	assert.Len(t, al.named("patch-available"), 1, "v1.2.1 is not announced in its turn")
+}
+
 // With heal on, the restart budget ends the crash loop first: the patch is
 // rolled back all the same, no crash-loop stop.
 func TestPatchFailedRollsBackOnTheHealBudget(t *testing.T) {

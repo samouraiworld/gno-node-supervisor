@@ -947,8 +947,10 @@ func (l *live) rollBackPatch(leg Leg, why ...any) (bool, error) {
 		if !onTrial(st.Patch, leg.Version, now) {
 			return false
 		}
-		if !slices.Contains(st.Patch.Refused, leg.Version) {
-			st.Patch.Refused = append(st.Patch.Refused, leg.Version)
+		for _, v := range rolledBack(leg, st.Patch.From) {
+			if !slices.Contains(st.Patch.Refused, v) {
+				st.Patch.Refused = append(st.Patch.Refused, v)
+			}
 		}
 		st.Patch.Applying = false
 		p, rolled = *st.Patch, true
@@ -963,6 +965,24 @@ func (l *live) rollBackPatch(leg Leg, why ...any) (bool, error) {
 	l.c.alert("patch-failed", append(args, "back_to", p.From,
 		"note", "refused for this node: gnosupervisor resume --patch lets it run again")...)
 	return true, nil
+}
+
+// rolledBack lists the rolling patches a rollback of leg refuses: leg's own
+// and every one of its range released between from, the release the node ran
+// before it, and leg. Refusing only leg would make the plan fall back to the
+// patch before it, which was never the candidate: it would start with no
+// delay, no veto, no approval and no pre-release check. A from the range does
+// not hold refuses all of them, so the range's own release runs. A patch
+// released after leg is left alone: it may be the fix, and it goes through
+// the gate as a new candidate.
+func rolledBack(leg Leg, from string) []string {
+	versions := append([]string{leg.Range.Version}, leg.Range.Rolling...)
+	end := slices.Index(versions, leg.Version)
+	start := slices.Index(versions, from)
+	if end < 0 || start >= end {
+		return []string{leg.Version}
+	}
+	return slices.Clone(versions[max(start, 0)+1 : end+1])
 }
 
 // confirmApplied sends patch-applied once the node runs the patch being

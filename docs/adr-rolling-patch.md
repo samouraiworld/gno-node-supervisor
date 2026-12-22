@@ -123,7 +123,9 @@ node stopped at (then it is a halt the ledger does not record, as for any releas
 keeps exiting within that hour (`--max-restarts`, or heal's restart budget), or cannot be
 prepared again right after its restart, the supervisor starts the previous release again
 (allowed: same range, it serves the same blocks), records the patch as refused for this node and
-sends `patch-failed`. It does not retry that patch until `gnosupervisor resume --patch`. After the
+sends `patch-failed`. The previous release is the one the node ran before the patch: a patch of
+the range released in between was never the candidate (no delay, no veto, no approval), so it is
+refused too. It does not retry that patch until `gnosupervisor resume --patch`. After the
 hour the patch is an ordinary release: a crash loop is an ordinary one, and a panic after
 committing blocks is a halt the ledger does not record. A restart not confirmed within the hour
 is no longer a planned restart: `validator-down` as usual.
