@@ -1391,6 +1391,32 @@ func TestWatchPatchApprovalWithdrawnAtTheGate(t *testing.T) {
 	assert.Len(t, g.al.named("patch-ready"), 1)
 }
 
+// An approval withdrawn after the gate let the patch through, while the node
+// stopped, is seen once it has: the patch is not applied, the same release
+// starts again.
+func TestPatchApprovalWithdrawnAsTheNodeStops(t *testing.T) {
+	g := newGateHarness(t)
+	path := filepath.Join(t.TempDir(), "approved")
+	writeApprovals(t, path, "v1.2.1@"+patchDigest)
+	g.l.c.Approvals = &Approvals{Path: path}
+	g.ready(t)
+	g.w.tick(g.l.ctx)
+	ledger := g.sent()
+	require.NotNil(t, ledger, "the gate let it through")
+
+	writeApprovals(t, path, "v1.2.0@sha256:"+strings.Repeat("9", 64))
+	_, why := g.l.patchRecheck(ledger, 1000)
+	assert.Contains(t, why, "not approved")
+	require.NoError(t, g.l.applyPatch(ledger, 1000))
+	p := g.l.patchView().patch
+	assert.False(t, p.Applying)
+	assert.True(t, p.AppliedAt.IsZero(), "not applied")
+	leg, err := g.l.c.Plan.Resolve(1001)
+	require.NoError(t, err)
+	assert.Equal(t, "v1.2.0", leg.Version)
+	assert.Empty(t, g.al.named("patch-applying"))
+}
+
 // The repeat key of patch-source-refused does not carry the error's
 // details.
 func TestPatchSourceRefusalCategory(t *testing.T) {

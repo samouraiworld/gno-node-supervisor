@@ -779,8 +779,8 @@ func (l *live) patchFor(leg Leg) bool {
 
 // patchRecheck checks again, once the node is stopped for the patch, what
 // may have changed since the gate let it through: the candidate, the ledger
-// running it from block height+1, the veto and the hold. It returns the
-// candidate, and why it may not be applied ("" when it may).
+// running it from block height+1, the veto, the hold and the approvals. It
+// returns the candidate, and why it may not be applied ("" when it may).
 func (l *live) patchRecheck(ledger *upgrades.Ledger, height int64) (PatchState, string) {
 	p := l.patchView().patch
 	switch {
@@ -807,6 +807,12 @@ func (l *live) patchRecheck(ledger *upgrades.Ledger, height int64) (PatchState, 
 	}
 	if h, err := ReadHold(l.c.DataDir); h != nil || err != nil {
 		return *p, "the operator's hold is in place"
+	}
+	// The gate read the approvals before the node was stopped, which may
+	// take minutes: as for a live halt, the last read is right before the
+	// restart is recorded.
+	if err := l.c.approved(p.Version, p.Digest); err != nil {
+		return *p, "the patch is not approved: " + err.Error()
 	}
 	return *p, ""
 }
