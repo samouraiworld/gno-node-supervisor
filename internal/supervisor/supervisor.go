@@ -164,9 +164,15 @@ func Run(ctx context.Context, c Config) error {
 	}
 	// A ledger accepted from the patch source before this restart is
 	// honoured even if --auto-patch was removed since: the node keeps the
-	// patch it runs. One that conflicts with --ledger stops the supervisor.
+	// patch it runs. One that conflicts with --ledger stops the supervisor;
+	// one that drops the operator's pending last entry is only set aside.
 	stored, err := LoadStoredLedger(c.DataDir, c.Plan.Ledger(), st.Switches)
-	if err != nil {
+	var aside *StoredLedgerSetAsideError
+	switch {
+	case errors.As(err, &aside):
+		c.alert("patch-source-refused", "reason", "stored", "file", aside.Path, "err", aside.Error(),
+			"note", "the node runs on --ledger; update --ledger, or run gnosupervisor resume --data-dir "+c.DataDir+" --patch to delete the stored ledger")
+	case err != nil:
 		return err
 	}
 	if stored != nil {
@@ -177,6 +183,9 @@ func Run(ctx context.Context, c Config) error {
 		c.Plan.SetRefused(st.Patch.Refused)
 	}
 	l := &live{c: &c, st: st, down: &downtime{}, patchApply: make(chan *upgrades.Ledger, 1)}
+	if err := l.clearUnstoredPatch(); err != nil {
+		return err
+	}
 	if st.Stopped != nil {
 		c.alert(st.Stopped.Reason, "height", st.Stopped.Height, "detail", st.Stopped.Detail)
 		return l.stoppedError()

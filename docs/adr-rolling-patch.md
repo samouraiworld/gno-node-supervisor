@@ -50,7 +50,10 @@ its ledger lists for that range, when it is above the switch's release.
 - Unreachable: nothing changes; `patch-source-unreachable` after 24 h without one good fetch.
 - The accepted ledger is kept in the data directory (`gnosupervisor.ledger.json`, mode 0600,
   written atomically) and used at start in place of `--ledger` when it extends it. An operator
-  who updates `--ledger` past it wins, as today.
+  who updates `--ledger` past it wins, as today. At start the pending last entry is the
+  operator's: a stored ledger that does not keep it is set aside (`patch-source-refused` reason
+  `stored`) and `--ledger` is used, so a halt the operator pinned ahead of its build is never
+  lost. A fetched ledger may still drop the pending last entry of the ledger the node runs on.
 - A rolling entry removed upstream before this node applied it cancels it (`patch-withdrawn`).
   Removed after: the node keeps it, alerts `patch-withdrawn`, and refuses further fetches that
   lack it until the operator acts (`gnosupervisor resume --patch`), as `RELEASING.md` says.

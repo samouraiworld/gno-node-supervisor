@@ -815,9 +815,9 @@ func (l *live) patchRecheck(ledger *upgrades.Ledger, height int64) (PatchState, 
 // at height. The restart is recorded first, then the ledger stored, so that
 // a restarted supervisor runs the patch too, then the plan replaced. A
 // crash between the two leaves Applying without the stored ledger: the old
-// release runs, and patchApplyBound clears it. A patch that may no longer
-// be applied, or whose ledger cannot be stored, is not: the release that
-// ran starts again.
+// release runs, and the next start clears the record (clearUnstoredPatch).
+// A patch that may no longer be applied, or whose ledger cannot be stored,
+// is not: the release that ran starts again.
 func (l *live) applyPatch(ledger *upgrades.Ledger, height int64) error {
 	c := l.c
 	p, why := l.patchRecheck(ledger, height)
@@ -874,6 +874,27 @@ func (l *live) applyPatch(ledger *upgrades.Ledger, height int64) error {
 	l.reportPatch(nil)
 	c.alert("patch-applying", "version", p.Version, "digest", p.Digest, "from", p.From, "height", height)
 	return nil
+}
+
+// clearUnstoredPatch runs at start, the plan loaded. A patch recorded as
+// applied that the plan's ledger does not hold never ran: the supervisor
+// was killed between recording the restart and storing the ledger. Left as
+// it is, the record would hold back validator-down for the old release,
+// count as the patch on trial, and make the next fetch look like a
+// withdrawal of the patch the node runs. The restart itself still counts
+// toward the daily limit.
+func (l *live) clearUnstoredPatch() error {
+	p := l.st.Patch
+	if p == nil || p.Version == "" || p.AppliedAt.IsZero() || hasEntry(l.c.Plan.Ledger(), p.Version, p.Digest) {
+		return nil
+	}
+	l.c.Log.Warn("auto-patch: the patch restart was recorded, but its ledger was not stored; the patch did not run",
+		"version", p.Version, "digest", p.Digest, "applied_at", p.AppliedAt)
+	return l.update(func(st *State) bool {
+		st.Patch.LastRestart = lastRestart(*st.Patch)
+		st.Patch.Applying, st.Patch.ApplyHeight, st.Patch.AppliedAt = false, 0, time.Time{}
+		return true
+	})
 }
 
 // onTrial reports whether p, the state's patch record, is a patch to

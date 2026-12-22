@@ -220,11 +220,27 @@ func DefaultPatchURL(chainID string) (string, error) {
 	return defaultPatchURLPrefix + folder + "/upgrades.json", nil
 }
 
+// StoredLedgerSetAsideError is what LoadStoredLedger returns for a stored
+// ledger that does not keep the last entry of the operator's --ledger,
+// still pending its build. That entry is the operator's latest word, often
+// the next coordinated halt, so their ledger is used. The file is left as it
+// is and the supervisor starts: this is reported, not a stop.
+type StoredLedgerSetAsideError struct {
+	// Path is the stored ledger; Version the pending entry it drops.
+	Path, Version string
+}
+
+func (e *StoredLedgerSetAsideError) Error() string {
+	return "stored ledger " + e.Path + " does not keep " + e.Version + ", the last entry of --ledger, still pending its build: --ledger is used"
+}
+
 // LoadStoredLedger returns the stored ledger when it extends pinned, the
 // operator's --ledger; nil when there is none, or when pinned extends it
-// (the operator moved ahead: their ledger wins). Any other stored ledger
-// conflicts with the operator's and is an error: it is state this node
-// made, so the operator must decide.
+// (the operator moved ahead: their ledger wins). A stored ledger that drops
+// the pending last entry of pinned is set aside: nil and a
+// *StoredLedgerSetAsideError. Any other stored ledger conflicts with the
+// operator's and is an error: it is state this node made, so the operator
+// must decide.
 func LoadStoredLedger(dataDir string, pinned *upgrades.Ledger, switches []Switch) (*upgrades.Ledger, error) {
 	path := filepath.Join(dataDir, StoredLedgerFile)
 	data, err := os.ReadFile(path)
@@ -237,6 +253,18 @@ func LoadStoredLedger(dataDir string, pinned *upgrades.Ledger, switches []Switch
 	}
 	stored, err := AcceptLedger(pinned, data, switches)
 	if err == nil {
+		// A fetched ledger may drop the pending last entry of the ledger the
+		// node runs on (upstream drops a row it will not build), but at
+		// start that ledger is the operator's: a pending entry there was put
+		// by the operator, and the stored ledger must not erase it.
+		last := pinned.Upgrades[len(pinned.Upgrades)-1]
+		i := len(pinned.Upgrades) - 1
+		if last.Image.Digest == nil && (i >= len(stored.Upgrades) || changedField(last, stored.Upgrades[i]) != "") {
+			if extends(stored, pinned, switches) == nil {
+				return nil, nil // the operator moved ahead
+			}
+			return nil, &StoredLedgerSetAsideError{Path: path, Version: last.Version}
+		}
 		return stored, nil
 	}
 	// Parsed again only to compare with: a stored ledger that does not

@@ -51,6 +51,17 @@ func TestAcceptLedgerDropsPendingLast(t *testing.T) {
 	assert.Equal(t, fetched, got)
 }
 
+// gno dropped the pending row of v1.6.0, a coordinated upgrade, from its
+// ledger: a fetched ledger may drop the pending last entry of the ledger the
+// node runs on, a halt included.
+func TestAcceptLedgerDropsPendingHalt(t *testing.T) {
+	base := fixtureLedger(t, testSHA, append(testEntries, fixtureEntry{version: "v1.3.0", halt: 90, pending: true})...)
+	fetched := fixtureLedger(t, testSHA, append(testEntries, fixtureEntry{version: "v1.2.1", halt: rolling})...)
+	got, err := AcceptLedger(base, marshalLedger(t, fetched), nil)
+	require.NoError(t, err)
+	assert.Equal(t, fetched, got)
+}
+
 func TestAcceptLedgerChangesPendingLast(t *testing.T) {
 	base := fixtureLedger(t, testSHA, append(testEntries, fixtureEntry{version: "v1.2.1", halt: rolling, pending: true})...)
 	fetched := fixtureLedger(t, testSHA, append(testEntries, fixtureEntry{version: "v1.2.2", halt: rolling})...)
@@ -357,6 +368,37 @@ func TestStoredLedger(t *testing.T) {
 		assert.Nil(t, got, "the operator moved ahead: the pinned ledger wins")
 	})
 
+	// The operator adds the next coordinated upgrade, its build pending,
+	// after the patch the node runs: the halt it pins is kept.
+	t.Run("pinned adds a pending halt after the stored patch", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, SaveStoredLedger(dir, fixtureLedger(t, testSHA,
+			append(testEntries, fixtureEntry{version: "v1.2.1", halt: rolling})...)))
+		ahead := fixtureLedger(t, testSHA, append(testEntries,
+			fixtureEntry{version: "v1.2.1", halt: rolling}, fixtureEntry{version: "v1.3.0", halt: 90, pending: true})...)
+
+		got, err := LoadStoredLedger(dir, ahead, switches)
+		require.NoError(t, err)
+		assert.Nil(t, got, "the operator moved ahead: the pinned ledger wins")
+	})
+
+	// The operator pins a coordinated upgrade still pending its build, and
+	// the stored ledger, from before, has a patch in its place: the halt
+	// wins, and the supervisor starts.
+	t.Run("stored drops a pending operator halt", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, SaveStoredLedger(dir, fixtureLedger(t, testSHA,
+			append(testEntries, fixtureEntry{version: "v1.2.1", halt: rolling})...)))
+		halt := fixtureLedger(t, testSHA, append(testEntries, fixtureEntry{version: "v1.3.0", halt: 90, pending: true})...)
+
+		got, err := LoadStoredLedger(dir, halt, switches)
+		assert.Nil(t, got)
+		var aside *StoredLedgerSetAsideError
+		require.ErrorAs(t, err, &aside)
+		assert.Equal(t, filepath.Join(dir, StoredLedgerFile), aside.Path)
+		assert.Contains(t, err.Error(), "v1.3.0")
+	})
+
 	t.Run("pinned ahead of stored", func(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, SaveStoredLedger(dir, fixtureLedger(t, testSHA, testEntries[:3]...)))
@@ -377,6 +419,49 @@ func TestRunUsesStoredLedger(t *testing.T) {
 	assert.Equal(t, stored, h.cfg.Plan.Ledger())
 	assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.1 60"}, h.runs(t),
 		"the stored ledger's patch serves the last range; logs:\n%s", h.logs.String())
+}
+
+// A stored ledger that drops the coordinated upgrade the operator pinned,
+// still pending its build, is set aside with an alert: the node runs the
+// operator's ledger, halt included, and the supervisor does not stop.
+func TestRunSetsAsideAStoredLedgerThatDropsAPendingHalt(t *testing.T) {
+	chain := testChain
+	chain.Ranges = []fakeRange{{1, 30, []string{"v1.0.0"}}, {31, 60, []string{"v1.1.0", "v1.1.1"}}, {61, 0, []string{"v1.2.0", "v1.2.1"}}}
+	h := newHarness(t, chain)
+	al := &fakeAlerts{}
+	h.cfg.Alerts, h.cfg.NodeName, h.cfg.ChainID = al, "node-1", testChainID
+	operator := fixtureLedger(t, testSHA, append(testEntries, fixtureEntry{version: "v1.3.0", halt: 90, pending: true})...)
+	h.cfg.Plan = newPlan(operator)
+	require.NoError(t, SaveStoredLedger(h.dataDir, fixtureLedger(t, testSHA,
+		append(testEntries, fixtureEntry{version: "v1.2.1", halt: rolling})...)))
+	require.NoError(t, h.run(t, 85))
+	assert.Equal(t, operator, h.cfg.Plan.Ledger())
+	assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60"}, h.runs(t),
+		"the operator's ledger serves the last range; logs:\n%s", h.logs.String())
+	refused := al.named("patch-source-refused")
+	require.Len(t, refused, 1)
+	assert.Contains(t, refused[0].Detail, "reason=stored")
+	assert.FileExists(t, filepath.Join(h.dataDir, StoredLedgerFile), "set aside, not deleted")
+}
+
+// A supervisor killed after it recorded the patch restart and before it
+// stored the ledger: the patch never ran, and its record says so at the next
+// start. The restart still counts toward the daily limit.
+func TestRunClearsAPatchRestartWithoutItsLedger(t *testing.T) {
+	h := newHarness(t, testChain)
+	at := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	st := &State{Patch: &PatchState{Version: "v1.2.1", Digest: patchDigest, RangeVersion: "v1.2.0", From: "v1.2.0",
+		SeenAt: at.Add(-time.Hour), Ready: true, Applying: true, ApplyHeight: 85, AppliedAt: at, LastRestart: at}}
+	require.NoError(t, st.Save(h.dataDir))
+	require.NoError(t, h.run(t, testChain.Tip))
+	p := h.state(t).Patch
+	require.NotNil(t, p)
+	assert.False(t, p.Applying)
+	assert.Zero(t, p.ApplyHeight)
+	assert.True(t, p.AppliedAt.IsZero(), "not applied")
+	assert.Equal(t, at, p.LastRestart)
+	assert.Equal(t, "v1.2.1", p.Version, "still the candidate")
+	assert.Contains(t, h.logs.String(), "its ledger was not stored")
 }
 
 func TestRunStopsOnConflictingStoredLedger(t *testing.T) {
