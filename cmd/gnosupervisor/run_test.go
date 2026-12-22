@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -109,4 +110,22 @@ func TestPatchFollowers(t *testing.T) {
 		_, err := patchFollowers(bad)
 		assert.Error(t, err, bad)
 	}
+}
+
+// Patch flags given without --auto-patch do nothing: they are named in a
+// warning at start.
+func TestIgnoredPatchFlags(t *testing.T) {
+	t.Parallel()
+	parse := func(args ...string) *runCfg {
+		c := &runCfg{}
+		fs := flag.NewFlagSet("run", flag.ContinueOnError)
+		c.RegisterFlags(fs)
+		require.NoError(t, fs.Parse(args))
+		return c
+	}
+	assert.Empty(t, parse().ignoredPatchFlags())
+	assert.Empty(t, parse("--auto-patch", "--patch-after", "http://10.0.0.2:26657").ignoredPatchFlags())
+	assert.Equal(t, []string{"--patch-ledger-url", "--patch-check-interval", "--patch-window", "--patch-delay", "--patch-after", "--patch-soak"},
+		parse("--patch-ledger-url", "https://x.example.org/u.json", "--patch-check-interval", "2h", "--patch-window", "08:00-09:00",
+			"--patch-delay", "1h", "--patch-after", "http://10.0.0.2:26657", "--patch-soak", "1h").ignoredPatchFlags())
 }

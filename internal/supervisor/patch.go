@@ -224,12 +224,12 @@ func (w *patchWatch) gateWait(untilFetch time.Duration) time.Duration {
 // regate asks the gate again between fetches, against the last accepted
 // ledger, for the candidate the state holds.
 func (w *patchWatch) regate(ctx context.Context) {
-	defer w.l.reportPatch(w)
 	running, p := w.l.runningLeg(), w.l.patchView().patch
 	if w.accepted == nil || running.Version == "" || !running.Last() || p == nil || p.Applying ||
 		!p.AppliedAt.IsZero() || p.RangeVersion != running.Range.Version || !hasEntry(w.accepted, p.Version, p.Digest) {
 		return
 	}
+	defer w.l.reportPatch(w)
 	w.gate(ctx, w.now(), w.accepted, *p)
 }
 
