@@ -172,6 +172,10 @@ func Run(ctx context.Context, c Config) error {
 	if stored != nil {
 		c.Plan.Replace(stored)
 	}
+	if st.Patch != nil {
+		// A patch that kept failing here runs no more on this node.
+		c.Plan.SetRefused(st.Patch.Refused)
+	}
 	l := &live{c: &c, st: st, down: &downtime{}, patchApply: make(chan *upgrades.Ledger, 1)}
 	if st.Stopped != nil {
 		c.alert(st.Stopped.Reason, "height", st.Stopped.Height, "detail", st.Stopped.Detail)
@@ -192,7 +196,7 @@ func Run(ctx context.Context, c Config) error {
 		return err
 	}
 	if c.Role == RoleValidator && c.Heal.DowntimeAlertAfter > 0 {
-		prefetch.Go(func() { c.watchDown(ctx, l.down) })
+		prefetch.Go(func() { c.watchDown(ctx, l.down, l.patchApplying) })
 	}
 	if c.Patch.Enabled {
 		// Beside the children, not in one: the delay, the soak and the
@@ -379,6 +383,20 @@ func Run(ctx context.Context, c Config) error {
 			failures = 0
 			continue
 		}
+		if ev.patch != nil && code != 2 {
+			// Stopped for the patch. Code 2 (a panic, a halt among them) as
+			// it was stopped is handled as any exit; the watcher hands the
+			// patch over again later.
+			after, err := c.Node.CommittedHeight()
+			if err != nil {
+				return err
+			}
+			if err := l.applyPatch(ev.patch, after); err != nil {
+				return err
+			}
+			failures = 0
+			continue
+		}
 		held := ev.held
 		if !held {
 			// Exited by itself as the hold was set, its event not read.
@@ -488,6 +506,14 @@ func Run(ctx context.Context, c Config) error {
 		}
 		failures++
 		if failures > c.MaxRestarts {
+			// A patch that keeps exiting: the release before it serves the
+			// same blocks.
+			if rolled, err := l.rollBackPatch(leg, code); err != nil {
+				return err
+			} else if rolled {
+				failures = 0
+				continue
+			}
 			if sw, ok := l.justSwitched(leg, after); ok {
 				// No way back across the halt: the old release refuses to
 				// start after it (spec 3.5).
@@ -517,6 +543,12 @@ func Run(ctx context.Context, c Config) error {
 				return err
 			}
 			if out != restartAllowed {
+				if rolled, err := l.rollBackPatch(leg, code); err != nil {
+					return err
+				} else if rolled {
+					failures = 0
+					continue
+				}
 				msg := fmt.Sprintf("gnoland %s exited with code %d at height %d; the budget of %d restarts in %s is spent",
 					leg.Version, code, after, c.Heal.MaxRestarts, c.Heal.Window)
 				if sw, ok := l.justSwitched(leg, after); ok {
@@ -682,6 +714,9 @@ type childEvent struct {
 	rollback string
 	// held: the operator set a hold (HoldFile); stopped.
 	held bool
+	// patch: the patch watcher's gate let this accepted ledger's patch
+	// restart the node; stopped.
+	patch *upgrades.Ledger
 }
 
 // runChild runs gnoland start on the data directory until it exits, or
@@ -742,6 +777,12 @@ func (c Config) runChild(ctx context.Context, l *live, leg Leg, art Artifact) (i
 		c.reportState(l, false)
 	}()
 
+	// A ledger the watcher sent while no child ran was for the child
+	// before: it sends again if the gate still lets the patch through.
+	select {
+	case <-l.patchApply:
+	default:
+	}
 	events := make(chan childEvent, 1)
 	watchCtx, stopWatch := context.WithCancel(ctx)
 	var watcher sync.WaitGroup
@@ -782,9 +823,18 @@ func (c Config) runChild(ctx context.Context, l *live, leg Leg, art Artifact) (i
 		err error
 		ev  childEvent
 	)
+wait:
 	select {
 	case err = <-done:
 	case ev = <-events:
+		err = c.stop(cmd, done)
+	case p := <-l.patchApply:
+		if !l.patchFor(leg) {
+			c.Log.Info("auto-patch: a stale patch ledger; ignored", "version", leg.Version)
+			goto wait
+		}
+		c.Log.Info("auto-patch: stopping gnoland for the patch", "version", leg.Version)
+		ev = childEvent{patch: p}
 		err = c.stop(cmd, done)
 	case <-ctx.Done():
 		// Told to stop: if the node sits at a halt nothing explains, record

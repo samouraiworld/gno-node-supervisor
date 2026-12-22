@@ -52,7 +52,9 @@ type fakeChain struct {
 	CrashAt int64       `json:"crash_at"` // exit 1 once before this block
 	// CrashFrom: every start at or above this height exits 1 at once.
 	CrashFrom int64 `json:"crash_from"`
-	PanicAt   int64 `json:"panic_at"` // exit 2 after this block, every time
+	// CrashVersion: every start of this version exits 1 at once.
+	CrashVersion string `json:"crash_version"`
+	PanicAt      int64  `json:"panic_at"` // exit 2 after this block, every time
 	// Once it panicked at PanicAt, every later start exits with this code
 	// (a kill, a timeout): not gnoland's refusal.
 	AfterPanic int `json:"after_panic"`
@@ -67,6 +69,9 @@ type fakeChain struct {
 	// polls, so it sees heights only when they last.
 	SlowFrom int64 `json:"slow_from"`
 	BlockMs  int   `json:"block_ms"`
+	// StopWhileSlow: SIGTERM during a slow block stops it (exit 0), as
+	// gnoland does; otherwise it is read at the tip only.
+	StopWhileSlow bool `json:"stop_while_slow"`
 	// SnapshotTip is the tip of a node started on a restored snapshot (its
 	// db holds a "snapshot" file).
 	SnapshotTip int64 `json:"snapshot_tip"`
@@ -142,6 +147,10 @@ func fakeGnoland(args []string) int {
 	}
 	h := readHeight(*dataDir)
 	logRun(*dataDir, fmt.Sprintf("start %s %d", version, h))
+	if chain.CrashVersion == version {
+		fmt.Fprintf(os.Stderr, "panic: %s crashes at start\n", version)
+		return 1
+	}
 	// What /status reports, while the process runs.
 	rpc := filepath.Join(*dataDir, "rpc")
 	os.WriteFile(rpc, []byte(version), 0o644)
@@ -205,7 +214,15 @@ func fakeGnoland(args []string) int {
 			}
 		}
 		if chain.SlowFrom > 0 && b >= chain.SlowFrom {
-			time.Sleep(time.Duration(chain.BlockMs) * time.Millisecond)
+			if chain.StopWhileSlow {
+				select {
+				case <-term:
+					return 0
+				case <-time.After(time.Duration(chain.BlockMs) * time.Millisecond):
+				}
+			} else {
+				time.Sleep(time.Duration(chain.BlockMs) * time.Millisecond)
+			}
 		}
 		if !runs(chain, b, version) {
 			fmt.Fprintf(os.Stderr, "wrong Block.Header.AppHash at %d\n", b)

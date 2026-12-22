@@ -9,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -492,9 +494,13 @@ func TestWatchPatchSendsWhenTheGateOpens(t *testing.T) {
 	e, ok := got.Entry("v1.2.1")
 	require.True(t, ok)
 	assert.Equal(t, patchDigest, *e.Image.Digest)
-	// Once: the run loop owns it now.
+	// Again at every gate tick until the run loop applies it: a ledger it
+	// found stale, or ignored, is not the last word.
 	g.w.tick(g.l.ctx)
-	assert.Nil(t, g.sent())
+	assert.NotNil(t, g.sent())
+	require.NoError(t, g.l.update(func(st *State) bool { st.Patch.Applying = true; return true }))
+	g.w.tick(g.l.ctx)
+	assert.Nil(t, g.sent(), "the run loop applies it")
 	assert.Empty(t, g.al.named("patch-deferred"))
 }
 
@@ -619,7 +625,310 @@ func TestWatchPatchGateBetweenFetches(t *testing.T) {
 	g.ls.mu.Lock()
 	assert.Equal(t, 1, g.ls.hits, "no fetch for the gate")
 	g.ls.mu.Unlock()
-	assert.Equal(t, time.Hour, g.w.gateWait(time.Hour), "sent: back to the fetch interval")
+	assert.Equal(t, patchGateEvery, g.w.gateWait(time.Hour), "sent, not applied yet: sent again at the next gate tick")
+	require.NoError(t, g.l.update(func(st *State) bool { st.Patch.Applying = true; return true }))
+	assert.Equal(t, patchGateEvery, g.w.gateWait(time.Hour), "applying: confirmed at the next gate tick")
+	require.NoError(t, g.l.update(func(st *State) bool {
+		st.Patch.Applying, st.Patch.AppliedAt = false, patchNow
+		return true
+	}))
+	assert.Equal(t, time.Hour, g.w.gateWait(time.Hour), "applied: back to the fetch interval")
+}
+
+// N1: right after a fetch the preparation runs in the background; the
+// watcher looks again within a minute, not a full interval later.
+func TestWatchPatchGateWaitWhilePreparing(t *testing.T) {
+	g := newGateHarness(t)
+	g.tags.digests["v1.2.1"] = "sha256:" + strings.Repeat("e", 64) // retried: never ready
+	assert.Equal(t, time.Hour, g.w.gateWait(time.Hour))
+	require.True(t, g.w.tick(g.l.ctx))
+	assert.Equal(t, patchGateEvery, g.w.gateWait(time.Hour), "a preparation runs")
+	assert.Equal(t, 10*time.Second, g.w.gateWait(10*time.Second))
+}
+
+// R7: what the run loop checks again once it stopped the node for a patch.
+func TestPatchRecheckOnReceipt(t *testing.T) {
+	g := newGateHarness(t)
+	g.ready(t)
+	dir := g.l.c.DataDir
+	served := patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling})
+	p, why := g.l.patchRecheck(served, 1000)
+	assert.Empty(t, why)
+	assert.Equal(t, "v1.2.1", p.Version)
+
+	_, why = g.l.patchRecheck(patchLedger(t), 1000)
+	assert.NotEmpty(t, why, "the ledger no longer has it")
+	_, why = g.l.patchRecheck(served, 50)
+	assert.NotEmpty(t, why, "another range")
+
+	require.NoError(t, WritePatchVeto(dir, PatchVeto{Version: "v1.2.1", Reason: "checking", At: patchNow}))
+	_, why = g.l.patchRecheck(served, 1000)
+	assert.Contains(t, why, "veto")
+	_, err := RemovePatchVeto(dir)
+	require.NoError(t, err)
+
+	_, err = WriteHold(dir, Hold{Reason: "failover", At: patchNow})
+	require.NoError(t, err)
+	_, why = g.l.patchRecheck(served, 1000)
+	assert.Contains(t, why, "hold")
+	_, err = RemoveHold(dir)
+	require.NoError(t, err)
+
+	require.NoError(t, g.l.update(func(st *State) bool { st.Patch.Ready = false; return true }))
+	_, why = g.l.patchRecheck(served, 1000)
+	assert.Contains(t, why, "not ready")
+}
+
+// The apply tests run the node at the tip of patchChain, a block every
+// 20 ms, with no delay and an all-day window: the gate opens at once.
+
+func patchChain() fakeChain {
+	chain := testChain
+	chain.Ranges = []fakeRange{{1, 30, []string{"v1.0.0"}}, {31, 60, []string{"v1.1.0", "v1.1.1"}}, {61, 0, []string{"v1.2.0", "v1.2.1"}}}
+	chain.Tip = 1 << 40
+	chain.SlowFrom, chain.BlockMs, chain.StopWhileSlow = 86, 20, true
+	return chain
+}
+
+// heightProbe reports the fake node's height, in sync, its last block new,
+// while it runs: its RPC is down otherwise.
+type heightProbe struct{ dir string }
+
+func (p heightProbe) Sample(context.Context) heal.Sample {
+	if _, err := os.Stat(filepath.Join(p.dir, "rpc")); err != nil {
+		return heal.Sample{Err: err}
+	}
+	h := readHeight(p.dir)
+	return heal.Sample{Height: h, Working: h + 1, BlockTime: patchNow}
+}
+
+func (heightProbe) Signed(context.Context, int64, string) (bool, bool, error) { return true, true, nil }
+
+func newApplyHarness(t *testing.T, chain fakeChain) (*harness, *ledgerServer, *fakeAlerts) {
+	t.Helper()
+	h, ls, al, _ := newPatchHarness(t, chain)
+	h.cfg.Patch.Delay = 0
+	h.cfg.Patch.Window = PatchWindow{}
+	h.cfg.Probe = heightProbe{h.dataDir}
+	return h, ls, al
+}
+
+func (s *ledgerServer) hitCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hits
+}
+
+func countStarts(runs []string, version string) int {
+	n := 0
+	for _, r := range runs {
+		if strings.HasPrefix(r, "start "+version+" ") {
+			n++
+		}
+	}
+	return n
+}
+
+func TestPatchAppliedEndToEnd(t *testing.T) {
+	h, _, al := newApplyHarness(t, patchChain())
+	require.NoError(t, h.runUntil(t, al.sent("patch-applied")))
+
+	names := al.names()
+	applying, applied := slices.Index(names, "patch-applying"), slices.Index(names, "patch-applied")
+	require.GreaterOrEqual(t, applying, 0, "%v", names)
+	assert.Less(t, applying, applied, "%v", names)
+	e := al.named("patch-applying")[0]
+	assert.Equal(t, "v1.2.1", e.Version)
+	assert.Contains(t, e.Detail, "from=v1.2.0")
+	assert.Equal(t, "v1.2.1", al.named("patch-applied")[0].Version)
+
+	runs := h.runs(t)
+	require.Len(t, runs, 2, "one restart, on the patch: %v\n%s", runs, h.logs.String())
+	assert.Equal(t, "start v1.2.0 85", runs[0])
+	assert.True(t, strings.HasPrefix(runs[1], "start v1.2.1 "), runs[1])
+
+	stored, err := LoadStoredLedger(h.dataDir, patchLedger(t), nil)
+	require.NoError(t, err)
+	require.NotNil(t, stored, "the accepted ledger is stored")
+	_, ok := stored.Entry("v1.2.1")
+	assert.True(t, ok)
+
+	st := h.state(t)
+	require.NotNil(t, st.Patch)
+	p := st.Patch
+	assert.False(t, p.Applying)
+	assert.Equal(t, "v1.2.1", p.Version)
+	assert.Equal(t, patchNow, p.AppliedAt)
+	assert.Equal(t, patchNow, p.LastRestart)
+	assert.Equal(t, "start v1.2.1 "+strconv.FormatInt(p.ApplyHeight, 10), runs[1], "applied at the committed height")
+	assert.Empty(t, al.named("patch-failed"))
+}
+
+// Review Focus 3: a supervisor stopped right after patch-applying starts the
+// patch again from the stored ledger, and confirms it.
+func TestPatchResumesAfterSupervisorRestart(t *testing.T) {
+	h, _, al := newApplyHarness(t, patchChain())
+	require.NoError(t, h.runUntil(t, al.sent("patch-applying")))
+	st := h.state(t)
+	require.NotNil(t, st.Patch)
+	assert.True(t, st.Patch.Applying)
+	n := len(h.runs(t))
+
+	// A new process: only the operator's ledger in memory.
+	h.cfg.Plan = newPlan(fixtureLedger(t, testSHA, testEntries...))
+	require.NoError(t, h.runUntil(t, al.sent("patch-applied")))
+	runs := h.runs(t)
+	require.Greater(t, len(runs), n)
+	assert.True(t, strings.HasPrefix(runs[n], "start v1.2.1 "), "%v", runs)
+	assert.Equal(t, 1, countStarts(runs, "v1.2.0"), "%v", runs)
+	assert.Len(t, al.named("patch-applying"), 1)
+	assert.False(t, h.state(t).Patch.Applying)
+}
+
+func TestPatchFailedRollsBack(t *testing.T) {
+	chain := patchChain()
+	chain.CrashVersion = "v1.2.1"
+	h, ls, al := newApplyHarness(t, chain)
+	failedAt := -1
+	require.NoError(t, h.runUntil(t, func() bool {
+		if !al.sent("patch-failed")() {
+			return false
+		}
+		if failedAt < 0 {
+			failedAt = ls.hitCount()
+		}
+		b, _ := os.ReadFile(filepath.Join(h.dataDir, "runs.log"))
+		runs := strings.Split(strings.TrimSpace(string(b)), "\n")
+		return ls.hitCount() >= failedAt+3 && strings.HasPrefix(runs[len(runs)-1], "start v1.2.0 ")
+	}))
+
+	runs := h.runs(t)
+	assert.Equal(t, h.cfg.MaxRestarts+1, countStarts(runs, "v1.2.1"), "%v", runs)
+	assert.True(t, strings.HasPrefix(runs[len(runs)-1], "start v1.2.0 "), "back on the release before: %v", runs)
+	require.Len(t, al.named("patch-failed"), 1)
+	e := al.named("patch-failed")[0]
+	assert.Equal(t, "v1.2.1", e.Version)
+	assert.Contains(t, e.Detail, "exit_code=1")
+	assert.Contains(t, e.Detail, "back_to=v1.2.0")
+
+	st := h.state(t)
+	assert.Nil(t, st.Stopped, "no stop")
+	require.NotNil(t, st.Patch)
+	assert.Equal(t, []string{"v1.2.1"}, st.Patch.Refused)
+	assert.False(t, st.Patch.Applying)
+	assert.Len(t, al.named("patch-available"), 1, "a later fetch does not announce it again")
+	assert.Len(t, al.named("patch-applying"), 1)
+
+	// A restarted supervisor keeps it refused.
+	n := len(runs)
+	h.cfg.Plan = newPlan(fixtureLedger(t, testSHA, testEntries...))
+	hits := ls.hitCount()
+	require.NoError(t, h.runUntil(t, h.startedAnd(func() bool {
+		b, _ := os.ReadFile(filepath.Join(h.dataDir, "runs.log"))
+		return len(strings.Split(strings.TrimSpace(string(b)), "\n")) > n && ls.hitCount() >= hits+3
+	})))
+	runs = h.runs(t)
+	require.Greater(t, len(runs), n)
+	assert.Equal(t, []string{"start v1.2.0"}, slices.Compact(trimHeights(runs[n:])), "%v", runs)
+	assert.Len(t, al.named("patch-available"), 1)
+}
+
+// With heal on, the restart budget ends the crash loop first: the patch is
+// rolled back all the same, no crash-loop stop.
+func TestPatchFailedRollsBackOnTheHealBudget(t *testing.T) {
+	chain := patchChain()
+	chain.CrashVersion = "v1.2.1"
+	h, _, al := newApplyHarness(t, chain)
+	h.cfg.Role = RoleValidator // no-peers is no heal restart for a validator
+	h.cfg.MaxRestarts = 10
+	h.cfg.Heal = HealConfig{Enabled: true, MaxRestarts: 2, Window: time.Hour, StuckAfter: time.Hour, AlertRepeat: time.Hour}
+	require.NoError(t, h.runUntil(t, func() bool {
+		b, _ := os.ReadFile(filepath.Join(h.dataDir, "runs.log"))
+		runs := strings.Split(strings.TrimSpace(string(b)), "\n")
+		return al.sent("patch-failed")() && strings.HasPrefix(runs[len(runs)-1], "start v1.2.0 ")
+	}))
+	runs := h.runs(t)
+	assert.Equal(t, 3, countStarts(runs, "v1.2.1"), "the third exit spends the budget: %v", runs)
+	st := h.state(t)
+	assert.Nil(t, st.Stopped)
+	assert.Equal(t, []string{"v1.2.1"}, st.Patch.Refused)
+	assert.Contains(t, al.named("patch-failed")[0].Detail, "back_to=v1.2.0")
+}
+
+func trimHeights(runs []string) []string {
+	out := make([]string, len(runs))
+	for i, r := range runs {
+		out[i] = r[:strings.LastIndex(r, " ")]
+	}
+	return out
+}
+
+func TestPatchDeferredNearHalt(t *testing.T) {
+	h, _, al := newApplyHarness(t, testChain)
+	h.cfg.HaltParams = func(context.Context) (HaltParams, error) { return HaltParams{Height: 200, Floor: "v1.3.0"}, nil }
+	require.NoError(t, h.runUntil(t, h.startedAnd(al.sent("patch-deferred"))))
+	e := al.named("patch-deferred")[0]
+	assert.Equal(t, "v1.2.1", e.Version)
+	assert.Contains(t, e.Detail, "reason=halt-scheduled")
+	assert.Empty(t, al.named("patch-applying"))
+	assert.Equal(t, []string{"start v1.2.0 85"}, h.runs(t))
+}
+
+// A stored ledger that cannot be written: the patch is not applied, the
+// node goes on with its release, and the watcher stops asking.
+func TestPatchStoreFailedKeepsTheRelease(t *testing.T) {
+	h, ls, al := newApplyHarness(t, patchChain())
+	// A directory, not empty: SaveStoredLedger cannot remove it.
+	tmp := filepath.Join(h.dataDir, StoredLedgerFile+".tmp")
+	require.NoError(t, os.Mkdir(tmp, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "x"), nil, 0o600))
+	refusedAt := -1
+	require.NoError(t, h.runUntil(t, func() bool {
+		if !al.sent("patch-refused")() {
+			return false
+		}
+		if refusedAt < 0 {
+			refusedAt = ls.hitCount()
+		}
+		return ls.hitCount() >= refusedAt+5
+	}))
+	require.Len(t, al.named("patch-refused"), 1)
+	assert.Contains(t, al.named("patch-refused")[0].Detail, "reason=store")
+	assert.Empty(t, al.named("patch-applying"))
+	runs := h.runs(t)
+	assert.Zero(t, countStarts(runs, "v1.2.1"), "%v", runs)
+	assert.LessOrEqual(t, countStarts(runs, "v1.2.0"), 2, "%v", runs)
+	st := h.state(t)
+	assert.False(t, st.Patch.Applying)
+	assert.True(t, st.Patch.AppliedAt.IsZero())
+	_, err := os.Stat(filepath.Join(h.dataDir, StoredLedgerFile))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestNoValidatorDownDuringPatch(t *testing.T) {
+	after := 20 * time.Millisecond
+	assert.False(t, validatorDownDue(true, 25*time.Millisecond, after, true), "a planned patch restart")
+	assert.True(t, validatorDownDue(true, after+patchDownGrace, after, true), "a patch restart that lasts")
+	assert.True(t, validatorDownDue(true, 25*time.Millisecond, after, false))
+	assert.False(t, validatorDownDue(true, 10*time.Millisecond, after, false))
+	assert.False(t, validatorDownDue(false, time.Hour, after, false))
+
+	al := &fakeAlerts{}
+	c := Config{Alerts: al, Log: slogTo(&syncBuffer{}), PollInterval: 5 * time.Millisecond,
+		Heal: HealConfig{DowntimeAlertAfter: after, AlertRepeat: time.Hour}}
+	d := &downtime{}
+	d.set(false)
+	var applying atomic.Bool
+	applying.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { c.watchDown(ctx, d, applying.Load); close(done) }()
+	time.Sleep(100 * time.Millisecond)
+	assert.Empty(t, al.named("validator-down"), "patch-applying is sent instead")
+	applying.Store(false)
+	require.Eventually(t, func() bool { return len(al.named("validator-down")) == 1 }, 5*time.Second, 5*time.Millisecond)
+	cancel()
+	<-done
 }
 
 // The last patch restart is in the state file: a new candidate keeps it,

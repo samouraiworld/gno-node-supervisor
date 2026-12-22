@@ -68,6 +68,9 @@ type live struct {
 	// patchApply carries, from the patch watcher to the run loop, the
 	// accepted ledger whose patch may restart the node now.
 	patchApply chan *upgrades.Ledger
+	// storeFailed is the patch (patchKey) whose ledger could not be stored,
+	// under mu: it is not handed to the run loop again in this run.
+	storeFailed string
 }
 
 func prepKey(p Pending) string { return fmt.Sprintf("%d/%s", p.Height, p.Floor) }
