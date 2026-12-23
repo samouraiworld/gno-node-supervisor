@@ -409,7 +409,7 @@ func Run(ctx context.Context, c Config) error {
 			if err != nil {
 				return err
 			}
-			if err := l.applyPatch(ev.patch, after); err != nil {
+			if err := l.applyPatch(ev.patch, after, leg.Version); err != nil {
 				return err
 			}
 			failures = 0

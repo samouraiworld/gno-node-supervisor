@@ -1278,7 +1278,7 @@ func TestWatchPatchNoResendAfterARecheckRefusal(t *testing.T) {
 	g := newGateHarness(t)
 	g.ready(t)
 	// The ledger the run loop got no longer runs the patch at that height.
-	require.NoError(t, g.l.applyPatch(patchLedger(t), 1000))
+	require.NoError(t, g.l.applyPatch(patchLedger(t), 1000, "v1.2.0"))
 	g.w.regate(g.l.ctx)
 	assert.Nil(t, g.sent(), "not between fetches")
 	g.w.regate(g.l.ctx)
@@ -1465,7 +1465,7 @@ func TestPatchApprovalWithdrawnAsTheNodeStops(t *testing.T) {
 	writeApprovals(t, path, "v1.2.0@sha256:"+strings.Repeat("9", 64))
 	_, why := g.l.patchRecheck(ledger, 1000)
 	assert.Contains(t, why, "not approved")
-	require.NoError(t, g.l.applyPatch(ledger, 1000))
+	require.NoError(t, g.l.applyPatch(ledger, 1000, "v1.2.0"))
 	p := g.l.patchView().patch
 	assert.False(t, p.Applying)
 	assert.True(t, p.AppliedAt.IsZero(), "not applied")
@@ -1502,6 +1502,42 @@ func TestPatchSourceRefusalCategory(t *testing.T) {
 
 // The patch gauges follow the watcher and the run loop: the candidate, when
 // it may apply, what it waits for, and the last good fetch.
+// The rollback goes back to the release that ran when the patch was
+// applied, not to the one that ran when it was announced: here the operator
+// pinned v1.2.1 in --ledger and restarted the supervisor during the delay.
+func TestPatchRollbackTargetIsTheReleaseAtApply(t *testing.T) {
+	served := patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling}, fixtureEntry{version: "v1.2.2", halt: rolling})
+	g := newGateHarnessWith(t, testEntries, served, &State{})
+	e, ok := served.Entry("v1.2.2")
+	require.True(t, ok)
+	g.tags.digests["v1.2.2"] = *e.Image.Digest
+	g.ready(t)
+	require.Equal(t, "v1.2.0", g.l.patchView().patch.From, "announced from v1.2.0")
+
+	g.l.c.Plan = newPlan(patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling}))
+	g.restart(t)
+	require.Equal(t, "v1.2.1", g.l.runningLeg().Version)
+	g.ready(t)
+	g.w.tick(g.l.ctx)
+	ledger := g.sent()
+	require.NotNil(t, ledger)
+	require.NoError(t, g.l.applyPatch(ledger, 1000, "v1.2.1"))
+	assert.Equal(t, "v1.2.1", g.l.patchView().patch.From)
+	assert.Contains(t, g.al.named("patch-applying")[0].Detail, "from=v1.2.1")
+
+	leg, err := g.l.c.Plan.Resolve(1001)
+	require.NoError(t, err)
+	require.Equal(t, "v1.2.2", leg.Version)
+	rolled, err := g.l.rollBackPatch(leg, "exit_code", 1)
+	require.NoError(t, err)
+	require.True(t, rolled)
+	assert.Equal(t, []string{"v1.2.2"}, g.l.patchView().patch.Refused, "v1.2.1 ran before: not refused")
+	leg, err = g.l.c.Plan.Resolve(1001)
+	require.NoError(t, err)
+	assert.Equal(t, "v1.2.1", leg.Version)
+	assert.Contains(t, g.al.named("patch-failed")[0].Detail, "back_to=v1.2.1")
+}
+
 func TestPatchMetricsFollowTheWatcher(t *testing.T) {
 	g := newGateHarness(t)
 	m := metrics.New()
@@ -1543,7 +1579,7 @@ func TestPatchMetricsFollowTheWatcher(t *testing.T) {
 	require.NotNil(t, ledger)
 	assert.Contains(t, scrapeMetrics(t, m), `gnosupervisor_patch_state{state="waiting"} 1`, "sent, not applied yet")
 
-	require.NoError(t, g.l.applyPatch(ledger, 1000))
+	require.NoError(t, g.l.applyPatch(ledger, 1000, "v1.2.0"))
 	out = scrapeMetrics(t, m)
 	assert.Contains(t, out, `gnosupervisor_patch_state{state="applying"} 1`)
 	assert.Contains(t, out, "gnosupervisor_patch_apply_after_seconds 0\n", "applied: no apply time")

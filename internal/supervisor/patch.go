@@ -845,13 +845,13 @@ func (l *live) patchRecheck(ledger *upgrades.Ledger, height int64) (PatchState, 
 }
 
 // applyPatch restarts the node on the patch ledger offers, the node stopped
-// at height. The restart is recorded first, then the ledger stored, so that
+// at height running from. The restart is recorded first, then the ledger stored, so that
 // a restarted supervisor runs the patch too, then the plan replaced. A
 // crash between the two leaves Applying without the stored ledger: the old
 // release runs, and the next start clears the record (clearUnstoredPatch).
 // A patch that may no longer be applied, or whose ledger cannot be stored,
 // is not: the release that ran starts again.
-func (l *live) applyPatch(ledger *upgrades.Ledger, height int64) error {
+func (l *live) applyPatch(ledger *upgrades.Ledger, height int64, from string) error {
 	c := l.c
 	p, why := l.patchRecheck(ledger, height)
 	if why != "" {
@@ -872,11 +872,16 @@ func (l *live) applyPatch(ledger *upgrades.Ledger, height int64) error {
 			return false
 		}
 		st.Patch.Applying, st.Patch.ApplyHeight, st.Patch.AppliedAt, st.Patch.LastRestart = true, height, now, now
+		// The rollback goes back to from. The release recorded when the
+		// patch was announced may have changed since: the operator pinned
+		// another in --ledger, or the stored ledger was set aside.
+		st.Patch.From = from
 		applied = true
 		return true
 	}); err != nil {
 		return err
 	}
+	p.From = from
 	if !applied {
 		// Not reachable: only the run loop and the watcher, which leaves
 		// a prepared candidate alone, change it.
