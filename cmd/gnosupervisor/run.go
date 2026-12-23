@@ -662,7 +662,8 @@ func (b *byteSize) Set(v string) error {
 
 // noTrustedPeersErr says why a node with role may not run with no trusted
 // peer configured, or nil when it may. At run time a validator's patch also
-// waits until a trusted peer gives a height (the gate's not-in-sync).
+// waits until a trusted peer works at its height or ahead (the gate's
+// not-in-sync).
 func noTrustedPeersErr(role string, heal, autoPatch bool) error {
 	switch {
 	case role != supervisor.RoleValidator:

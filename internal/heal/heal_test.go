@@ -203,6 +203,14 @@ func TestWitnesses(t *testing.T) {
 	if got := d.Witnesses(s); got != 1 {
 		t.Fatalf("one trusted peer with a plausible height, got %d", got)
 	}
+	lagging := Sample{Height: 90, Working: 91, Peers: []Peer{{ID: "a", Working: 60}, {ID: "b", Working: 89}}}
+	if got := d.Witnesses(lagging); got != 0 {
+		t.Fatalf("peers behind the node see nothing ahead of it, got %d", got)
+	}
+	ahead := Sample{Height: 90, Working: 91, Peers: []Peer{{ID: "a", Working: 90}, {ID: "b", Working: 95}}}
+	if got := d.Witnesses(ahead); got != 2 {
+		t.Fatalf("one block behind, and ahead: both witnesses, got %d", got)
+	}
 	s.Peers = s.Peers[1:]
 	if got := d.Witnesses(s); got != 0 {
 		t.Fatalf("no witness, got %d", got)

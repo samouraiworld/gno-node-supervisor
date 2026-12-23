@@ -1021,7 +1021,7 @@ scenario_Q() {
 # ---------------------------------------------------------------- rolling patches (R..U)
 # The shortest timings the supervisor takes: a fetch a minute, no delay, a
 # window all day. A, the only validator, waits for no sentry.
-# A validator's patch waits until a trusted peer reports a height: W, a
+# A validator's patch waits until a trusted peer works at its height: W, a
 # native full node on OLD peered with A, is that peer (patch_sup).
 PATCH_ARGS=(--role validator --auto-patch --patch-ledger-url "http://127.0.0.1:$LEDGER_PORT/upgrades.json"
 	--patch-check-interval 1m --patch-delay 0 --patch-window 00:00-00:00)
