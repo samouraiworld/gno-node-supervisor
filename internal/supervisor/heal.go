@@ -594,9 +594,25 @@ func (d *downtime) down() (bool, time.Duration) {
 	return true, time.Since(d.since)
 }
 
+// patchDownGrace is how much longer than DowntimeAlertAfter a planned patch
+// restart may keep a validator down before validator-down: patch-applying
+// said it goes down.
+const patchDownGrace = 10 * time.Minute
+
+// validatorDownDue reports whether a validator down for downFor is worth
+// validator-down, after is DowntimeAlertAfter; applying: a patch restart is
+// under way.
+func validatorDownDue(down bool, downFor, after time.Duration, applying bool) bool {
+	if applying {
+		after += patchDownGrace
+	}
+	return down && downFor >= after
+}
+
 // watchDown alerts validator-down while a validator's gnoland has not run
-// for DowntimeAlertAfter, again every AlertRepeat (spec 4.5).
-func (c Config) watchDown(ctx context.Context, d *downtime) {
+// for DowntimeAlertAfter, again every AlertRepeat (spec 4.5). applying, when
+// set, reports whether a patch restart is under way.
+func (c Config) watchDown(ctx context.Context, d *downtime, applying func() bool) {
 	rep := newRepeater(&c)
 	t := time.NewTicker(c.PollInterval)
 	defer t.Stop()
@@ -610,7 +626,7 @@ func (c Config) watchDown(ctx context.Context, d *downtime) {
 		if h, _ := ReadHold(c.DataDir); h != nil {
 			down = false // stopped by the operator's hold, which alerted operator-hold
 		}
-		if !down || downFor < c.Heal.DowntimeAlertAfter {
+		if !validatorDownDue(down, downFor, c.Heal.DowntimeAlertAfter, down && applying != nil && applying()) {
 			rep.clear("validator-down")
 			continue
 		}

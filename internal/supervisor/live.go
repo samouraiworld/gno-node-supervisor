@@ -61,6 +61,23 @@ type live struct {
 
 	// confirm follows a restored node until it caught up, under mu.
 	confirming confirmation
+
+	// running is the leg the child runs, under mu; unset (no Version)
+	// while none runs. The patch watcher compares candidates with it.
+	running Leg
+	// patchApply carries, from the patch watcher to the run loop, the
+	// accepted ledger whose patch may restart the node now.
+	patchApply chan *upgrades.Ledger
+	// storeFailed is the patch (patchKey) whose ledger could not be stored,
+	// under mu: it is not handed to the run loop again in this run.
+	storeFailed string
+	// recheckRefused is the patch (patchKey) the run loop refused once the
+	// node stopped, under mu: it is not handed over again before the next
+	// accepted fetch.
+	recheckRefused string
+	// lastParams is the chain's halt params as the watcher last read them
+	// while the child runs, under mu; nil before the first read of a run.
+	lastParams *HaltParams
 }
 
 func prepKey(p Pending) string { return fmt.Sprintf("%d/%s", p.Height, p.Floor) }
@@ -562,6 +579,19 @@ func (l *live) resolveLeg(height int64) (Leg, error) {
 	case ledgerHalt == sw.Height:
 		if err := agree(); err != nil {
 			return Leg{}, err
+		}
+		// Resolve returns the range's version or one of its rolling
+		// patches, in increasing order: a version above the switch's is a
+		// rolling patch of the release the switch crossed to. It fixes that
+		// release, so it serves the range from now on, if the ledger pins
+		// that release where the node crossed with it.
+		if ledger.Version != sw.Version && versionAbove(ledger.Version, sw.Version) {
+			if e, ok := l.c.Plan.Ledger().Entry(sw.Version); ok && e.Version == sw.Version &&
+				e.Image.Digest != nil && *e.Image.Digest != sw.Digest {
+				return Leg{}, fmt.Errorf("the ledger pins %s at %s, the state file at %s: they disagree; stopping",
+					sw.Version, *e.Image.Digest, sw.Digest)
+			}
+			return ledger, nil
 		}
 		// Keep the ledger's range: it may record the next halt.
 		leg := ReleaseLeg(sw)

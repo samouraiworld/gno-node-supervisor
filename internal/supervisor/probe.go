@@ -30,8 +30,26 @@ type rpcProbe struct {
 	client *http.Client
 	// last is the height of the previous sample: the consensus dump, which
 	// copies the whole round state under the consensus lock, is read only
-	// when the height has not moved since. One watcher samples at a time.
+	// when the height has not moved since. Only heal's watcher calls Sample;
+	// the patch watcher calls SampleWithPeers, which leaves last alone.
 	last int64
+}
+
+// peerSampler is a Probe that can read the trusted peers' evidence on
+// demand, whether the height moved or not.
+type peerSampler interface {
+	SampleWithPeers(ctx context.Context) heal.Sample
+}
+
+// samplePeers is the patch gate's sample of the node: with the peers'
+// evidence when p can read it on demand. The gate patches only a node that
+// commits blocks, whose Sample carries no peer evidence, so without it the
+// "not behind its trusted peers" check would never apply.
+func samplePeers(ctx context.Context, p Probe) heal.Sample {
+	if ps, ok := p.(peerSampler); ok {
+		return ps.SampleWithPeers(ctx)
+	}
+	return p.Sample(ctx)
 }
 
 // Probe returns a reader of the running node's health over its RPC, or nil
@@ -117,6 +135,29 @@ type rpcPeerState struct {
 }
 
 func (p *rpcProbe) Sample(ctx context.Context) heal.Sample {
+	s := p.status(ctx)
+	if s.Err != nil {
+		return s
+	}
+	if s.Height != p.last {
+		p.last = s.Height // a new block: no need for peer evidence
+		return s
+	}
+	return p.dump(ctx, s)
+}
+
+// SampleWithPeers is Sample with the consensus dump read whatever the
+// height: the patch gate's sample, taken once a minute at most.
+func (p *rpcProbe) SampleWithPeers(ctx context.Context) heal.Sample {
+	s := p.status(ctx)
+	if s.Err != nil {
+		return s
+	}
+	return p.dump(ctx, s)
+}
+
+// status reads the node's /status into a sample.
+func (p *rpcProbe) status(ctx context.Context) heal.Sample {
 	s := heal.Sample{At: time.Now()}
 	var st rpcStatus
 	if err := getJSON(ctx, p.client, p.base+"/status", &st); err != nil {
@@ -132,10 +173,11 @@ func (p *rpcProbe) Sample(ctx context.Context) heal.Sample {
 	s.CatchingUp = st.Result.SyncInfo.CatchingUp
 	s.Validator = st.Result.ValidatorInfo.Address
 	s.VotingPower = int64(st.Result.ValidatorInfo.VotingPower)
-	if s.Height != p.last {
-		p.last = s.Height // a new block: no need for peer evidence
-		return s
-	}
+	return s
+}
+
+// dump adds the consensus dump's working height and peers to s.
+func (p *rpcProbe) dump(ctx context.Context, s heal.Sample) heal.Sample {
 	var dump rpcDump
 	// The dump holds the whole round state, proposed block included (up to
 	// tm2's block size, base64 in JSON, up to three times): far above the

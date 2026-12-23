@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -64,7 +65,23 @@ type runCfg struct {
 	maxRegression   int64
 	backupsKeep     int
 	expandRatio     float64
+
+	autoPatch     bool
+	patchURL      string
+	patchInterval time.Duration
+	patchWindow   string
+	patchDelay    time.Duration
+	patchAfter    string
+	patchSoak     time.Duration
 }
+
+// Defaults of the --auto-patch flags, shared with ignoredPatchFlags.
+const (
+	defaultPatchInterval = time.Hour
+	defaultPatchWindow   = "07:00-11:00"
+	defaultPatchDelay    = 24 * time.Hour
+	defaultPatchSoak     = 2 * time.Hour
+)
 
 func (c *runCfg) RegisterFlags(fs *flag.FlagSet) {
 	c.versionCheck.RegisterFlags(fs)
@@ -86,7 +103,7 @@ func (c *runCfg) RegisterFlags(fs *flag.FlagSet) {
 	fs.DurationVar(&c.haltConfirm, "halt-confirm-after", time.Minute, "how long the node must sit at a scheduled halt height before the halt is confirmed")
 
 	fs.BoolVar(&c.heal, "heal", false, "restart a node at the chain's tip that is stuck, within a restart budget; off: detect and alert only")
-	fs.StringVar(&c.role, "role", "", "the node's role: validator, sentry or snapshotter; required with --heal (a validator is never restarted without trusted peers, and is alerted when down or not signing)")
+	fs.StringVar(&c.role, "role", "", "the node's role: validator, sentry or snapshotter; required with --heal or --auto-patch (a validator is never restarted without trusted peers, and is alerted when down or not signing)")
 	fs.StringVar(&c.nodeName, "node-name", "", "the node's name in alerts (default: the host name)")
 	fs.StringVar(&c.trustedPeers, "trusted-peers", "", "comma-separated peer IDs whose heights count, beside the node's persistent_peers and private_peer_ids")
 	fs.DurationVar(&c.stuckAfter, "stuck-after", 10*time.Minute, "how long a node must commit no block, in the same condition, before heal acts or alerts")
@@ -107,6 +124,20 @@ func (c *runCfg) RegisterFlags(fs *flag.FlagSet) {
 	fs.IntVar(&c.backupsKeep, "backups-keep", 1, "moved-aside db/ and WAL directories kept once a restore is confirmed")
 	fs.Float64Var(&c.expandRatio, "snapshot-expand-ratio", 3, "estimated unpacked size of a snapshot, as a multiple of its archive's size (only the archive's size is published)")
 	fs.StringVar(&c.metricsAddr, "metrics-addr", "", "serve Prometheus metrics on this address, e.g. 127.0.0.1:9464 (default: off)")
+
+	fs.BoolVar(&c.autoPatch, "auto-patch", false,
+		"apply the rolling patches of the release the node runs, from the chain's published ledger, after --patch-delay and inside --patch-window; needs --role")
+	fs.StringVar(&c.patchURL, "patch-ledger-url", "",
+		"where the chain's ledger is fetched from (default: gno's chain/mainnet branch, for gnoland-1 and onyx-1 only); "+
+			"only https:// URLs, or http://127.0.0.1 and http://[::1] for a local devnet (not localhost)")
+	fs.DurationVar(&c.patchInterval, "patch-check-interval", defaultPatchInterval, "how often the ledger is fetched, plus up to 10% jitter; at least 1m")
+	fs.StringVar(&c.patchWindow, "patch-window", defaultPatchWindow,
+		"the time of day a patch may restart the node, HH:MM-HH:MM in UTC, every day; it may wrap past midnight; the same start and end is all day")
+	fs.DurationVar(&c.patchDelay, "patch-delay", defaultPatchDelay,
+		"how long after its announcement (patch-available) a patch may restart the node: the time to veto it with gnosupervisor patch-veto")
+	fs.StringVar(&c.patchAfter, "patch-after", "",
+		"validator only: comma-separated RPC URLs of its sentries; it patches only once all of them run the patch, in sync, for --patch-soak")
+	fs.DurationVar(&c.patchSoak, "patch-soak", defaultPatchSoak, "with --patch-after: how long the sentries must run the patch, in sync, before the validator does")
 }
 
 var platformRE = regexp.MustCompile(`^[a-z0-9]+/[a-z0-9]+$`)
@@ -139,6 +170,13 @@ while the trusted peers are at its height (a network stall). Restarts are
 counted in the state file: at most --max-restarts-per-hour. Alerts are log
 lines, and JSON posted to the webhook URL read from --webhook-url-file or
 GNOSUPERVISOR_WEBHOOK_URL when set.
+
+With --auto-patch, the chain's ledger is fetched every --patch-check-interval
+from gno's published copy (or --patch-ledger-url). A rolling patch of the
+release the node runs, signed like a live halt's release, is announced, then
+applied after --patch-delay, inside --patch-window, when no halt is near and
+the node is in sync; a validator with --patch-after waits for its sentries.
+A patch that keeps exiting is rolled back. gnosupervisor patch-veto stops it.
 
 Arguments after -- are passed to gnoland start, except --data-dir, --genesis
 and --gnoroot-dir, which the supervisor sets.`,
@@ -222,6 +260,10 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 	}
 	if c.stuckAfter < time.Minute {
 		return errors.New("--stuck-after must be at least 1m")
+	}
+	window, followers, err := c.checkPatchFlags()
+	if err != nil {
+		return err
 	}
 	if c.nodeName == "" {
 		c.nodeName, _ = os.Hostname()
@@ -388,6 +430,36 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		log.Warn("the release check runs as nobody, which other processes on the host may share: set --version-check-user to a uid and gid of its own", "uid", sandbox.UID, "gid", sandbox.GID)
 	}
 
+	patch := supervisor.PatchConfig{
+		Enabled:   c.autoPatch,
+		Interval:  c.patchInterval,
+		Delay:     c.patchDelay,
+		Window:    window,
+		Followers: followers,
+		Soak:      c.patchSoak,
+		// The tag of the entry's own image repository, through the client
+		// the images are pulled with: --registry rewrites it the same way.
+		ResolveTag: func(ctx context.Context, ref, version string) (string, error) {
+			r, err := oci.ParseRef(ref)
+			if err != nil {
+				return "", err
+			}
+			return client.ResolveTag(ctx, r, version)
+		},
+	}
+	if c.autoPatch {
+		if patch.URL, err = patchLedgerURL(c.patchURL, plan.ChainID()); err != nil {
+			return err
+		}
+		if probe == nil {
+			log.Warn("auto-patch: the node's RPC does not listen on TCP: its sync cannot be read, so no patch is applied")
+		}
+		log.Info("auto-patch", "ledger_url", supervisor.RedactPatchURL(patch.URL), "check_interval", c.patchInterval, "delay", c.patchDelay,
+			"window_utc", c.patchWindow, "patch_after", len(followers), "soak", c.patchSoak)
+	} else if ignored := c.ignoredPatchFlags(); len(ignored) > 0 {
+		log.Warn("patch flags given without --auto-patch do nothing: no patch is fetched nor applied", "flags", strings.Join(ignored, " "))
+	}
+
 	return supervisor.Run(ctx, supervisor.Config{
 		Plan:        plan,
 		Node:        node,
@@ -415,6 +487,7 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		StuckAfter:        2 * time.Minute,
 		StallAfter:        10 * time.Minute,
 		ContinueAfterHalt: c.continueAt,
+		Patch:             patch,
 
 		Heal: supervisor.HealConfig{
 			Enabled:            c.heal,
@@ -442,6 +515,92 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		Stderr: io.Err(),
 		Log:    log,
 	})
+}
+
+// checkPatchFlags checks the --auto-patch flags that need no ledger, and
+// returns the window and the followers they give.
+func (c *runCfg) checkPatchFlags() (supervisor.PatchWindow, []string, error) {
+	var none supervisor.PatchWindow
+	switch {
+	case c.autoPatch && c.role == "":
+		return none, nil, errors.New("--auto-patch needs --role validator, sentry or snapshotter: a validator follows its sentries")
+	case c.patchAfter != "" && c.role != supervisor.RoleValidator:
+		return none, nil, errors.New("--patch-after: only a validator follows its sentries (--role validator)")
+	case c.patchInterval < time.Minute:
+		return none, nil, errors.New("--patch-check-interval must be at least 1m")
+	case c.patchDelay < 0:
+		return none, nil, errors.New("--patch-delay must be 0 or more")
+	case c.patchSoak < 0:
+		return none, nil, errors.New("--patch-soak must be 0 or more")
+	}
+	if c.patchURL != "" {
+		if err := supervisor.ValidPatchURL(c.patchURL); err != nil {
+			return none, nil, fmt.Errorf("--patch-ledger-url: %w", err)
+		}
+	}
+	window, err := supervisor.ParsePatchWindow(c.patchWindow)
+	if err != nil {
+		return none, nil, fmt.Errorf("--patch-window: %w", err)
+	}
+	followers, err := patchFollowers(c.patchAfter)
+	if err != nil {
+		return none, nil, err
+	}
+	return window, followers, nil
+}
+
+// ignoredPatchFlags names the patch flags set away from their default while
+// --auto-patch is off: a validator given --patch-after alone would
+// otherwise believe it follows its sentries.
+func (c *runCfg) ignoredPatchFlags() []string {
+	if c.autoPatch {
+		return nil
+	}
+	var out []string
+	for _, f := range []struct {
+		name string
+		set  bool
+	}{
+		{"--patch-ledger-url", c.patchURL != ""},
+		{"--patch-check-interval", c.patchInterval != defaultPatchInterval},
+		{"--patch-window", c.patchWindow != defaultPatchWindow},
+		{"--patch-delay", c.patchDelay != defaultPatchDelay},
+		{"--patch-after", c.patchAfter != ""},
+		{"--patch-soak", c.patchSoak != defaultPatchSoak},
+	} {
+		if f.set {
+			out = append(out, f.name)
+		}
+	}
+	return out
+}
+
+// patchLedgerURL is the ledger URL --auto-patch fetches: the operator's, or
+// the one gno publishes for chainID.
+func patchLedgerURL(flagURL, chainID string) (string, error) {
+	if flagURL != "" {
+		return flagURL, nil
+	}
+	return supervisor.DefaultPatchURL(chainID)
+}
+
+// patchFollowers parses --patch-after: RPC URLs, http or https (a sentry's
+// RPC is often on a private network). A URL with credentials is refused:
+// the URLs are quoted in alerts.
+func patchFollowers(list string) ([]string, error) {
+	if list == "" {
+		return nil, nil
+	}
+	var out []string
+	for _, raw := range strings.Split(list, ",") {
+		raw = strings.TrimSpace(raw)
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			return nil, fmt.Errorf("--patch-after %q: want an http:// or https:// RPC URL, with no credentials", raw)
+		}
+		out = append(out, raw)
+	}
+	return out, nil
 }
 
 // newVerifier loads the release policy for chainID and logs it: which

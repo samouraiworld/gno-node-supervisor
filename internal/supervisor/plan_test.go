@@ -75,6 +75,128 @@ func TestResolvePendingRollingPatch(t *testing.T) {
 	assert.Equal(t, "v1.1.0", leg.Version)
 }
 
+// A refused rolling patch is passed over for the one before it; the range's
+// own release is never refused, so the range always has a leg.
+func TestPlanResolveSkipsRefused(t *testing.T) {
+	t.Parallel()
+	p := newPlan(fixtureLedger(t, testSHA,
+		fixtureEntry{version: "v1.0.0"},
+		fixtureEntry{version: "v1.1.0", halt: 100},
+		fixtureEntry{version: "v1.1.1", halt: rolling},
+		fixtureEntry{version: "v1.1.2", halt: rolling},
+	))
+	for _, tc := range []struct {
+		refused []string
+		version string
+	}{
+		{nil, "v1.1.2"},
+		{[]string{"v1.1.2"}, "v1.1.1"},
+		{[]string{"v1.1.0"}, "v1.1.2"},
+		{[]string{"v1.1.0", "v1.1.1", "v1.1.2"}, "v1.1.0"},
+	} {
+		p.SetRefused(tc.refused)
+		leg, err := p.Resolve(150)
+		require.NoError(t, err, "refused %v", tc.refused)
+		assert.Equal(t, tc.version, leg.Version, "refused %v", tc.refused)
+		assert.Equal(t, tc.version, leg.Entry.Version, "refused %v", tc.refused)
+	}
+}
+
+// A ledger that replaces the plan keeps the refusals and the versions the
+// operator's ledger pinned: a patch it adds is signed, the others are not.
+func TestPlanReplaceMarksUnpinnedSigned(t *testing.T) {
+	t.Parallel()
+	entries := []fixtureEntry{
+		{version: "v1.0.0"},
+		{version: "v1.1.0", halt: 100},
+		{version: "v1.1.1", halt: rolling},
+	}
+	p := newPlan(fixtureLedger(t, testSHA, entries...))
+	leg, err := p.Resolve(150)
+	require.NoError(t, err)
+	assert.Equal(t, "v1.1.1", leg.Version)
+	assert.False(t, leg.Signed)
+
+	next := fixtureLedger(t, testSHA, append(entries, fixtureEntry{version: "v1.1.2", halt: rolling})...)
+	p.SetRefused([]string{"v1.1.2"})
+	p.Replace(next)
+	assert.Same(t, next, p.Ledger())
+	assert.True(t, p.Pinned("v1.1.1"))
+	assert.False(t, p.Pinned("v1.1.2"))
+
+	leg, err = p.Resolve(150)
+	require.NoError(t, err)
+	assert.Equal(t, "v1.1.1", leg.Version, "the refusal outlives the replacement")
+	assert.False(t, leg.Signed)
+
+	p.SetRefused(nil)
+	leg, err = p.Resolve(150)
+	require.NoError(t, err)
+	assert.Equal(t, "v1.1.2", leg.Version)
+	assert.True(t, leg.Signed)
+
+	leg, err = p.Resolve(50)
+	require.NoError(t, err)
+	assert.Equal(t, "v1.0.0", leg.Version)
+	assert.False(t, leg.Signed)
+}
+
+// The watcher resolves legs while the plan is replaced: run under -race.
+func TestPlanReplaceWhileResolving(t *testing.T) {
+	t.Parallel()
+	entries := []fixtureEntry{{version: "v1.0.0"}, {version: "v1.1.0", halt: 100}}
+	a := fixtureLedger(t, testSHA, entries...)
+	b := fixtureLedger(t, testSHA, append(entries, fixtureEntry{version: "v1.1.1", halt: rolling})...)
+	p := newPlan(a)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			if i%2 == 0 {
+				p.Replace(b)
+			} else {
+				p.Replace(a)
+			}
+			p.SetRefused([]string{"v1.1.1"})
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		leg, err := p.Resolve(150)
+		require.NoError(t, err)
+		assert.Contains(t, []string{"v1.1.0", "v1.1.1"}, leg.Version)
+		_ = p.HaltAt(100)
+		_ = p.ChainID()
+	}
+	<-done
+}
+
+// A newer ledger that gives a pinned version another digest does not carry
+// the operator's pin over to it: that digest is checked as any other.
+func TestPlanReplaceChangedDigestSigned(t *testing.T) {
+	t.Parallel()
+	entries := []fixtureEntry{
+		{version: "v1.0.0"},
+		{version: "v1.1.0", halt: 100},
+		{version: "v1.1.1", halt: rolling},
+	}
+	p := newPlan(fixtureLedger(t, testSHA, entries...))
+	next := fixtureLedger(t, testSHA, entries...)
+	other := "sha256:" + strings.Repeat("e", 64)
+	next.Upgrades[2].Image.Digest = &other
+	p.Replace(next)
+
+	leg, err := p.Resolve(150)
+	require.NoError(t, err)
+	assert.Equal(t, "v1.1.1", leg.Version)
+	assert.Equal(t, other, *leg.Entry.Image.Digest)
+	assert.True(t, leg.Signed)
+	assert.True(t, p.Pinned("v1.1.1"), "the operator's ledger pins the version")
+
+	leg, err = p.Resolve(50)
+	require.NoError(t, err)
+	assert.False(t, leg.Signed, "an unchanged entry stays pinned")
+}
+
 // The mainnet ledger, resolved at its edges: the joining path VALIDATOR.md
 // and UPGRADES.md describe, with rolling patches serving their ranges.
 // testdata/mainnet.gno.land/upgrades.json is a copy of gno's

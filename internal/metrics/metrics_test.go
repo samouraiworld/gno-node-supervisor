@@ -72,6 +72,10 @@ func TestNilMetrics(t *testing.T) {
 	m.Alert("x")
 	m.Missed(1)
 	m.PlannedRemoval(time.Now())
+	m.PatchCandidate("v1")
+	m.PatchApplyAfter(time.Now())
+	m.PatchState("waiting")
+	m.PatchSourceOK(time.Now())
 }
 
 func TestPlannedRemovalMetric(t *testing.T) {
@@ -125,4 +129,43 @@ func TestMetricsServedOnceKnown(t *testing.T) {
 	out = scrape(t, m)
 	assert.Contains(t, out, "gnosupervisor_validator_in_set 0")
 	assert.Contains(t, out, "gnosupervisor_version_sandbox_ok 1")
+}
+
+// The patch gauges are served once auto-patch reports: a node without it
+// has none.
+func TestPatchMetrics(t *testing.T) {
+	t.Parallel()
+	m := New()
+	assert.NotContains(t, scrape(t, m), "gnosupervisor_patch_")
+
+	m.PatchState("waiting")
+	m.PatchCandidate("v1.8.1")
+	m.PatchApplyAfter(time.Unix(1800000000, 0))
+	m.PatchSourceOK(time.Unix(1700000000, 0))
+	out := scrape(t, m)
+	for _, want := range []string{
+		`gnosupervisor_patch_candidate_info{version="v1.8.1"} 1`,
+		`gnosupervisor_patch_apply_after_seconds 1.8e+09`,
+		`gnosupervisor_patch_state{state="waiting"} 1`,
+		`gnosupervisor_patch_source_last_ok_seconds 1.7e+09`,
+	} {
+		assert.Contains(t, out, want)
+	}
+
+	m.PatchState("applying")
+	m.PatchCandidate("v1.8.2")
+	out = scrape(t, m)
+	assert.Contains(t, out, `gnosupervisor_patch_state{state="applying"} 1`)
+	assert.NotContains(t, out, `state="waiting"`, "one state at a time")
+	assert.NotContains(t, out, `version="v1.8.1"`)
+
+	m.PatchState("")
+	m.PatchCandidate("")
+	m.PatchApplyAfter(time.Time{})
+	m.PatchSourceOK(time.Time{})
+	out = scrape(t, m)
+	assert.Contains(t, out, `gnosupervisor_patch_state{state="none"} 1`)
+	assert.NotContains(t, out, "gnosupervisor_patch_candidate_info{")
+	assert.Contains(t, out, "gnosupervisor_patch_apply_after_seconds 0")
+	assert.Contains(t, out, "gnosupervisor_patch_source_last_ok_seconds 0")
 }

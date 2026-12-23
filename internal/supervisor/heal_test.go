@@ -411,7 +411,7 @@ func TestWatchDown(t *testing.T) {
 	d.set(true)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { c.watchDown(ctx, d); close(done) }()
+	go func() { c.watchDown(ctx, d, nil); close(done) }()
 	time.Sleep(60 * time.Millisecond)
 	assert.Empty(t, al.named("validator-down"), "up")
 	d.set(false)

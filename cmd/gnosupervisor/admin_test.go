@@ -242,3 +242,90 @@ func TestHoldAndUnhold(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, supervisor.HoldFile), []byte("garbage"), 0o600))
 	require.ErrorContains(t, run(newHoldCmd), "cannot be read (it holds all the same)")
 }
+
+func TestPatchVetoCmd(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) error {
+		return newPatchVetoCmd(commands.NewTestIO()).ParseAndRun(context.Background(), append([]string{"--data-dir", dir}, args...))
+	}
+	require.ErrorContains(t, run(), "is not a supervisor's data directory")
+	lock, err := supervisor.Lock(dir)
+	require.NoError(t, err)
+	defer lock.Close() // beside a running supervisor
+
+	require.ErrorContains(t, run("--cancel"), "no patch veto is set")
+	require.ErrorContains(t, run("--version", "1.2.3"), "not a release tag")
+	require.ErrorContains(t, run("--cancel", "--version", "v1.2.3"), "--cancel")
+	require.NoError(t, run("--version", "v1.2.3-rc.1", "--reason", "bad"))
+	v, err := supervisor.ReadPatchVeto(dir)
+	require.NoError(t, err)
+	require.NotNil(t, v)
+	assert.Equal(t, "v1.2.3-rc.1", v.Version)
+	// Again: replaced, exit 0.
+	require.NoError(t, run("--reason", "all"))
+	v, err = supervisor.ReadPatchVeto(dir)
+	require.NoError(t, err)
+	assert.Empty(t, v.Version)
+	assert.Equal(t, "all", v.Reason)
+
+	tio := commands.NewTestIO()
+	out := &strings.Builder{}
+	tio.SetOut(commands.WriteNopCloser(out))
+	require.NoError(t, newStatusCmd(tio).ParseAndRun(context.Background(), []string{"--data-dir", dir}))
+	assert.Contains(t, out.String(), `"patch"`)
+	assert.Contains(t, out.String(), `"veto"`)
+
+	require.NoError(t, run("--cancel"))
+	require.ErrorContains(t, run("--cancel"), "no patch veto is set")
+}
+
+func TestResumePatch(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) error {
+		return newResumeCmd(commands.NewTestIO()).ParseAndRun(context.Background(), append([]string{"--data-dir", dir}, args...))
+	}
+	ledger := filepath.Join(dir, supervisor.StoredLedgerFile)
+	require.NoError(t, os.WriteFile(ledger, []byte("{}"), 0o600))
+	st := &supervisor.State{Patch: &supervisor.PatchState{Version: "v1.2.4", Refused: []string{"x"}, Withdrawn: "v1.2.5"}}
+	require.NoError(t, st.Save(dir))
+	require.NoError(t, run("--patch"))
+	got, err := supervisor.LoadState(dir)
+	require.NoError(t, err)
+	require.NotNil(t, got.Patch)
+	assert.Equal(t, "v1.2.4", got.Patch.Version)
+	assert.Empty(t, got.Patch.Refused)
+	assert.Empty(t, got.Patch.Withdrawn)
+	_, err = os.Stat(ledger)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	// Nothing left to clear is not an error.
+	require.NoError(t, run("--patch"))
+}
+
+func TestStatusShowsThePatch(t *testing.T) {
+	dir := t.TempDir()
+	at := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	st := &supervisor.State{
+		Patch:  &supervisor.PatchState{Version: "v1.2.4", Digest: "sha256:aa", SeenAt: at, Ready: true},
+		Source: &supervisor.PatchSource{URL: "https://example.org/u.json", LastOK: at, LastTry: at, LastResult: "ok"},
+	}
+	require.NoError(t, st.Save(dir))
+	tio := commands.NewTestIO()
+	out := &strings.Builder{}
+	tio.SetOut(commands.WriteNopCloser(out))
+	require.NoError(t, newStatusCmd(tio).ParseAndRun(context.Background(), []string{"--data-dir", dir}))
+	var got map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &got))
+	p, ok := got["patch"].(map[string]any)
+	require.True(t, ok, out.String())
+	assert.Equal(t, "https://example.org/u.json", p["source"])
+	assert.Equal(t, "ok", p["last_fetch_result"])
+	assert.Equal(t, "v1.2.4@sha256:aa", p["candidate"])
+	assert.Equal(t, "ready", p["state"])
+	assert.Contains(t, p, "seen_at")
+
+	// A state file of an older supervisor: no patch object.
+	require.NoError(t, (&supervisor.State{}).Save(dir))
+	out.Reset()
+	require.NoError(t, newStatusCmd(tio).ParseAndRun(context.Background(), []string{"--data-dir", dir}))
+	assert.NotContains(t, out.String(), `"patch"`)
+}

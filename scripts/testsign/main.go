@@ -12,7 +12,9 @@
 //	    a registry without the referrers API (referrers tag sha256-<hex>)
 //	testsign ledger --out upgrades.json --genesis genesis.json --chain-id dev
 //	                --version vX.Y.Z --image-digest sha256:... [--binary path]
-//	    write a one-entry (genesis) ledger that passes Ledger.Validate
+//	                [--rolling vX.Y.Z@sha256:...]...
+//	    write a ledger that passes Ledger.Validate: the genesis entry, then
+//	    one kind: rolling entry per --rolling, in the order given
 //	testsign dbheight --data-dir D
 //	    print the committed height of the stopped node on D, read offline
 //	    the way gnosupervisor reads it (a snapshot's index announces it)
@@ -32,6 +34,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -358,6 +361,9 @@ func digestOf(b []byte) string {
 
 // ---------------------------------------------------------------- ledger
 
+// rollingRE is a --rolling value; Ledger.Validate checks the version.
+var rollingRE = regexp.MustCompile(`^v[^@]+@sha256:[0-9a-f]{64}$`)
+
 func cmdLedger(args []string) error {
 	fs := flag.NewFlagSet("ledger", flag.ExitOnError)
 	out := fs.String("out", "upgrades.json", "ledger file to write")
@@ -368,6 +374,14 @@ func cmdLedger(args []string) error {
 	imageRepo := fs.String("image-repo", "ghcr.io/gnolang/gno/gnoland", "image repository of the release")
 	commit := fs.String("commit", defaultCommit, "gno commit of the release (40 hex)")
 	binary := fs.String("binary", "", "gnoland binary, for the binaries checksum (optional)")
+	var rollings []string
+	fs.Func("rolling", "a rolling release after the genesis, vX.Y.Z@sha256:<hex> (repeatable)", func(v string) error {
+		if !rollingRE.MatchString(v) {
+			return fmt.Errorf("%q is not vX.Y.Z@sha256:<64 hex>", v)
+		}
+		rollings = append(rollings, v)
+		return nil
+	})
 	_ = fs.Parse(args)
 	if *genesis == "" || *version == "" || *digest == "" {
 		return errors.New("--genesis, --version and --image-digest are required")
@@ -396,22 +410,31 @@ func cmdLedger(args []string) error {
 		s := sha256.Sum256(b)
 		binSum = hex.EncodeToString(s[:])
 	}
+	entry := func(kind upgrades.Kind, version, digest, binSum string) upgrades.Entry {
+		return upgrades.Entry{
+			Kind:    kind,
+			Version: version,
+			Commit:  *commit,
+			Image:   upgrades.Image{Ref: *imageRepo + ":" + version, Digest: &digest},
+			Binaries: map[string]string{
+				"linux/amd64": "https://github.com/gnolang/gno/releases/download/" + version +
+					"/gnoland_linux_amd64?checksum=sha256:" + binSum,
+			},
+			Release: "https://github.com/gnolang/gno/releases/tag/" + version,
+		}
+	}
 	l := &upgrades.Ledger{
 		SchemaVersion: upgrades.SchemaVersion,
 		ChainID:       *chainID,
 		GenesisSHA256: hex.EncodeToString(gsum[:]),
 		GenesisTime:   gdoc.GenesisTime.UTC(),
-		Upgrades: []upgrades.Entry{{
-			Kind:    upgrades.KindGenesis,
-			Version: *version,
-			Commit:  *commit,
-			Image:   upgrades.Image{Ref: *imageRepo + ":" + *version, Digest: digest},
-			Binaries: map[string]string{
-				"linux/amd64": "https://github.com/gnolang/gno/releases/download/" + *version +
-					"/gnoland_linux_amd64?checksum=sha256:" + binSum,
-			},
-			Release: "https://github.com/gnolang/gno/releases/tag/" + *version,
-		}},
+		Upgrades:      []upgrades.Entry{entry(upgrades.KindGenesis, *version, *digest, binSum)},
+	}
+	// The supervisor runs a rolling release from its image only: the
+	// binaries checksum is a placeholder that keeps the entry built.
+	for _, r := range rollings {
+		v, d, _ := strings.Cut(r, "@")
+		l.Upgrades = append(l.Upgrades, entry(upgrades.KindRolling, v, d, strings.Repeat("0", 64)))
 	}
 	if err := l.Validate(); err != nil {
 		return fmt.Errorf("ledger does not validate: %w", err)

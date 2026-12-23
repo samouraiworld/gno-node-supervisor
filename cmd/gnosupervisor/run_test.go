@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"flag"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/gnolang/gno/tm2/pkg/commands"
 )
@@ -35,6 +37,28 @@ func TestRunFlags(t *testing.T) {
 		"plain http source": {[]string{"--ledger", "/nonexistent/upgrades.json", "--snapshot-source", "http://example.org"}, "read ledger"},
 		"webhook url file gone": {[]string{"--ledger", "/nonexistent/upgrades.json", "--webhook-url-file", "/nonexistent/webhook-url"},
 			"--webhook-url-file"},
+		"auto-patch, no role": {[]string{"--ledger", "x", "--auto-patch"}, "--auto-patch needs --role"},
+		"patch after, sentry": {[]string{"--ledger", "x", "--auto-patch", "--role", "sentry", "--patch-after", "http://10.0.0.2:26657"},
+			"--patch-after: only a validator"},
+		"patch after, no role": {[]string{"--ledger", "x", "--patch-after", "http://10.0.0.2:26657"}, "--patch-after: only a validator"},
+		"patch after, not a URL": {[]string{"--ledger", "x", "--auto-patch", "--role", "validator", "--patch-after", "http://10.0.0.2:26657,sentry-2"},
+			`--patch-after "sentry-2"`},
+		"patch after, empty item": {[]string{"--ledger", "x", "--auto-patch", "--role", "validator", "--patch-after", "http://10.0.0.2:26657,"},
+			`--patch-after ""`},
+		"patch ledger, plain http": {[]string{"--ledger", "x", "--patch-ledger-url", "http://example.org/upgrades.json"}, "--patch-ledger-url"},
+		"patch ledger, localhost":  {[]string{"--ledger", "x", "--patch-ledger-url", "http://localhost:8080/upgrades.json"}, "must be https"},
+		"patch ledger, no host":    {[]string{"--ledger", "x", "--patch-ledger-url", "https:///upgrades.json"}, "must be https"},
+		"patch ledger, loopback": {[]string{"--ledger", "/nonexistent/upgrades.json", "--patch-ledger-url", "http://127.0.0.1:8080/upgrades.json"},
+			"read ledger"},
+		"patch ledger, loopback v6": {[]string{"--ledger", "/nonexistent/upgrades.json", "--patch-ledger-url", "http://[::1]:8080/upgrades.json"},
+			"read ledger"},
+		"patch window":           {[]string{"--ledger", "x", "--patch-window", "7-11"}, "--patch-window"},
+		"patch window, 24:00":    {[]string{"--ledger", "x", "--patch-window", "07:00-24:00"}, "--patch-window"},
+		"patch interval":         {[]string{"--ledger", "x", "--patch-check-interval", "59s"}, "--patch-check-interval must be at least 1m"},
+		"patch delay negative":   {[]string{"--ledger", "x", "--patch-delay", "-1s"}, "--patch-delay must be 0 or more"},
+		"patch soak negative":    {[]string{"--ledger", "x", "--patch-soak", "-1s"}, "--patch-soak must be 0 or more"},
+		"patch flags, defaults":  {[]string{"--ledger", "/nonexistent/upgrades.json", "--auto-patch", "--role", "sentry"}, "read ledger"},
+		"patch after, validator": {[]string{"--ledger", "/nonexistent/upgrades.json", "--auto-patch", "--role", "validator", "--patch-after", "http://10.0.0.2:26657, https://sentry-2.example.org"}, "read ledger"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -57,4 +81,51 @@ func TestByteSize(t *testing.T) {
 		var b byteSize
 		assert.Error(t, b.Set(in), in)
 	}
+}
+
+func TestPatchLedgerURL(t *testing.T) {
+	t.Parallel()
+	got, err := patchLedgerURL("", "gnoland-1")
+	require.NoError(t, err)
+	assert.Equal(t, "https://raw.githubusercontent.com/gnolang/gno/chain/mainnet/misc/deployments/mainnet.gno.land/upgrades.json", got)
+	got, err = patchLedgerURL("", "onyx-1")
+	require.NoError(t, err)
+	assert.Equal(t, "https://raw.githubusercontent.com/gnolang/gno/chain/mainnet/misc/deployments/onyx.gno.land/upgrades.json", got)
+	_, err = patchLedgerURL("", "test11")
+	assert.ErrorContains(t, err, "set --patch-ledger-url")
+	got, err = patchLedgerURL("https://ledger.example.org/upgrades.json", "test11")
+	require.NoError(t, err)
+	assert.Equal(t, "https://ledger.example.org/upgrades.json", got)
+}
+
+func TestPatchFollowers(t *testing.T) {
+	t.Parallel()
+	got, err := patchFollowers(" http://10.0.0.2:26657 ,https://sentry-2.example.org/")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"http://10.0.0.2:26657", "https://sentry-2.example.org/"}, got)
+	got, err = patchFollowers("")
+	require.NoError(t, err)
+	assert.Empty(t, got)
+	for _, bad := range []string{"ftp://x", "10.0.0.2:26657", "http://", ",", "http://u:p@x"} {
+		_, err := patchFollowers(bad)
+		assert.Error(t, err, bad)
+	}
+}
+
+// Patch flags given without --auto-patch do nothing: they are named in a
+// warning at start.
+func TestIgnoredPatchFlags(t *testing.T) {
+	t.Parallel()
+	parse := func(args ...string) *runCfg {
+		c := &runCfg{}
+		fs := flag.NewFlagSet("run", flag.ContinueOnError)
+		c.RegisterFlags(fs)
+		require.NoError(t, fs.Parse(args))
+		return c
+	}
+	assert.Empty(t, parse().ignoredPatchFlags())
+	assert.Empty(t, parse("--auto-patch", "--patch-after", "http://10.0.0.2:26657").ignoredPatchFlags())
+	assert.Equal(t, []string{"--patch-ledger-url", "--patch-check-interval", "--patch-window", "--patch-delay", "--patch-after", "--patch-soak"},
+		parse("--patch-ledger-url", "https://x.example.org/u.json", "--patch-check-interval", "2h", "--patch-window", "08:00-09:00",
+			"--patch-delay", "1h", "--patch-after", "http://10.0.0.2:26657", "--patch-soak", "1h").ignoredPatchFlags())
 }

@@ -52,7 +52,13 @@ type fakeChain struct {
 	CrashAt int64       `json:"crash_at"` // exit 1 once before this block
 	// CrashFrom: every start at or above this height exits 1 at once.
 	CrashFrom int64 `json:"crash_from"`
-	PanicAt   int64 `json:"panic_at"` // exit 2 after this block, every time
+	// CrashVersion: every start of this version exits with CrashCode (1
+	// when unset) once it has committed CrashBlocks blocks, at once when
+	// CrashBlocks is 0. Code 2 is a Go panic, which a halt also is.
+	CrashVersion string `json:"crash_version"`
+	CrashCode    int    `json:"crash_code"`
+	CrashBlocks  int64  `json:"crash_blocks"`
+	PanicAt      int64  `json:"panic_at"` // exit 2 after this block, every time
 	// Once it panicked at PanicAt, every later start exits with this code
 	// (a kill, a timeout): not gnoland's refusal.
 	AfterPanic int `json:"after_panic"`
@@ -67,6 +73,9 @@ type fakeChain struct {
 	// polls, so it sees heights only when they last.
 	SlowFrom int64 `json:"slow_from"`
 	BlockMs  int   `json:"block_ms"`
+	// StopWhileSlow: SIGTERM during a slow block stops it (exit 0), as
+	// gnoland does; otherwise it is read at the tip only.
+	StopWhileSlow bool `json:"stop_while_slow"`
 	// SnapshotTip is the tip of a node started on a restored snapshot (its
 	// db holds a "snapshot" file).
 	SnapshotTip int64 `json:"snapshot_tip"`
@@ -142,6 +151,14 @@ func fakeGnoland(args []string) int {
 	}
 	h := readHeight(*dataDir)
 	logRun(*dataDir, fmt.Sprintf("start %s %d", version, h))
+	crashCode := chain.CrashCode
+	if crashCode == 0 {
+		crashCode = 1
+	}
+	if chain.CrashVersion == version && chain.CrashBlocks == 0 {
+		fmt.Fprintf(os.Stderr, "panic: %s crashes at start\n", version)
+		return crashCode
+	}
 	// What /status reports, while the process runs.
 	rpc := filepath.Join(*dataDir, "rpc")
 	os.WriteFile(rpc, []byte(version), 0o644)
@@ -205,13 +222,25 @@ func fakeGnoland(args []string) int {
 			}
 		}
 		if chain.SlowFrom > 0 && b >= chain.SlowFrom {
-			time.Sleep(time.Duration(chain.BlockMs) * time.Millisecond)
+			if chain.StopWhileSlow {
+				select {
+				case <-term:
+					return 0
+				case <-time.After(time.Duration(chain.BlockMs) * time.Millisecond):
+				}
+			} else {
+				time.Sleep(time.Duration(chain.BlockMs) * time.Millisecond)
+			}
 		}
 		if !runs(chain, b, version) {
 			fmt.Fprintf(os.Stderr, "wrong Block.Header.AppHash at %d\n", b)
 			return 1
 		}
 		writeHeight(*dataDir, b)
+		if chain.CrashVersion == version && b == h+chain.CrashBlocks {
+			fmt.Fprintf(os.Stderr, "panic: %s crashes after block %d\n", version, b)
+			return crashCode
+		}
 		for _, halt := range chain.Halts {
 			if halt.Height == b && b >= chain.Past {
 				if chain.StayAtHalt || chain.StayAt == b {
@@ -269,6 +298,7 @@ type fakeArtifacts struct {
 	dir      string
 	mu       sync.Mutex
 	prepared []string
+	legs     []Leg // the legs Prepare was given
 	fail     map[string]error
 }
 
@@ -276,6 +306,7 @@ func (f *fakeArtifacts) Prepare(_ context.Context, leg Leg) (Artifact, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.prepared = append(f.prepared, leg.Version)
+	f.legs = append(f.legs, leg)
 	if err := f.fail[leg.Version]; err != nil {
 		return Artifact{}, err
 	}
