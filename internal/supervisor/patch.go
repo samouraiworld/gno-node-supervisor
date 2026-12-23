@@ -696,13 +696,9 @@ func (w *patchWatch) inputs(ctx context.Context, now time.Time, p PatchState) pa
 		hp, err := c.HaltParams(ctx)
 		in.haltHeight, in.haltErr = hp.Height, err
 	}
-	if _, err := os.Stat(filepath.Join(c.DataDir, HaltMarkerFile)); !errors.Is(err, os.ErrNotExist) {
-		in.haltMarker = true // present, or unreadable
-	}
+	l.haltInputs(&in)
 	l.mu.Lock()
 	st := l.st
-	in.pending, in.switching, in.stopped = st.Pending != nil, st.Switching != nil, st.Stopped != nil
-	in.restoring = st.Restoring != nil
 	in.healExhausted = st.Heal != nil && st.Heal.Exhausted != nil
 	for i := len(st.Switches) - 1; i >= 0; i-- {
 		if !st.Switches[i].Init {
@@ -804,10 +800,66 @@ func (l *live) patchFor(leg Leg) bool {
 		leg.Last() && p.Version != leg.Version && p.RangeVersion == leg.Range.Version && l.storeFailed != patchKey(*p)
 }
 
+// haltInputs fills in what the data directory and the state file say of
+// halts, switches, stops and restores: the gate reads them, and the run
+// loop again once the node has stopped for the patch.
+func (l *live) haltInputs(in *patchInputs) {
+	if _, err := os.Stat(filepath.Join(l.c.DataDir, HaltMarkerFile)); !errors.Is(err, os.ErrNotExist) {
+		in.haltMarker = true // present, or unreadable
+	}
+	l.mu.Lock()
+	st := l.st
+	in.pending, in.switching, in.stopped = st.Pending != nil, st.Switching != nil, st.Stopped != nil
+	in.restoring = st.Restoring != nil
+	l.mu.Unlock()
+}
+
+// haltRecheck is the gate's halt rules, and its stop and restore rules, for
+// the node stopped at height: the live watcher may have recorded a halt or a
+// switch while the node was stopping. The halt params are the ones last read
+// while it ran, or read now; with neither, the patch waits (fail closed).
+// It returns the gate's reason, or "".
+func (l *live) haltRecheck(height int64) string {
+	in := patchInputs{height: height}
+	l.haltInputs(&in)
+	l.mu.Lock()
+	last := l.lastParams
+	l.mu.Unlock()
+	switch {
+	case last != nil:
+		in.haltHeight = last.Height
+	case l.c.HaltParams == nil:
+		in.haltErr = errors.New("the node's RPC does not listen on TCP")
+	default:
+		hp, err := l.c.HaltParams(l.ctx)
+		in.haltHeight, in.haltErr = hp.Height, err
+	}
+	switch {
+	case haltBlocked(in) != "":
+		return haltBlocked(in)
+	case in.stopped:
+		return patchStopped
+	case in.restoring:
+		return patchRestoring
+	}
+	return ""
+}
+
+// isHaltRecheck reports whether why, from patchRecheck, is a reason of the
+// gate's (haltRecheck): the patch is deferred, not refused.
+func isHaltRecheck(why string) bool {
+	switch why {
+	case patchHaltUnreadable, patchHaltScheduled, patchStopped, patchRestoring:
+		return true
+	}
+	return false
+}
+
 // patchRecheck checks again, once the node is stopped for the patch, what
 // may have changed since the gate let it through: the candidate, the ledger
-// running it from block height+1, the veto, the hold and the approvals. It
-// returns the candidate, and why it may not be applied ("" when it may).
+// running it from block height+1, the veto, the hold, the halt state
+// (haltRecheck) and the approvals. It returns the candidate, and why it may
+// not be applied ("" when it may).
 func (l *live) patchRecheck(ledger *upgrades.Ledger, height int64) (PatchState, string) {
 	p := l.patchView().patch
 	switch {
@@ -834,6 +886,9 @@ func (l *live) patchRecheck(ledger *upgrades.Ledger, height int64) (PatchState, 
 	}
 	if h, err := ReadHold(l.c.DataDir); h != nil || err != nil {
 		return *p, "the operator's hold is in place"
+	}
+	if why := l.haltRecheck(height); why != "" {
+		return *p, why
 	}
 	// The gate read the approvals before the node was stopped, which may
 	// take minutes: as for a live halt, the last read is right before the
@@ -863,6 +918,10 @@ func (l *live) applyPatch(ledger *upgrades.Ledger, height int64, from string) er
 		}
 		c.Log.Warn("auto-patch: the patch may no longer be applied; restarting the same release until the next fetch",
 			"version", p.Version, "why", why)
+		if isHaltRecheck(why) {
+			c.alert("patch-deferred", "version", p.Version, "digest", p.Digest, "reason", why,
+				"apply_after", p.SeenAt.Add(c.Patch.Delay).UTC().Format(time.RFC3339))
+		}
 		return nil
 	}
 	key := patchKey(p)

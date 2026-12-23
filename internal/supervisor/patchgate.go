@@ -150,14 +150,8 @@ func patchBlocked(in patchInputs) string {
 		// The halt rules compare the node's height: unknown, it is not in
 		// sync, whatever they would make of it.
 		return patchNotInSync
-	case in.haltErr != nil:
-		return patchHaltUnreadable
-	case in.pending, in.switching, in.haltMarker,
-		// gno leaves halt_height set once its halt is crossed: a halt at or
-		// below height-2 is past, the rule of heal.Guard. Any other
-		// non-zero halt_height is a halt scheduled, or one not left yet.
-		in.haltHeight > 0 && in.height < in.haltHeight+2:
-		return patchHaltScheduled
+	case haltBlocked(in) != "":
+		return haltBlocked(in)
 	case within(in.lastSwitch, patchSwitchQuiet):
 		return patchRecentSwitch
 	case within(in.lastPatch, patchRestartEvery):
@@ -175,6 +169,23 @@ func patchBlocked(in patchInputs) string {
 	case in.role == RoleValidator && len(in.followers) > 0 &&
 		(!followersOn(in.followers, in.version) || in.soakStart.IsZero() || in.now.Sub(in.soakStart) < in.soak):
 		return patchWaitSentries
+	}
+	return ""
+}
+
+// haltBlocked is the part of patchBlocked about halts: a halt or a switch
+// scheduled, under way or not explained. The run loop asks it again once the
+// node has stopped for the patch (patchRecheck).
+func haltBlocked(in patchInputs) string {
+	switch {
+	case in.haltErr != nil:
+		return patchHaltUnreadable
+	case in.pending, in.switching, in.haltMarker,
+		// gno leaves halt_height set once its halt is crossed: a halt at or
+		// below height-2 is past, the rule of heal.Guard. Any other
+		// non-zero halt_height is a halt scheduled, or one not left yet.
+		in.haltHeight > 0 && in.height < in.haltHeight+2:
+		return patchHaltScheduled
 	}
 	return ""
 }

@@ -927,6 +927,40 @@ func TestPatchAppliedEndToEnd(t *testing.T) {
 	assert.Empty(t, al.named("patch-failed"))
 }
 
+// A halt the chain schedules while the node is being stopped for the patch,
+// after the gate let it through, is seen once it has stopped: the release
+// that ran starts again, and the patch is neither stored nor applied.
+func TestPatchHaltScheduledAsTheNodeStops(t *testing.T) {
+	chain := patchChain()
+	chain.StopWhileSlow = false // SIGTERM is read at the tip only: the stop lasts StopTimeout
+	h, _, al := newApplyHarness(t, chain)
+	h.cfg.StopTimeout = 500 * time.Millisecond
+	h.cfg.HaltParams = func(context.Context) (HaltParams, error) {
+		if strings.Contains(h.logs.String(), "auto-patch: stopping gnoland for the patch") {
+			return HaltParams{Height: 1 << 30, Floor: "v1.2.0"}, nil
+		}
+		return HaltParams{Height: 60, Floor: "v1.2.0"}, nil
+	}
+	require.NoError(t, h.runUntil(t, func() bool {
+		b, _ := os.ReadFile(filepath.Join(h.dataDir, "runs.log"))
+		return strings.Contains(h.logs.String(), "why="+patchHaltScheduled) && countStarts(strings.Split(strings.TrimSpace(string(b)), "\n"), "v1.2.0") >= 2
+	}))
+
+	runs := h.runs(t)
+	assert.Zero(t, countStarts(runs, "v1.2.1"), "the patch never starts: %v", runs)
+	assert.Empty(t, al.named("patch-applying"))
+	assert.True(t, slices.ContainsFunc(al.named("patch-deferred"), func(e alert.Event) bool {
+		return strings.Contains(e.Detail, "reason="+patchHaltScheduled)
+	}), "%v", al.named("patch-deferred"))
+	assert.Contains(t, h.logs.String(), "why="+patchHaltScheduled, "refused once the node stopped")
+	assert.NoFileExists(t, filepath.Join(h.dataDir, StoredLedgerFile), "the ledger is not stored")
+	p := h.state(t).Patch
+	require.NotNil(t, p)
+	assert.False(t, p.Applying)
+	assert.True(t, p.AppliedAt.IsZero(), "not applied")
+	assert.True(t, p.LastRestart.IsZero(), "no patch restart counted")
+}
+
 // Review Focus 3: a supervisor stopped right after patch-applying starts the
 // patch again from the stored ledger, and confirms it.
 func TestPatchResumesAfterSupervisorRestart(t *testing.T) {
