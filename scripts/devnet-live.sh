@@ -1019,7 +1019,9 @@ scenario_Q() {
 # ---------------------------------------------------------------- rolling patches (R..U)
 # The shortest timings the supervisor takes: a fetch a minute, no delay, a
 # window all day. A, the only validator, waits for no sentry.
-PATCH_ARGS=(--role validator --auto-patch --patch-ledger-url "http://127.0.0.1:$LEDGER_PORT/upgrades.json"
+# A has no peer: --trusted-peers names an ID nobody uses, which a validator
+# with --auto-patch needs (as F does for heal).
+PATCH_ARGS=(--role validator --trusted-peers "$TEST1_ADDR" --auto-patch --patch-ledger-url "http://127.0.0.1:$LEDGER_PORT/upgrades.json"
 	--patch-check-interval 1m --patch-delay 0 --patch-window 00:00-00:00)
 
 ledger_server_start() {

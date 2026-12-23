@@ -651,11 +651,17 @@ func TestWatchPatchWaitsForSentries(t *testing.T) {
 	g := newGateHarness(t)
 	var mu sync.Mutex
 	versions := map[string]string{"/a": "v1.2.0", "/b": "v1.2.1"}
+	stale := map[string]bool{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
-		v := versions[strings.TrimSuffix(r.URL.Path, "/status")]
-		w.Write([]byte(`{"result":{"node_info":{"network":"` + testChainID + `"},"build_version":"` + v + `","sync_info":{"catching_up":false}}}`))
+		path := strings.TrimSuffix(r.URL.Path, "/status")
+		bt := g.clock.now().Add(-time.Second)
+		if stale[path] {
+			bt = bt.Add(-10 * time.Minute)
+		}
+		w.Write([]byte(`{"result":{"node_info":{"network":"` + testChainID + `"},"build_version":"` + versions[path] +
+			`","sync_info":{"catching_up":false,"latest_block_time":"` + bt.Format(time.RFC3339Nano) + `"}}}`))
 	}))
 	defer srv.Close()
 	g.l.c.Role = RoleValidator
@@ -669,8 +675,18 @@ func TestWatchPatchWaitsForSentries(t *testing.T) {
 	require.Len(t, g.al.named("patch-waiting"), 1)
 	assert.Contains(t, g.al.named("patch-waiting")[0].Detail, srv.URL+"/a")
 
+	// On the patch, but its last block is older than --stuck-after: a
+	// sentry stalled with no peers still says catching_up false.
 	mu.Lock()
-	versions["/a"] = "v1.2.1"
+	versions["/a"], stale["/a"] = "v1.2.1", true
+	mu.Unlock()
+	g.clock.add(3 * time.Hour)
+	g.w.tick(g.l.ctx)
+	assert.Nil(t, g.sent(), "a stalled sentry")
+	g.clock.add(time.Hour) // no soak ran meanwhile
+
+	mu.Lock()
+	stale["/a"] = false
 	mu.Unlock()
 	g.w.tick(g.l.ctx) // the soak starts
 	assert.Nil(t, g.sent())

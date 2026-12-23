@@ -198,10 +198,12 @@ func haltBlocked(in patchInputs) string {
 	return ""
 }
 
-// followerStatus is what a follower's /status says.
+// followerStatus is what a follower's /status says. InSync: not catching
+// up, and its last block younger than the validator's --stuck-after.
 type followerStatus struct {
 	URL, Version string
 	InSync       bool
+	BlockTime    time.Time
 	Err          error
 }
 
@@ -218,8 +220,10 @@ func followersOn(fs []followerStatus, version string) bool {
 
 // readFollower reads the /status of the node at url. A node of another
 // chain, or one whose build_version is no release tag, is an error: it
-// never counts as running the patch.
-func readFollower(ctx context.Context, client *http.Client, url, chainID string) followerStatus {
+// never counts as running the patch. A node whose last block is maxAge old
+// or more at now, or not given, is not in sync: catching_up stays false on
+// a node that stalled with the network or lost its peers.
+func readFollower(ctx context.Context, client *http.Client, url, chainID string, now time.Time, maxAge time.Duration) followerStatus {
 	f := followerStatus{URL: url}
 	var st struct {
 		Result struct {
@@ -228,7 +232,8 @@ func readFollower(ctx context.Context, client *http.Client, url, chainID string)
 			} `json:"node_info"`
 			BuildVersion string `json:"build_version"`
 			SyncInfo     struct {
-				CatchingUp bool `json:"catching_up"`
+				CatchingUp bool      `json:"catching_up"`
+				BlockTime  time.Time `json:"latest_block_time"`
 			} `json:"sync_info"`
 		} `json:"result"`
 		Error any `json:"error"`
@@ -246,7 +251,9 @@ func readFollower(ctx context.Context, client *http.Client, url, chainID string)
 	case !ok:
 		f.Err = fmt.Errorf("build_version %q is not a release tag", r.BuildVersion)
 	default:
-		f.Version, f.InSync = v, !r.SyncInfo.CatchingUp
+		bt := r.SyncInfo.BlockTime
+		f.Version, f.BlockTime = v, bt
+		f.InSync = !r.SyncInfo.CatchingUp && !bt.IsZero() && now.Sub(bt) < maxAge
 	}
 	return f
 }

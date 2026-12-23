@@ -378,6 +378,9 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 	case len(trusted) == 0 && c.heal && c.role == supervisor.RoleValidator:
 		return errors.New("--heal on a validator needs trusted peers (persistent_peers, private_peer_ids or --trusted-peers): " +
 			"without them a stuck validator cannot be told from a stalled network")
+	case len(trusted) == 0 && c.autoPatch && c.role == supervisor.RoleValidator:
+		return errors.New("--auto-patch on a validator needs trusted peers (persistent_peers, private_peer_ids or --trusted-peers): " +
+			"without them a validator behind the network looks in sync, and its patch restart would not wait")
 	case len(trusted) == 0:
 		log.Warn("no trusted peer (persistent_peers, private_peer_ids, --trusted-peers): a stuck node cannot be told from a stalled network")
 	}

@@ -674,7 +674,7 @@ func (w *patchWatch) gate(ctx context.Context, now time.Time, accepted *upgrades
 				case f.Err != nil:
 					fs = append(fs, fmt.Sprintf("%s: %v", f.URL, f.Err))
 				default:
-					fs = append(fs, fmt.Sprintf("%s: %s in_sync=%t", f.URL, f.Version, f.InSync))
+					fs = append(fs, fmt.Sprintf("%s: %s in_sync=%t last_block=%s", f.URL, f.Version, f.InSync, f.BlockTime.UTC().Format(time.RFC3339)))
 				}
 			}
 			c.alert("patch-waiting", "version", p.Version, "digest", p.Digest, "followers", strings.Join(fs, "; "), "soak", c.Patch.Soak)
@@ -739,7 +739,7 @@ func (w *patchWatch) inputs(ctx context.Context, now time.Time, p PatchState) pa
 
 	if c.Role == RoleValidator && len(c.Patch.Followers) > 0 {
 		for _, u := range c.Patch.Followers {
-			in.followers = append(in.followers, readFollower(ctx, w.followerClient, u, c.Plan.ChainID()))
+			in.followers = append(in.followers, readFollower(ctx, w.followerClient, u, c.Plan.ChainID(), now, in.stuckAfter))
 		}
 		key := patchKey(p)
 		if w.soakKey != key {

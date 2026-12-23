@@ -151,11 +151,13 @@ func TestPatchBlocked(t *testing.T) {
 
 func TestReadFollower(t *testing.T) {
 	status := map[string]string{
-		"/ok":       `{"jsonrpc":"2.0","id":"","result":{"node_info":{"network":"test-chain-1","version":"v1.0.0-rc.0"},"build_version":"v1.2.1","sync_info":{"catching_up":false}}}`,
-		"/meta":     `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1+abc","sync_info":{"catching_up":false}}}`,
-		"/other":    `{"result":{"node_info":{"network":"other-1"},"build_version":"v1.2.1","sync_info":{"catching_up":false}}}`,
-		"/master":   `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"master","sync_info":{"catching_up":false}}}`,
-		"/catching": `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1","sync_info":{"catching_up":true}}}`,
+		"/ok":       `{"jsonrpc":"2.0","id":"","result":{"node_info":{"network":"test-chain-1","version":"v1.0.0-rc.0"},"build_version":"v1.2.1","sync_info":{"catching_up":false,"latest_block_time":"2026-12-22T07:59:59Z"}}}`,
+		"/meta":     `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1+abc","sync_info":{"catching_up":false,"latest_block_time":"2026-12-22T07:59:59Z"}}}`,
+		"/other":    `{"result":{"node_info":{"network":"other-1"},"build_version":"v1.2.1","sync_info":{"catching_up":false,"latest_block_time":"2026-12-22T07:59:59Z"}}}`,
+		"/master":   `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"master","sync_info":{"catching_up":false,"latest_block_time":"2026-12-22T07:59:59Z"}}}`,
+		"/catching": `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1","sync_info":{"catching_up":true,"latest_block_time":"2026-12-22T07:59:59Z"}}}`,
+		"/stale":    `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1","sync_info":{"catching_up":false,"latest_block_time":"2026-12-22T07:50:00Z"}}}`,
+		"/notime":   `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1","sync_info":{"catching_up":false}}}`,
 		"/error":    `{"jsonrpc":"2.0","id":"","error":{"code":-32603,"message":"internal"}}`,
 		"/garbage":  `not json`,
 	}
@@ -170,7 +172,8 @@ func TestReadFollower(t *testing.T) {
 	}))
 	defer srv.Close()
 	read := func(path string) followerStatus {
-		return readFollower(context.Background(), srv.Client(), srv.URL+path, testChainID)
+		return readFollower(context.Background(), srv.Client(), srv.URL+path, testChainID,
+			time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC), 2*time.Minute)
 	}
 
 	ok := read("/ok")
@@ -190,6 +193,15 @@ func TestReadFollower(t *testing.T) {
 	catching := read("/catching")
 	require.NoError(t, catching.Err)
 	assert.False(t, catching.InSync)
+
+	// catching_up false is no proof of sync: a node stalled with the
+	// network, or with no peer, says it too. Its last block must be fresh.
+	for _, path := range []string{"/stale", "/notime"} {
+		f := read(path)
+		require.NoError(t, f.Err, path)
+		assert.Equal(t, "v1.2.1", f.Version, path)
+		assert.False(t, f.InSync, path)
+	}
 
 	// Review Focus 5: another chain, or a build that is no release, is no
 	// follower on the patch.
