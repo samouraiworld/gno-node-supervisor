@@ -300,10 +300,11 @@ func LoadStoredLedger(dataDir string, pinned *upgrades.Ledger, switches []Switch
 		// A fetched ledger may drop the pending last entry of the ledger the
 		// node runs on (upstream drops a row it will not build), but at
 		// start that ledger is the operator's: a pending entry there was put
-		// by the operator, and the stored ledger must not erase it.
+		// by the operator, and the stored ledger must not erase it. It is
+		// looked up by version: a patch released before it moves it one
+		// place further on.
 		last := pinned.Upgrades[len(pinned.Upgrades)-1]
-		i := len(pinned.Upgrades) - 1
-		if last.Image.Digest == nil && (i >= len(stored.Upgrades) || changedField(last, stored.Upgrades[i]) != "") {
+		if last.Image.Digest == nil && !keepsEntry(stored, last) {
 			if extends(stored, pinned, switches) == nil {
 				return nil, nil // the operator moved ahead
 			}
@@ -320,6 +321,17 @@ func LoadStoredLedger(dataDir string, pinned *upgrades.Ledger, switches []Switch
 	}
 	return nil, fmt.Errorf("stored ledger %s conflicts with --ledger or the state file: %w; "+
 		"update --ledger past it, or run gnosupervisor resume --data-dir %s --patch to delete it", path, err, dataDir)
+}
+
+// keepsEntry reports whether l has an entry for want's version that keeps
+// every fact want records.
+func keepsEntry(l *upgrades.Ledger, want upgrades.Entry) bool {
+	for _, e := range l.Upgrades {
+		if e.Version == want.Version {
+			return changedField(want, e) == ""
+		}
+	}
+	return false
 }
 
 // SaveStoredLedger writes l durably: a new file, synced, renamed over the

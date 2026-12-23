@@ -440,6 +440,30 @@ func TestStoredLedger(t *testing.T) {
 		assert.Contains(t, err.Error(), "v1.3.0")
 	})
 
+	// The operator pins the next coordinated upgrade before its build, and
+	// a patch comes out in between: the stored ledger has the patch before
+	// the pending entry, which it keeps, one place further on.
+	t.Run("stored patch before the operator's pending halt", func(t *testing.T) {
+		dir := t.TempDir()
+		halt := fixtureLedger(t, testSHA, append(testEntries, fixtureEntry{version: "v1.3.0", halt: 90, pending: true})...)
+		stored := patchBeforePendingHalt(t, halt)
+		require.NoError(t, SaveStoredLedger(dir, stored))
+
+		got, err := LoadStoredLedger(dir, halt, switches)
+		require.NoError(t, err)
+		assert.Equal(t, stored, got, "the stored ledger keeps the pending halt: it is used")
+
+		// The pending entry changed in the stored ledger: set aside.
+		other := patchBeforePendingHalt(t, halt)
+		h := int64(95)
+		other.Upgrades[len(other.Upgrades)-1].HaltHeight = &h
+		require.NoError(t, other.Validate())
+		require.NoError(t, SaveStoredLedger(dir, other))
+		_, err = LoadStoredLedger(dir, halt, switches)
+		var aside *StoredLedgerSetAsideError
+		require.ErrorAs(t, err, &aside)
+	})
+
 	t.Run("pinned ahead of stored", func(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, SaveStoredLedger(dir, fixtureLedger(t, testSHA, testEntries[:3]...)))
@@ -503,6 +527,37 @@ func TestRunClearsAPatchRestartWithoutItsLedger(t *testing.T) {
 	assert.Equal(t, at, p.LastRestart)
 	assert.Equal(t, "v1.2.1", p.Version, "still the candidate")
 	assert.Contains(t, h.logs.String(), "its ledger was not stored")
+}
+
+// patchBeforePendingHalt is halt, whose last entry is pending, with the
+// rolling patch v1.2.1 inserted before that entry, as upstream publishes a
+// patch that comes out before the next upgrade is built.
+func patchBeforePendingHalt(t *testing.T, halt *upgrades.Ledger) *upgrades.Ledger {
+	t.Helper()
+	l := fixtureLedger(t, testSHA, append(testEntries, fixtureEntry{version: "v1.2.1", halt: rolling},
+		fixtureEntry{version: "v1.3.0", halt: 90, pending: true})...)
+	l.Upgrades[len(l.Upgrades)-1] = halt.Upgrades[len(halt.Upgrades)-1]
+	require.NoError(t, l.Validate())
+	return l
+}
+
+// The node runs a patch that came out while the operator's --ledger pinned
+// the next upgrade ahead of its build: a restart keeps the patch.
+func TestRunKeepsAStoredPatchBeforeAPendingHalt(t *testing.T) {
+	chain := testChain
+	chain.Ranges = []fakeRange{{1, 30, []string{"v1.0.0"}}, {31, 60, []string{"v1.1.0", "v1.1.1"}}, {61, 0, []string{"v1.2.0", "v1.2.1"}}}
+	h := newHarness(t, chain)
+	al := &fakeAlerts{}
+	h.cfg.Alerts, h.cfg.NodeName, h.cfg.ChainID = al, "node-1", testChainID
+	operator := fixtureLedger(t, testSHA, append(testEntries, fixtureEntry{version: "v1.3.0", halt: 90, pending: true})...)
+	h.cfg.Plan = newPlan(operator)
+	stored := patchBeforePendingHalt(t, operator)
+	require.NoError(t, SaveStoredLedger(h.dataDir, stored))
+	require.NoError(t, h.run(t, 85))
+	assert.Equal(t, stored, h.cfg.Plan.Ledger())
+	assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.1 60"}, h.runs(t),
+		"the stored ledger's patch serves the range; logs:\n%s", h.logs.String())
+	assert.Empty(t, al.named("patch-source-refused"))
 }
 
 func TestRunStopsOnConflictingStoredLedger(t *testing.T) {
