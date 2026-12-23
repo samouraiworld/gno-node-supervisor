@@ -176,6 +176,9 @@ func patchBlocked(in patchInputs) string {
 	case in.healExhausted, within(in.lastHeal, patchHealQuiet):
 		return patchHeal
 	case in.nodeErr != nil, in.catchingUp, in.behind, in.blockAge >= in.stuckAfter,
+		// A last block ahead of the clock, past the skew allowed: the age
+		// check proves nothing on a clock that lags the chain.
+		in.blockAge <= -followerClockSkew,
 		// A validator restarts only once a trusted peer shows it is not
 		// behind: its fresh last block alone may be the network's tail.
 		in.role == RoleValidator && in.witnesses == 0:

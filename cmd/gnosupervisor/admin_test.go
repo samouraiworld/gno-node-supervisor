@@ -352,6 +352,14 @@ func TestStatusShowsThePatch(t *testing.T) {
 		})
 	}
 
+	// A veto file that cannot be read vetoes every patch, as the gate does.
+	vdir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(vdir, supervisor.PatchVetoFile), []byte("not json"), 0o600))
+	ready := &supervisor.PatchState{Version: "v1.2.4", Ready: true}
+	ps := patchStatusOf(&supervisor.State{Patch: ready}, vdir)
+	assert.Equal(t, "vetoed", ps.State)
+	assert.NotEmpty(t, ps.VetoErr)
+
 	// A state file of an older supervisor: no patch object.
 	require.NoError(t, (&supervisor.State{}).Save(dir))
 	out.Reset()

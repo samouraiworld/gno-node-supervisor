@@ -79,7 +79,7 @@
 # pins), LIVE_DIR (default: gnosupervisor-live-<uid> in $TMPDIR), REGISTRY_PORT
 # (5047), REGISTRY_NAME (container name, gnosupervisor-live-registry),
 # OLD_VERSION (v9.0.0), NEW_VERSION (v9.1.0), A_RPC/A_P2P (46657/46656),
-# N_RPC/N_P2P (46667/46666), PROXY_PORT (46676), SNAP_PORT (46686),
+# N_RPC/N_P2P (46667/46666), W_RPC/W_P2P (46707/46706), PROXY_PORT (46676), SNAP_PORT (46686),
 # LEDGER_PORT (46696), PATCH_VERSIONS (P1 P2 P3: v9.0.1 v9.0.2 v9.0.3),
 # SUPERVISOR_BIN (another gnosupervisor binary to run, default the one setup builds),
 # HALT_OFFSET (25). Linux only; needs docker (registry and image builds only:
@@ -121,6 +121,7 @@ P1=${PATCHES[0]} P2=${PATCHES[1]} P3=${PATCHES[2]}
 CHAIN_ID=dev # r/gov/dao/init/v0 only works on chain "dev"
 A_RPC="${A_RPC:-46657}" A_P2P="${A_P2P:-46656}"
 N_RPC="${N_RPC:-46667}" N_P2P="${N_P2P:-46666}" PROXY_PORT="${PROXY_PORT:-46676}"
+W_RPC="${W_RPC:-46707}" W_P2P="${W_P2P:-46706}"
 SNAP_PORT="${SNAP_PORT:-46686}"
 HALT_OFFSET="${HALT_OFFSET:-25}"
 REGISTRY_PORT="${REGISTRY_PORT:-5047}"
@@ -1049,16 +1050,16 @@ serve_ledger() {
 }
 
 # witness_start: W, a native full node on OLD with A as its persistent
-# peer, on N's ports (unused by R..U).
+# peer, on its own ports.
 witness_start() {
-	for p in "$N_RPC" "$N_P2P"; do port_free "$p" || die "port $p busy"; done
+	for p in "$W_RPC" "$W_P2P"; do port_free "$p" || die "port $p busy"; done
 	local g="$BIN/gnoland-$OLD" c=(--config-path "$W_DIR/config/config.toml") aid
 	aid=$("$g" secrets get node_id.id --data-dir "$A_DIR/secrets" | tr -d '"')
 	mkdir -p "$W_DIR"
 	"$g" config init "${c[@]}" >/dev/null
 	"$g" secrets init --data-dir "$W_DIR/secrets" >/dev/null
-	"$g" config set "${c[@]}" rpc.laddr "tcp://127.0.0.1:$N_RPC" >/dev/null
-	"$g" config set "${c[@]}" p2p.laddr "tcp://127.0.0.1:$N_P2P" >/dev/null
+	"$g" config set "${c[@]}" rpc.laddr "tcp://127.0.0.1:$W_RPC" >/dev/null
+	"$g" config set "${c[@]}" p2p.laddr "tcp://127.0.0.1:$W_P2P" >/dev/null
 	"$g" config set "${c[@]}" p2p.pex false >/dev/null
 	"$g" config set "${c[@]}" p2p.persistent_peers "$aid@127.0.0.1:$A_P2P" >/dev/null
 	"$g" start --data-dir "$W_DIR" --genesis "$GENESIS" --chainid "$CHAIN_ID" \

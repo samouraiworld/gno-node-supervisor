@@ -102,6 +102,8 @@ func TestPatchBlocked(t *testing.T) {
 		{"catching up", func(in *patchInputs) { in.catchingUp = true }, "not-in-sync"},
 		{"behind the trusted peers", func(in *patchInputs) { in.behind = true }, "not-in-sync"},
 		{"last block too old", func(in *patchInputs) { in.blockAge = 2 * time.Minute }, "not-in-sync"},
+		{"last block ahead of the clock", func(in *patchInputs) { in.blockAge = -2 * time.Minute }, "not-in-sync"},
+		{"last block a little ahead of the clock", func(in *patchInputs) { in.blockAge = -30 * time.Second }, ""},
 		{"validator, no trusted peer gives a height", func(in *patchInputs) { in.witnesses = 0 }, "not-in-sync"},
 		{"sentry, no trusted peer gives a height", func(in *patchInputs) {
 			in.role, in.followers, in.soakStart, in.witnesses = RoleSentry, nil, time.Time{}, 0
