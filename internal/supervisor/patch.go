@@ -915,10 +915,11 @@ func (l *live) applyPatch(ledger *upgrades.Ledger, height int64, from string) er
 }
 
 // clearUnstoredPatch runs at start, the plan loaded. A patch recorded as
-// applied that the plan's ledger does not hold never ran: the supervisor
-// was killed between recording the restart and storing the ledger. Left as
-// it is, the record would hold back validator-down for the old release,
-// count as the patch on trial, and make the next fetch look like a
+// applied that the plan's ledger does not hold is not what the node runs:
+// the supervisor was killed between recording the restart and storing the
+// ledger, or the stored ledger was deleted (resume --patch) or set aside.
+// Left as it is, the record would hold back validator-down for the old
+// release, count as the patch on trial, and make the next fetch look like a
 // withdrawal of the patch the node runs. The restart itself still counts
 // toward the daily limit.
 func (l *live) clearUnstoredPatch() error {
@@ -926,7 +927,7 @@ func (l *live) clearUnstoredPatch() error {
 	if p == nil || p.Version == "" || p.AppliedAt.IsZero() || hasEntry(l.c.Plan.Ledger(), p.Version, p.Digest) {
 		return nil
 	}
-	l.c.Log.Warn("auto-patch: the patch restart was recorded, but its ledger was not stored; the patch did not run",
+	l.c.Log.Warn("auto-patch: the patch recorded as applied is not in the ledger the node runs (its ledger was not stored, was deleted or was set aside); its apply record is cleared",
 		"version", p.Version, "digest", p.Digest, "applied_at", p.AppliedAt)
 	return l.update(func(st *State) bool {
 		st.Patch.LastRestart = lastRestart(*st.Patch)
