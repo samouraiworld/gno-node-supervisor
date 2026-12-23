@@ -845,10 +845,11 @@ func (l *live) patchRecheck(ledger *upgrades.Ledger, height int64) (PatchState, 
 }
 
 // applyPatch restarts the node on the patch ledger offers, the node stopped
-// at height running from. The restart is recorded first, then the ledger stored, so that
-// a restarted supervisor runs the patch too, then the plan replaced. A
-// crash between the two leaves Applying without the stored ledger: the old
-// release runs, and the next start clears the record (clearUnstoredPatch).
+// at height running from. The restart is recorded first, then the ledger
+// stored, so that a restarted supervisor runs the patch too, then the plan
+// replaced. A crash between the two leaves Applying without the stored
+// ledger: the old release runs, and the next start clears the record
+// (clearUnstoredPatch).
 // A patch that may no longer be applied, or whose ledger cannot be stored,
 // is not: the release that ran starts again.
 func (l *live) applyPatch(ledger *upgrades.Ledger, height int64, from string) error {
