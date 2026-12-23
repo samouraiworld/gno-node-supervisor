@@ -334,8 +334,18 @@ func keepsEntry(l *upgrades.Ledger, want upgrades.Entry) bool {
 	return false
 }
 
+// errStoredLedgerUnsynced: the stored ledger was renamed into place, so
+// a new start reads it, but its directory could not be synced: a power
+// loss may still undo the rename.
+var errStoredLedgerUnsynced = errors.New("the stored ledger is in place, but its directory could not be synced")
+
+// storedLedgerSyncDir syncs the data directory after the rename; tests
+// replace it.
+var storedLedgerSyncDir = syncDir
+
 // SaveStoredLedger writes l durably: a new file, synced, renamed over the
-// old one, and the directory synced.
+// old one, and the directory synced. A failure of that last sync is
+// errStoredLedgerUnsynced: the new ledger is the stored one all the same.
 func SaveStoredLedger(dataDir string, l *upgrades.Ledger) error {
 	data, err := json.MarshalIndent(l, "", "  ")
 	if err != nil {
@@ -354,5 +364,8 @@ func SaveStoredLedger(dataDir string, l *upgrades.Ledger) error {
 	if err := os.Rename(tmp, path); err != nil {
 		return err
 	}
-	return syncDir(dataDir)
+	if err := storedLedgerSyncDir(dataDir); err != nil {
+		return fmt.Errorf("%w: %w", errStoredLedgerUnsynced, err)
+	}
+	return nil
 }

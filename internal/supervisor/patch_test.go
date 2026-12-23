@@ -1431,6 +1431,28 @@ func TestPatchStoreFailedKeepsTheRelease(t *testing.T) {
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
+// The stored ledger was renamed into place but its directory not synced: a
+// new start reads the patch from it, so the patch is applied, with its
+// trial, rather than recorded as not applied under a ledger that runs it.
+func TestPatchStoreUnsyncedApplies(t *testing.T) {
+	storedLedgerSyncDir = func(string) error { return errors.New("fsync: input/output error") }
+	t.Cleanup(func() { storedLedgerSyncDir = syncDir })
+	h, _, al := newApplyHarness(t, patchChain())
+	require.NoError(t, h.runUntil(t, al.sent("patch-applied")))
+	assert.Empty(t, al.named("patch-refused"))
+	assert.Contains(t, h.logs.String(), "the stored ledger may not survive a power loss")
+	runs := h.runs(t)
+	require.Len(t, runs, 2, "%v", runs)
+	assert.True(t, strings.HasPrefix(runs[1], "start v1.2.1 "), runs[1])
+	st := h.state(t)
+	assert.Equal(t, patchNow, st.Patch.AppliedAt)
+	stored, err := LoadStoredLedger(h.dataDir, patchLedger(t), nil)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	_, ok := stored.Entry("v1.2.1")
+	assert.True(t, ok)
+}
+
 func TestNoValidatorDownDuringPatch(t *testing.T) {
 	after := 20 * time.Millisecond
 	assert.False(t, validatorDownDue(true, 25*time.Millisecond, after, true), "a planned patch restart")

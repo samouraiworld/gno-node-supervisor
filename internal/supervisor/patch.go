@@ -956,7 +956,16 @@ func (l *live) applyPatch(ledger *upgrades.Ledger, height int64, from string) er
 		c.Log.Warn("auto-patch: the candidate changed as the node stopped; restarting the same release", "version", p.Version)
 		return nil
 	}
-	if err := SaveStoredLedger(c.DataDir, ledger); err != nil {
+	err := SaveStoredLedger(c.DataDir, ledger)
+	if errors.Is(err, errStoredLedgerUnsynced) {
+		// The ledger with the patch is the stored one: a new start runs
+		// the patch, so it is applied, with its trial. Should a power loss
+		// undo the rename, the next start clears the record
+		// (clearUnstoredPatch), as after a crash before the store.
+		c.Log.Warn("auto-patch: the stored ledger may not survive a power loss; the patch is applied", "version", p.Version, "err", err)
+		err = nil
+	}
+	if err != nil {
 		// Not applied after all; the restart stays counted (LastRestart).
 		if uerr := l.update(func(st *State) bool {
 			if st.Patch == nil || patchKey(*st.Patch) != key {
