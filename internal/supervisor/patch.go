@@ -733,7 +733,7 @@ func (w *patchWatch) inputs(ctx context.Context, now time.Time, p PatchState) pa
 	} else {
 		s := samplePeers(ctx, c.Probe)
 		in.nodeErr, in.height, in.catchingUp, in.votingPower = s.Err, s.Height, s.CatchingUp, s.VotingPower
-		in.behind = w.det.MostAhead(s)
+		in.behind, in.witnesses = w.det.MostAhead(s), w.det.Witnesses(s)
 		in.blockAge = now.Sub(s.BlockTime)
 	}
 

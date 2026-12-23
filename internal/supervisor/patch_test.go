@@ -584,6 +584,39 @@ func TestWatchPatchDeferred(t *testing.T) {
 	assert.NotNil(t, g.sent())
 }
 
+// levelPeersProbe is a node whose trusted peer works at its height: the
+// evidence a validator's gate needs.
+type levelPeersProbe struct{ staticProbe }
+
+func (p *levelPeersProbe) SampleWithPeers(ctx context.Context) heal.Sample {
+	s := p.Sample(ctx)
+	s.Peers = []heal.Peer{{ID: "g1sentry", Working: s.Working}}
+	return s
+}
+
+// A validator whose trusted peers give no height waits: its own fresh
+// block does not show it is not behind the network.
+func TestWatchPatchValidatorWithoutWitnessWaits(t *testing.T) {
+	g := newGateHarness(t)
+	g.l.c.Role = RoleValidator
+	g.l.c.Heal.Trusted = map[string]bool{"g1sentry": true}
+	g.restart(t)
+	g.ready(t)
+	for range 3 {
+		g.w.tick(g.l.ctx)
+	}
+	assert.Nil(t, g.sent())
+	deferred := g.al.named("patch-deferred")
+	require.Len(t, deferred, 1)
+	assert.Contains(t, deferred[0].Detail, "reason=not-in-sync")
+
+	g.l.c.Probe = &levelPeersProbe{staticProbe{clock: g.clock.now, s: heal.Sample{Height: 1000, Working: 1001}}}
+	g.restart(t)
+	g.ready(t)
+	g.w.tick(g.l.ctx)
+	assert.NotNil(t, g.sent(), "a trusted peer at its height")
+}
+
 // A node in the validator set run as a sentry never takes the patch: it
 // would restart with no wait for its sentries.
 func TestWatchPatchRoleMismatchWaits(t *testing.T) {
@@ -665,6 +698,8 @@ func TestWatchPatchWaitsForSentries(t *testing.T) {
 	}))
 	defer srv.Close()
 	g.l.c.Role = RoleValidator
+	g.l.c.Probe = &levelPeersProbe{staticProbe{clock: g.clock.now, s: heal.Sample{Height: 1000, Working: 1001}}}
+	g.l.c.Heal.Trusted = map[string]bool{"g1sentry": true}
 	g.l.c.Patch.Followers = []string{srv.URL + "/a", srv.URL + "/b"}
 	g.l.c.Patch.Soak = 2 * time.Hour
 	g.w = newPatchWatch(g.l)
@@ -899,6 +934,19 @@ func (p heightProbe) Sample(context.Context) heal.Sample {
 
 func (heightProbe) Signed(context.Context, int64, string) (bool, bool, error) { return true, true, nil }
 
+// witnessProbe is heightProbe with a trusted peer at the node's height on
+// the patch gate's sample: a validator's evidence. Heal's own sample has no
+// peer.
+type witnessProbe struct{ heightProbe }
+
+func (p witnessProbe) SampleWithPeers(ctx context.Context) heal.Sample {
+	s := p.Sample(ctx)
+	if s.Err == nil {
+		s.Peers = []heal.Peer{{ID: "g1sentry", Working: s.Working}}
+	}
+	return s
+}
+
 func newApplyHarness(t *testing.T, chain fakeChain) (*harness, *ledgerServer, *fakeAlerts) {
 	t.Helper()
 	h, ls, al, _ := newPatchHarness(t, chain)
@@ -1112,7 +1160,10 @@ func TestPatchFailedRollsBackOnTheHealBudget(t *testing.T) {
 	h, _, al := newApplyHarness(t, chain)
 	h.cfg.Role = RoleValidator // no-peers is no heal restart for a validator
 	h.cfg.MaxRestarts = 10
-	h.cfg.Heal = HealConfig{Enabled: true, MaxRestarts: 2, Window: time.Hour, StuckAfter: time.Hour, AlertRepeat: time.Hour}
+	h.cfg.Heal = HealConfig{Enabled: true, MaxRestarts: 2, Window: time.Hour, StuckAfter: time.Hour, AlertRepeat: time.Hour,
+		Trusted: map[string]bool{"g1sentry": true}}
+	// The gate's witness; heal's own sample still sees no peer.
+	h.cfg.Probe = witnessProbe{heightProbe{h.dataDir}}
 	require.NoError(t, h.runUntil(t, func() bool {
 		b, _ := os.ReadFile(filepath.Join(h.dataDir, "runs.log"))
 		runs := strings.Split(strings.TrimSpace(string(b)), "\n")

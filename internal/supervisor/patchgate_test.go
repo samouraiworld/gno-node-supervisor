@@ -61,6 +61,7 @@ func greenInputs() patchInputs {
 		lastHeal:   now.Add(-2 * time.Hour),
 		blockAge:   2 * time.Second,
 		stuckAfter: 2 * time.Minute,
+		witnesses:  2,
 		role:       RoleValidator,
 		followers: []followerStatus{
 			{URL: "http://sentry-1:26657", Version: "v1.2.1", InSync: true},
@@ -101,6 +102,10 @@ func TestPatchBlocked(t *testing.T) {
 		{"catching up", func(in *patchInputs) { in.catchingUp = true }, "not-in-sync"},
 		{"behind the trusted peers", func(in *patchInputs) { in.behind = true }, "not-in-sync"},
 		{"last block too old", func(in *patchInputs) { in.blockAge = 2 * time.Minute }, "not-in-sync"},
+		{"validator, no trusted peer gives a height", func(in *patchInputs) { in.witnesses = 0 }, "not-in-sync"},
+		{"sentry, no trusted peer gives a height", func(in *patchInputs) {
+			in.role, in.followers, in.soakStart, in.witnesses = RoleSentry, nil, time.Time{}, 0
+		}, ""},
 		{"a sentry on the old release", func(in *patchInputs) { in.followers[1].Version = "v1.2.0" }, "waiting-sentries"},
 		{"a sentry catching up", func(in *patchInputs) { in.followers[0].InSync = false }, "waiting-sentries"},
 		{"a sentry unreadable", func(in *patchInputs) { in.followers[0].Err = errors.New("timeout") }, "waiting-sentries"},
@@ -157,6 +162,8 @@ func TestReadFollower(t *testing.T) {
 		"/master":   `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"master","sync_info":{"catching_up":false,"latest_block_time":"2026-12-22T07:59:59Z"}}}`,
 		"/catching": `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1","sync_info":{"catching_up":true,"latest_block_time":"2026-12-22T07:59:59Z"}}}`,
 		"/stale":    `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1","sync_info":{"catching_up":false,"latest_block_time":"2026-12-22T07:50:00Z"}}}`,
+		"/future":   `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1","sync_info":{"catching_up":false,"latest_block_time":"2099-01-01T00:00:00Z"}}}`,
+		"/skewed":   `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1","sync_info":{"catching_up":false,"latest_block_time":"2026-12-22T08:00:30Z"}}}`,
 		"/notime":   `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1","sync_info":{"catching_up":false}}}`,
 		"/error":    `{"jsonrpc":"2.0","id":"","error":{"code":-32603,"message":"internal"}}`,
 		"/garbage":  `not json`,
@@ -190,13 +197,17 @@ func TestReadFollower(t *testing.T) {
 	require.NoError(t, meta.Err)
 	assert.Equal(t, "v1.2.1", meta.Version)
 
+	skewed := read("/skewed")
+	require.NoError(t, skewed.Err)
+	assert.True(t, skewed.InSync, "30 s ahead of the clock: within the skew")
+
 	catching := read("/catching")
 	require.NoError(t, catching.Err)
 	assert.False(t, catching.InSync)
 
 	// catching_up false is no proof of sync: a node stalled with the
 	// network, or with no peer, says it too. Its last block must be fresh.
-	for _, path := range []string{"/stale", "/notime"} {
+	for _, path := range []string{"/stale", "/notime", "/future"} {
 		f := read(path)
 		require.NoError(t, f.Err, path)
 		assert.Equal(t, "v1.2.1", f.Version, path)

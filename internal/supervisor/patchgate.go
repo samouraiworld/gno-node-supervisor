@@ -125,6 +125,9 @@ type patchInputs struct {
 	nodeErr              error
 	catchingUp, behind   bool
 	blockAge, stuckAfter time.Duration
+	// witnesses is how many trusted peers gave a height to compare with
+	// (heal's Detector.Witnesses): with none, behind says nothing.
+	witnesses int
 	// votingPower is the node's own, from the same probe: above 0, the node
 	// is in the validator set, whatever its --role says.
 	votingPower int64
@@ -172,7 +175,10 @@ func patchBlocked(in patchInputs) string {
 		return patchRestoring
 	case in.healExhausted, within(in.lastHeal, patchHealQuiet):
 		return patchHeal
-	case in.nodeErr != nil, in.catchingUp, in.behind, in.blockAge >= in.stuckAfter:
+	case in.nodeErr != nil, in.catchingUp, in.behind, in.blockAge >= in.stuckAfter,
+		// A validator restarts only once a trusted peer shows it is not
+		// behind: its fresh last block alone may be the network's tail.
+		in.role == RoleValidator && in.witnesses == 0:
 		return patchNotInSync
 	case in.role == RoleValidator && len(in.followers) > 0 &&
 		(!followersOn(in.followers, in.version) || in.soakStart.IsZero() || in.now.Sub(in.soakStart) < in.soak):
@@ -197,6 +203,10 @@ func haltBlocked(in patchInputs) string {
 	}
 	return ""
 }
+
+// followerClockSkew is how far ahead of the validator's clock a
+// follower's last block time may be and still count as fresh.
+const followerClockSkew = time.Minute
 
 // followerStatus is what a follower's /status says. InSync: not catching
 // up, and its last block younger than the validator's --stuck-after.
@@ -252,8 +262,11 @@ func readFollower(ctx context.Context, client *http.Client, url, chainID string,
 		f.Err = fmt.Errorf("build_version %q is not a release tag", r.BuildVersion)
 	default:
 		bt := r.SyncInfo.BlockTime
+		age := now.Sub(bt)
 		f.Version, f.BlockTime = v, bt
-		f.InSync = !r.SyncInfo.CatchingUp && !bt.IsZero() && now.Sub(bt) < maxAge
+		// A block time ahead of the clock, past the skew allowed, proves
+		// no freshness: a wrong clock, or a lie.
+		f.InSync = !r.SyncInfo.CatchingUp && !bt.IsZero() && age > -followerClockSkew && age < maxAge
 	}
 	return f
 }

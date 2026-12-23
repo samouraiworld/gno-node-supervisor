@@ -235,6 +235,23 @@ func (d *Detector) MostAhead(s Sample) bool {
 	return n > 0 && 2*ahead > n
 }
 
+// Witnesses is how many trusted peers in s report a height, within
+// MaxPlausibleGap of ours: the peers MostAhead's answer rests on. A peer
+// whose state cannot be read is none. With 0, MostAhead's false proves
+// nothing.
+func (d *Detector) Witnesses(s Sample) int {
+	if s.Err != nil {
+		return 0
+	}
+	n, _, _ := d.count(s)
+	for _, p := range s.Peers {
+		if d.p.Trusted[p.ID] && p.Unreadable {
+			n--
+		}
+	}
+	return n
+}
+
 // TrustedMax is the highest committed height a trusted peer reports in s
 // (its working height - 1), within MaxPlausibleGap of ours; 0 when no
 // trusted peer gives one. A snapshot above it holds a block no trusted peer

@@ -105,8 +105,9 @@ all of these hold:
   another role would restart with no wait for its sentries;
 - validators only: every node in `--patch-after` (the operator's own sentries, RPC URLs) reports
   the patch version in `/status` and is in sync (not catching up, last block younger than
-  `--stuck-after`), for at least `--patch-soak` (2 h). A validator with `--auto-patch` needs
-  trusted peers, as for heal: without them it cannot tell it is behind the network.
+  `--stuck-after`, at most a minute ahead of the validator's clock), for at least `--patch-soak`
+  (2 h). A validator with `--auto-patch` needs trusted peers, as for heal, and its patch waits
+  until one of them reports a height: without that it cannot tell it is behind the network.
 
 While a patch is ready the gate is checked every minute (the fetch stays at the interval). Each
 blocked attempt is logged; the delay and the window are only logged (`patch-available` gave the

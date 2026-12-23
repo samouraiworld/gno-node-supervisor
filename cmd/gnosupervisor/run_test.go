@@ -129,3 +129,10 @@ func TestIgnoredPatchFlags(t *testing.T) {
 		parse("--patch-ledger-url", "https://x.example.org/u.json", "--patch-check-interval", "2h", "--patch-window", "08:00-09:00",
 			"--patch-delay", "1h", "--patch-after", "http://10.0.0.2:26657", "--patch-soak", "1h").ignoredPatchFlags())
 }
+
+func TestNoTrustedPeersErr(t *testing.T) {
+	assert.NoError(t, noTrustedPeersErr("sentry", true, true))
+	assert.NoError(t, noTrustedPeersErr("validator", false, false))
+	assert.ErrorContains(t, noTrustedPeersErr("validator", true, false), "--heal on a validator needs trusted peers")
+	assert.ErrorContains(t, noTrustedPeersErr("validator", false, true), "--auto-patch on a validator needs trusted peers")
+}
