@@ -81,6 +81,7 @@ const (
 	patchRestoring      = "restoring"
 	patchHeal           = "heal"
 	patchNotInSync      = "not-in-sync"
+	patchRoleMismatch   = "role-mismatch"
 	patchWaitSentries   = "waiting-sentries"
 )
 
@@ -124,6 +125,9 @@ type patchInputs struct {
 	nodeErr              error
 	catchingUp, behind   bool
 	blockAge, stuckAfter time.Duration
+	// votingPower is the node's own, from the same probe: above 0, the node
+	// is in the validator set, whatever its --role says.
+	votingPower int64
 
 	// A validator's followers (--patch-after) and since when they all run
 	// the patch, in sync (zero: they do not).
@@ -150,6 +154,10 @@ func patchBlocked(in patchInputs) string {
 		// The halt rules compare the node's height: unknown, it is not in
 		// sync, whatever they would make of it.
 		return patchNotInSync
+	case in.role != RoleValidator && in.votingPower > 0:
+		// A validator run with another --role would restart with no wait
+		// for its sentries: the patch waits until --role validator.
+		return patchRoleMismatch
 	case haltBlocked(in) != "":
 		return haltBlocked(in)
 	case within(in.lastSwitch, patchSwitchQuiet):

@@ -584,6 +584,22 @@ func TestWatchPatchDeferred(t *testing.T) {
 	assert.NotNil(t, g.sent())
 }
 
+// A node in the validator set run as a sentry never takes the patch: it
+// would restart with no wait for its sentries.
+func TestWatchPatchRoleMismatchWaits(t *testing.T) {
+	g := newGateHarness(t)
+	g.l.c.Probe = &staticProbe{clock: g.clock.now, s: heal.Sample{Height: 1000, Working: 1001, VotingPower: 10}}
+	g.restart(t)
+	g.ready(t)
+	for range 3 {
+		g.w.tick(g.l.ctx)
+	}
+	assert.Nil(t, g.sent())
+	deferred := g.al.named("patch-deferred")
+	require.Len(t, deferred, 1)
+	assert.Contains(t, deferred[0].Detail, "reason=role-mismatch")
+}
+
 // peersProbe is a node that commits blocks, so heal's sample reads no peer
 // evidence, while most of its trusted peers work ahead of it.
 type peersProbe struct{ staticProbe }
@@ -1155,6 +1171,38 @@ func TestPatchPanicAfterConfirmationRollsBack(t *testing.T) {
 	assert.Nil(t, st.Stopped, "no stop")
 	assert.Equal(t, []string{"v1.2.1"}, st.Patch.Refused)
 	assert.NoFileExists(t, filepath.Join(h.dataDir, HaltMarkerFile))
+}
+
+// A newer patch published while the patch the node runs is on trial,
+// confirmed or not, waits for the end of the trial: announcing it would
+// replace the record whose apply time the rollback depends on.
+func TestWatchPatchNoNewCandidateDuringTrial(t *testing.T) {
+	applied := patchNow.Add(-10 * time.Minute)
+	st := &State{Patch: &PatchState{Version: "v1.2.1", Digest: patchDigest, RangeVersion: "v1.2.0", From: "v1.2.0",
+		SeenAt: applied.Add(-25 * time.Hour), Ready: true, ApplyHeight: 990, AppliedAt: applied}}
+	g := newGateHarnessWith(t, slices.Concat(testEntries, []fixtureEntry{{version: "v1.2.1", halt: rolling}}),
+		patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling}, fixtureEntry{version: "v1.2.2", halt: rolling}), st)
+	require.Equal(t, "v1.2.1", g.l.runningLeg().Version)
+
+	g.w.tick(g.l.ctx)
+	assert.Empty(t, g.al.named("patch-available"), "the trial of v1.2.1 is not over")
+	got := g.l.patchView().patch
+	require.NotNil(t, got)
+	assert.Equal(t, "v1.2.1", got.Version)
+	assert.Equal(t, applied, got.AppliedAt, "the rollback still has its apply time")
+	assert.True(t, g.l.patchOnTrial(g.l.runningLeg()))
+	assert.Contains(t, g.logs.String(), "is on trial: no new candidate before its end")
+
+	// The trial is over: v1.2.2 is the next candidate, and the restart of
+	// v1.2.1 still counts toward the daily limit.
+	g.clock.add(patchApplyBound)
+	g.w.tick(g.l.ctx)
+	require.Len(t, g.al.named("patch-available"), 1)
+	assert.Equal(t, "v1.2.2", g.al.named("patch-available")[0].Version)
+	got = g.l.patchView().patch
+	assert.Equal(t, "v1.2.2", got.Version)
+	assert.Equal(t, "v1.2.1", got.From)
+	assert.Equal(t, applied, got.LastRestart)
 }
 
 // An hour after its restart the patch is an ordinary release: its panic

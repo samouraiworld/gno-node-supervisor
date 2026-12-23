@@ -469,6 +469,14 @@ func (w *patchWatch) track(ctx context.Context, now time.Time, running Leg, acce
 	if cur != nil && cur.Applying {
 		return nil // the run loop applies it
 	}
+	if onTrial(cur, running.Version, now) {
+		// The patch the node runs is on trial: a newer candidate would replace
+		// its record, and with it the apply time its rollback depends on. The
+		// newer one is announced once the hour is over.
+		c.Log.Info("auto-patch: the patch the node runs is on trial: no new candidate before its end",
+			"version", cur.Version, "trial_ends", cur.AppliedAt.Add(patchApplyBound).UTC().Format(time.RFC3339))
+		return nil
+	}
 	leg, ok := w.candidate(running, accepted, cur)
 	tracked := cur != nil && cur.Version != "" && cur.AppliedAt.IsZero()
 	if tracked && ok && leg.Version == cur.Version && *leg.Entry.Image.Digest == cur.Digest && leg.Range.Version == cur.RangeVersion {
@@ -485,7 +493,7 @@ func (w *patchWatch) track(ctx context.Context, now time.Time, running Leg, acce
 		From: running.Version, SeenAt: now.UTC()}
 	recorded := false
 	if err := w.l.update(func(st *State) bool {
-		if st.Patch != nil && st.Patch.Applying {
+		if st.Patch != nil && (st.Patch.Applying || onTrial(st.Patch, running.Version, now)) {
 			return false
 		}
 		if p := st.Patch; p != nil {
@@ -724,7 +732,7 @@ func (w *patchWatch) inputs(ctx context.Context, now time.Time, p PatchState) pa
 		in.nodeErr = errNoProbe
 	} else {
 		s := samplePeers(ctx, c.Probe)
-		in.nodeErr, in.height, in.catchingUp = s.Err, s.Height, s.CatchingUp
+		in.nodeErr, in.height, in.catchingUp, in.votingPower = s.Err, s.Height, s.CatchingUp, s.VotingPower
 		in.behind = w.det.MostAhead(s)
 		in.blockAge = now.Sub(s.BlockTime)
 	}

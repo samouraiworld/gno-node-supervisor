@@ -107,6 +107,18 @@ func TestPatchBlocked(t *testing.T) {
 		{"soak not over", func(in *patchInputs) { in.soakStart = in.now.Add(-time.Hour) }, "waiting-sentries"},
 		{"soak not started", func(in *patchInputs) { in.soakStart = time.Time{} }, "waiting-sentries"},
 		{"sentry: no followers", func(in *patchInputs) { in.role, in.followers, in.soakStart = RoleSentry, nil, time.Time{} }, ""},
+		// A node in the validator set run with another role waits: it would
+		// restart with no wait for its sentries.
+		{"sentry with voting power", func(in *patchInputs) {
+			in.role, in.followers, in.soakStart, in.votingPower = RoleSentry, nil, time.Time{}, 10
+		}, "role-mismatch"},
+		{"snapshotter with voting power", func(in *patchInputs) {
+			in.role, in.followers, in.soakStart, in.votingPower = RoleSnapshotter, nil, time.Time{}, 1
+		}, "role-mismatch"},
+		{"validator with voting power", func(in *patchInputs) { in.votingPower = 10 }, ""},
+		{"role mismatch before the halt rules", func(in *patchInputs) {
+			in.role, in.followers, in.votingPower, in.haltErr = RoleSentry, nil, 1, errors.New("x")
+		}, "role-mismatch"},
 		{"validator without followers", func(in *patchInputs) { in.followers, in.soakStart = nil, time.Time{} }, ""},
 		{"no switch, no patch, no heal restart yet", func(in *patchInputs) {
 			in.lastSwitch, in.lastPatch, in.lastHeal = time.Time{}, time.Time{}, time.Time{}

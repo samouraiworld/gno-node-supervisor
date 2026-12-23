@@ -101,6 +101,8 @@ all of these hold:
 - the node is in sync: `catching_up` false, not behind its trusted peers (heal's measure), last
   block younger than `--stuck-after`;
 - no veto file;
+- a node in the validator set (voting power above 0) runs with `--role validator`: one run with
+  another role would restart with no wait for its sentries;
 - validators only: every node in `--patch-after` (the operator's own sentries, RPC URLs) reports
   the patch version in `/status` and is in sync, for at least `--patch-soak` (2 h).
 
@@ -131,7 +133,8 @@ prepared again right after its restart, the supervisor starts the previous relea
 sends `patch-failed`. The previous release is the one the node ran before the patch: a patch of
 the range released in between was never the candidate (no delay, no veto, no approval), so it is
 refused too. It does not retry that patch until `gnosupervisor resume --patch`. A patch that
-hangs instead of exiting is left to heal, and no rollback happens. After the
+hangs instead of exiting is left to heal, and no rollback happens. A newer patch of the range
+is not announced during the trial: it would replace the record the rollback reads. After the
 hour the patch is an ordinary release: a crash loop is an ordinary one, and a panic after
 committing blocks is a halt the ledger does not record. A restart not confirmed within the hour
 is no longer a planned restart: `validator-down` as usual.
