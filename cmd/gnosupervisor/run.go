@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -599,10 +600,19 @@ func rpcURLs(flagName, list string) ([]string, error) {
 			u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 			return nil, fmt.Errorf("%s %q: want an http:// or https:// RPC URL, with no credentials, query or fragment", flagName, raw)
 		}
-		out = append(out, raw)
+		if slices.Contains(out, u.String()) {
+			continue
+		}
+		out = append(out, u.String())
+	}
+	if len(out) > maxRPCURLs {
+		return nil, fmt.Errorf("%s: %d URLs, at most %d", flagName, len(out), maxRPCURLs)
 	}
 	return out, nil
 }
+
+// maxRPCURLs bounds --switch-after: each URL is read at every poll.
+const maxRPCURLs = 16
 
 // ignoredPatchFlags names the patch flags set away from their default while
 // --auto-patch is off: a validator given --patch-after alone would

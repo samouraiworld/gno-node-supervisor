@@ -100,52 +100,55 @@ func (l *live) checkSigner(height int64) error {
 	return l.stop(reason, height, detail)
 }
 
-// beforeStart runs before each start of gnoland at height. A start of a new
-// release (another one than this supervisor started last, or the first one
-// after a switch or a rolling patch it recorded) goes through checkSigner:
-// a live switch, a ledger halt, a rolling patch alike. A restart of the same
-// release is not checked: that release ran with these settings. It also
-// records an external signer in the state file, and removes a stale tmkms
-// socket.
+// beforeStart runs before each start of gnoland at height, right before it.
+// A start of a new release (another one than the state file records as
+// last started, or the first one after a switch or a rolling patch it
+// records) goes through checkSigner: a live switch, a ledger halt, a rolling
+// patch alike. A restart of the same release is checked only for a lost
+// external signer (its settings changed); a key file beside the external
+// signer is alerted then (that release ran with it), and refused at the next
+// new release. It also records the external signer and the release in the
+// state file, and removes a stale tmkms socket.
 func (l *live) beforeStart(leg Leg, height int64) error {
 	c := l.c
 	if c.Signer == nil {
 		return nil
 	}
 	l.mu.Lock()
-	newRelease := (l.lastStarted != "" && l.lastStarted != leg.Version) || l.st.Switching != nil ||
+	last := l.st.LastStarted
+	newRelease := (last != "" && last != leg.Version) || l.st.Switching != nil ||
 		(l.st.Patch != nil && l.st.Patch.Applying)
-	ran := l.st.ExternalSigner
 	l.mu.Unlock()
-	if newRelease {
-		if err := l.checkSigner(height); err != nil {
-			return err
-		}
+	reason, detail, err := l.signerRefusal()
+	if err != nil {
+		return err
+	}
+	switch {
+	case reason == "":
+	case newRelease || reason == StopSwitchRefusedSigner:
+		return l.stop(reason, height, detail)
+	case !l.signerWarned:
+		l.signerWarned = true
+		c.alert("signer-refusal-ahead", "version", leg.Version, "refusal", reason, "detail", detail,
+			"note", "this release starts (it ran with these settings); the next new release is refused")
 	}
 	s, err := c.Signer()
 	if err != nil {
-		c.Log.Warn("signer settings unreadable", "err", err)
-		return nil
+		return err
 	}
-	if s.External {
-		if err := l.update(func(st *State) bool {
-			if st.ExternalSigner {
-				return false
-			}
-			st.ExternalSigner = true
-			return true
-		}); err != nil {
-			return err
+	if err := l.update(func(st *State) bool {
+		if st.LastStarted == leg.Version && (st.ExternalSigner || !s.External) {
+			return false
 		}
-	} else if ran && !l.signerWarned && !c.PrepareOnly {
-		l.signerWarned = true
-		c.alert("signer-missing", "note", "the node ran with an external signer and its config no longer names one; "+
-			"the next new release is refused (switch-refused-signer) until config.toml is fixed or gnosupervisor resume confirms it")
+		st.LastStarted = leg.Version
+		st.ExternalSigner = st.ExternalSigner || s.External
+		return true
+	}); err != nil {
+		return err
 	}
 	if s.Socket != "" {
 		removeStaleSocket(c, s.Socket)
 	}
-	l.lastStarted = leg.Version
 	return nil
 }
 
@@ -155,6 +158,12 @@ func (l *live) beforeStart(leg Leg, height int64) error {
 func removeStaleSocket(c *Config, path string) {
 	fi, err := os.Lstat(path)
 	if err != nil || fi.Mode().Type() != os.ModeSocket {
+		return
+	}
+	// Only a socket of this user: gnoland, which runs as the supervisor's
+	// user, made it.
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Getuid() {
+		c.Log.Warn("the signer socket belongs to another user: left in place", "socket", path)
 		return
 	}
 	conn, err := net.DialTimeout("unix", path, time.Second)

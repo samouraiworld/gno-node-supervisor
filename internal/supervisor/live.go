@@ -55,10 +55,7 @@ type live struct {
 	// restartedAt is the halt the running release was restarted past (its
 	// floor met already), under mu: it is not scheduled again.
 	restartedAt int64
-	// started is the release this supervisor last started; a start of
-	// another one is a new release, whose signer settings are checked
-	// (beforeStart). signerWarned: the lost external signer was alerted.
-	lastStarted  string
+	// signerWarned: a refusal of the next new release was alerted.
 	signerWarned bool
 
 	// down tracks whether gnoland runs (validator-down, metrics).
@@ -736,10 +733,13 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 			if err := l.waitSwitchAfter(ctx, *p); err != nil {
 				return err
 			}
-			waitedFor = key
 			if p = l.pending(); p == nil {
 				return errContinue // the halt was dropped meanwhile; resolve again
 			}
+			if fmt.Sprintf("%d %s %s", p.Height, p.Floor, p.Version) != key {
+				continue // the halt changed during the wait: wait for it
+			}
+			waitedFor = key
 			if !p.Ready || p.Digest == "" {
 				continue
 			}

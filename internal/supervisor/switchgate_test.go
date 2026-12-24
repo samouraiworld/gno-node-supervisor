@@ -77,10 +77,11 @@ func TestReadSwitchNode(t *testing.T) {
 			assert.Contains(t, n.state(liveFloor, liveHalt), tc.state)
 		})
 	}
-	t.Run("unreachable", func(t *testing.T) {
-		n := readSwitchNode(context.Background(), http.DefaultClient, "http://127.0.0.1:1", switchChain)
-		assert.Error(t, n.Err)
+	t.Run("unreachable, token in the path: not quoted", func(t *testing.T) {
+		n := readSwitchNode(context.Background(), http.DefaultClient, "HTTP://127.0.0.1:1/SECRET", switchChain)
+		require.Error(t, n.Err)
 		assert.False(t, n.ready(liveFloor, liveHalt))
+		assert.NotContains(t, n.state(liveFloor, liveHalt), "SECRET")
 	})
 }
 
@@ -145,6 +146,7 @@ func TestLiveSwitchWaitNoLimit(t *testing.T) {
 	assert.Nil(t, st.Switching)
 	require.NotNil(t, st.Pending, "a restarted supervisor waits again")
 	assert.True(t, st.Pending.Ready)
+	assert.False(t, st.Pending.WaitSince.IsZero(), "the wait start is kept")
 
 	// A supervisor restarted at the halt waits again, then switches.
 	srv2, reads2 := fakeSentry(t, func(n int64) (string, string, int64, bool) {
@@ -158,6 +160,23 @@ func TestLiveSwitchWaitNoLimit(t *testing.T) {
 	assert.Equal(t, "start v1.3.0 75", h.runs(t)[3], h.logs.String())
 	assert.GreaterOrEqual(t, reads2.Load(), int64(4))
 	assert.Equal(t, 2, strings.Count(h.logs.String(), "alert=switch-waiting-sentries"))
+}
+
+// --switch-wait counts from the first wait at the halt, which the state file
+// keeps: a supervisor restarted past it switches at once.
+func TestLiveSwitchWaitSurvivesRestarts(t *testing.T) {
+	srv, reads := fakeSentry(t, func(int64) (string, string, int64, bool) { return switchChain, "v1.2.0", liveHalt, false })
+	h := newSwitchHarness(t, srv)
+	h.cfg.SwitchWait = 0
+	require.NoError(t, h.runUntil(t, func() bool { return reads.Load() >= 5 }))
+	st := h.state(t)
+	require.NotNil(t, st.Pending)
+	st.Pending.WaitSince = time.Now().Add(-2 * time.Hour)
+	require.NoError(t, st.Save(h.dataDir))
+	h.cfg.SwitchWait = time.Hour
+	require.NoError(t, h.run(t, liveChain().Tip))
+	assert.Equal(t, "start v1.3.0 75", h.runs(t)[3], h.logs.String())
+	assert.Contains(t, h.logs.String(), "alert=switch-sentry-timeout")
 }
 
 // A sentry, and a validator in prepare-only mode (the operator's switch is
@@ -231,12 +250,32 @@ func TestLiveSwitchSignerCheck(t *testing.T) {
 		assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60", "start v1.3.0 75"}, h.runs(t))
 		assert.True(t, h.state(t).ExternalSigner)
 	})
-	t.Run("key file: the first start runs, a ledger release is refused", func(t *testing.T) {
+	t.Run("key file: the first start runs, alerted; a ledger release is refused, also after resume", func(t *testing.T) {
 		h := newNode(t, 0)
 		h.cfg.Signer = fakeSigner(true, keyFile(t, h), "")
 		require.ErrorIs(t, h.run(t, liveChain().Tip), ErrStopped)
 		assert.Equal(t, []string{"start v1.0.0 0"}, h.runs(t))
+		assert.Contains(t, h.logs.String(), "alert=signer-refusal-ahead")
 		refused(t, h, StopSwitchRefusedKeyFile, 30)
+		assert.Equal(t, "v1.0.0", h.state(t).LastStarted)
+
+		// gnosupervisor resume, key file still there: refused again.
+		st := h.state(t)
+		st.Stopped = nil
+		require.NoError(t, st.Save(h.dataDir))
+		require.ErrorIs(t, h.run(t, liveChain().Tip), ErrStopped)
+		assert.Equal(t, []string{"start v1.0.0 0"}, h.runs(t))
+		refused(t, h, StopSwitchRefusedKeyFile, 30)
+	})
+	t.Run("key file: refused before the wait for the sentries", func(t *testing.T) {
+		srv, reads := fakeSentry(t, func(int64) (string, string, int64, bool) { return switchChain, "v1.2.0", liveHalt, false })
+		h := newSwitchHarness(t, srv)
+		writeHeight(h.dataDir, 70)
+		h.cfg.SwitchWait = time.Hour
+		h.cfg.Signer = fakeSigner(true, keyFile(t, h), "")
+		require.ErrorIs(t, h.run(t, liveChain().Tip), ErrStopped)
+		refused(t, h, StopSwitchRefusedKeyFile, liveHalt)
+		assert.Zero(t, reads.Load())
 	})
 	t.Run("key file: the live switch is refused before it is recorded", func(t *testing.T) {
 		h := newNode(t, 70)
@@ -272,13 +311,14 @@ func TestLiveSwitchSignerCheck(t *testing.T) {
 		assert.ErrorIs(t, err, os.ErrNotExist, "gnoland never started")
 		refused(t, h, StopSwitchRefusedKeyFile, liveHalt)
 	})
-	t.Run("external signer gone: alerted at start, the switch refused", func(t *testing.T) {
+	t.Run("external signer gone: refused at any start", func(t *testing.T) {
 		h := newNode(t, 70)
-		require.NoError(t, (&State{ExternalSigner: true}).Save(h.dataDir))
+		require.NoError(t, (&State{ExternalSigner: true, LastStarted: "v1.2.0"}).Save(h.dataDir))
 		h.cfg.Signer = fakeSigner(false, filepath.Join(h.dataDir, "nokey"), "")
 		require.ErrorIs(t, h.run(t, liveChain().Tip), ErrStopped)
-		assert.Contains(t, h.logs.String(), "alert=signer-missing")
-		refused(t, h, StopSwitchRefusedSigner, liveHalt)
+		_, err := os.Stat(filepath.Join(h.dataDir, "runs.log"))
+		assert.ErrorIs(t, err, os.ErrNotExist, "gnoland never started")
+		refused(t, h, StopSwitchRefusedSigner, 70)
 	})
 	t.Run("local signer from the start: switches", func(t *testing.T) {
 		h := newNode(t, 0)

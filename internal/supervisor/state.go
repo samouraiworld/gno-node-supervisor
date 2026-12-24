@@ -54,6 +54,10 @@ type State struct {
 	// no longer names one. gnosupervisor resume, after that refusal, clears
 	// it.
 	ExternalSigner bool `json:"external_signer,omitempty"`
+	// LastStarted is the release the supervisor last started gnoland on.
+	// A start of another release is a new release, whose signer settings
+	// are checked (empty, in a state file written before it: not checked).
+	LastStarted string `json:"last_started,omitempty"`
 }
 
 // PatchState is the rolling patch the supervisor tracks: the candidate
@@ -201,6 +205,10 @@ type Pending struct {
 	// after a halt-state-unknown stop.
 	Approved bool      `json:"approved,omitempty"`
 	SeenAt   time.Time `json:"seen_at"`
+	// WaitSince is when a validator started to wait at this halt for the
+	// nodes of --switch-after: --switch-wait counts from it, across
+	// restarts of the supervisor.
+	WaitSince time.Time `json:"wait_since,omitzero"`
 }
 
 // Stop reasons.

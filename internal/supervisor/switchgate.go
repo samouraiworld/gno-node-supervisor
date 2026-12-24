@@ -66,6 +66,11 @@ func readSwitchNode(ctx context.Context, client *http.Client, url, chainID strin
 	full := strings.TrimRight(url, "/") + "/status"
 	if err := getJSON(ctx, client, full, &st); err != nil {
 		// The URL may carry a token in its path: alerts quote the host only.
+		// A transport error quotes the URL as the request normalised it.
+		var ue *neturl.Error
+		if errors.As(err, &ue) {
+			ue.URL = rpcHost(url) + "/status"
+		}
 		n.Err = errors.New(strings.ReplaceAll(err.Error(), full, rpcHost(url)+"/status"))
 		return n
 	}
@@ -112,7 +117,21 @@ func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 	if every <= 0 {
 		every = 5 * time.Second
 	}
-	start := time.Now()
+	// The wait counts from its first start at this halt, which the state
+	// file keeps: a supervisor restarted again and again still switches.
+	start := p.WaitSince
+	if start.IsZero() {
+		start = time.Now().UTC()
+		if err := l.update(func(st *State) bool {
+			if st.Pending == nil || st.Pending.Height != p.Height {
+				return false
+			}
+			st.Pending.WaitSince = start
+			return true
+		}); err != nil {
+			return err
+		}
+	}
 	var lastAlert time.Time
 	for {
 		// The nodes are read at once, each read bounded by what is left of

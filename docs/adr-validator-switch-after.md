@@ -36,12 +36,15 @@ A sentry whose only peer is its stopped validator would block the validator fore
 3. The node stays stopped while it waits (same as `halt-not-ready`). Alerts:
    `switch-waiting-sentries` at the start and every `SwitchWaitAlert`, with each node's state.
 4. A supervisor restarted during the wait goes through `crossHalt` again and waits again. Once
-   `Switching` is recorded, the wait is over: a restart starts the new release.
+   `Switching` is recorded, the wait is over: a restart starts the new release. The wait start
+   is kept in the state file (`Pending.WaitSince`), so `--switch-wait` is not stretched by
+   restarts; a re-voted halt is a new `Pending` and waits a full `--switch-wait`.
 5. Timeout (Lours 2026-12-23): after `--switch-wait` (default 10m) the validator starts the new
    release anyway and sends `switch-sentry-timeout`, naming the nodes not ready. The wait guards
    liveness only (tmkms guards against double signing), so a broken `/status` on a running
-   sentry must not keep the validator down. `--switch-wait 0` waits with no limit. The deadline
-   counts from the first wait in this process; a restart waits a full `--switch-wait` again.
+   sentry must not keep the validator down. `--switch-wait 0` waits with no limit. At most 16
+   URLs, duplicates dropped. `/status` is not authenticated: a node that lies changes only when
+   the validator switches, within `--switch-wait`.
 6. Signer check (Lours 2026-12-23; scope widened after review, Lours 2026-12-23, option i). On
    a node whose config names an external signer (`tmkms_listener.listen_addr` or
    `remote_signer`), or that ran with one, whatever its `--role`, and not in `--prepare-only`
@@ -53,22 +56,26 @@ A sentry whose only peer is its stopped validator would block the validator fore
      every start whose config names one), and `config.toml` no longer names one: refuse; an
      alert `signer-missing` comes at the start already.
 
-   When: at a live switch, before the wait and again before `Switching` is written; and before
-   every start of a new release: another release than the one this supervisor started last (a
-   ledger halt, a rolling patch), or the first start after a switch or a rolling patch the state
-   file records (`Switching`, `Patch.Applying`: a key file restored between the check and the
-   start). The first start of a supervisor and a restart of the same release are not checked:
-   that release ran with these settings, and an upgraded supervisor must not stop a running
-   node. A refusal is a sticky stop, `switch-refused-key-file` or `switch-refused-signer`;
-   `gnosupervisor resume` after the latter forgets `ExternalSigner`.
+   When: at a live switch, before the wait and again before `Switching` is written; and right
+   before every start of gnoland. A start of a new release (another one than `LastStarted`, kept
+   in the state file: a ledger halt, a rolling patch; or the first start after a recorded
+   `Switching` or `Patch.Applying`) is refused on either rule. A restart of the same release is
+   refused on the second rule only: its settings changed. On the first it starts, since that
+   release ran with that key file, with an alert `signer-refusal-ahead`; an upgraded supervisor
+   (no `LastStarted` yet) does not stop a running node. A refusal is a sticky stop,
+   `switch-refused-key-file` or `switch-refused-signer`; `gnosupervisor resume` after the latter
+   forgets `ExternalSigner`; `LastStarted` changes only when a start passes, so a resume without a
+   fix is refused again. The check reads the files gnoland reads a moment later: it narrows the
+   window in which a key file comes back, it does not close it.
 
    Residual: a state file written before this release has no `ExternalSigner`; a supervisor
-   upgraded while its node sits at a halt, in the same window as a config that loses its
-   external signer, is not refused. The role's admission check covers the playbook path.
+   upgraded in the same window as a config that loses its external signer is not refused. The
+   role's admission check covers the playbook path.
 7. Stale signer socket (Lours 2026-12-23): before each start, when `tmkms_listener.listen_addr`
    is `unix://<path>`, the supervisor removes `<path>` only if it is a unix socket and a connect
-   to it is refused (no listener). One log line per removal; a socket with a listener is left in
-   place (the start then fails, as without the supervisor). gnoland does not do it
+   to it is refused (no listener), and it belongs to the supervisor's user (gnoland runs as that
+   user). One log line per removal; a socket with a listener is left in place (the start then
+   fails, as without the supervisor). gnoland does not do it
    (`privval/config.go:198`), so after a SIGKILL the next start fails with EADDRINUSE.
 8. The gate reads `/status` with its own code (`switchgate.go`) and reuses only `getJSON`, so the
    rolling-patch files stay unchanged.
