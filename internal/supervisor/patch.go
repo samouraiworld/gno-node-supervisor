@@ -469,6 +469,14 @@ func (w *patchWatch) track(ctx context.Context, now time.Time, running Leg, acce
 	if cur != nil && cur.Applying {
 		return nil // the run loop applies it
 	}
+	if onTrial(cur, running.Version, now) {
+		// The patch the node runs is on trial: a newer candidate would replace
+		// its record, and with it the apply time its rollback depends on. The
+		// newer one is announced once the hour is over.
+		c.Log.Info("auto-patch: the patch the node runs is on trial: no new candidate before its end",
+			"version", cur.Version, "trial_ends", cur.AppliedAt.Add(patchApplyBound).UTC().Format(time.RFC3339))
+		return nil
+	}
 	leg, ok := w.candidate(running, accepted, cur)
 	tracked := cur != nil && cur.Version != "" && cur.AppliedAt.IsZero()
 	if tracked && ok && leg.Version == cur.Version && *leg.Entry.Image.Digest == cur.Digest && leg.Range.Version == cur.RangeVersion {
@@ -485,7 +493,7 @@ func (w *patchWatch) track(ctx context.Context, now time.Time, running Leg, acce
 		From: running.Version, SeenAt: now.UTC()}
 	recorded := false
 	if err := w.l.update(func(st *State) bool {
-		if st.Patch != nil && st.Patch.Applying {
+		if st.Patch != nil && (st.Patch.Applying || onTrial(st.Patch, running.Version, now)) {
 			return false
 		}
 		if p := st.Patch; p != nil {
@@ -666,7 +674,7 @@ func (w *patchWatch) gate(ctx context.Context, now time.Time, accepted *upgrades
 				case f.Err != nil:
 					fs = append(fs, fmt.Sprintf("%s: %v", f.URL, f.Err))
 				default:
-					fs = append(fs, fmt.Sprintf("%s: %s in_sync=%t", f.URL, f.Version, f.InSync))
+					fs = append(fs, fmt.Sprintf("%s: %s in_sync=%t last_block=%s", f.URL, f.Version, f.InSync, f.BlockTime.UTC().Format(time.RFC3339)))
 				}
 			}
 			c.alert("patch-waiting", "version", p.Version, "digest", p.Digest, "followers", strings.Join(fs, "; "), "soak", c.Patch.Soak)
@@ -724,14 +732,14 @@ func (w *patchWatch) inputs(ctx context.Context, now time.Time, p PatchState) pa
 		in.nodeErr = errNoProbe
 	} else {
 		s := samplePeers(ctx, c.Probe)
-		in.nodeErr, in.height, in.catchingUp = s.Err, s.Height, s.CatchingUp
-		in.behind = w.det.MostAhead(s)
+		in.nodeErr, in.height, in.catchingUp, in.votingPower = s.Err, s.Height, s.CatchingUp, s.VotingPower
+		in.behind, in.witnesses = w.det.MostAhead(s), w.det.Witnesses(s)
 		in.blockAge = now.Sub(s.BlockTime)
 	}
 
 	if c.Role == RoleValidator && len(c.Patch.Followers) > 0 {
 		for _, u := range c.Patch.Followers {
-			in.followers = append(in.followers, readFollower(ctx, w.followerClient, u, c.Plan.ChainID()))
+			in.followers = append(in.followers, readFollower(ctx, w.followerClient, u, c.Plan.ChainID(), now, in.stuckAfter))
 		}
 		key := patchKey(p)
 		if w.soakKey != key {
@@ -948,7 +956,16 @@ func (l *live) applyPatch(ledger *upgrades.Ledger, height int64, from string) er
 		c.Log.Warn("auto-patch: the candidate changed as the node stopped; restarting the same release", "version", p.Version)
 		return nil
 	}
-	if err := SaveStoredLedger(c.DataDir, ledger); err != nil {
+	err := SaveStoredLedger(c.DataDir, ledger)
+	if errors.Is(err, errStoredLedgerUnsynced) {
+		// The ledger with the patch is the stored one: a new start runs
+		// the patch, so it is applied, with its trial. Should a power loss
+		// undo the rename, the next start clears the record
+		// (clearUnstoredPatch), as after a crash before the store.
+		c.Log.Warn("auto-patch: the stored ledger may not survive a power loss; the patch is applied", "version", p.Version, "err", err)
+		err = nil
+	}
+	if err != nil {
 		// Not applied after all; the restart stays counted (LastRestart).
 		if uerr := l.update(func(st *State) bool {
 			if st.Patch == nil || patchKey(*st.Patch) != key {

@@ -584,6 +584,55 @@ func TestWatchPatchDeferred(t *testing.T) {
 	assert.NotNil(t, g.sent())
 }
 
+// levelPeersProbe is a node whose trusted peer works at its height: the
+// evidence a validator's gate needs.
+type levelPeersProbe struct{ staticProbe }
+
+func (p *levelPeersProbe) SampleWithPeers(ctx context.Context) heal.Sample {
+	s := p.Sample(ctx)
+	s.Peers = []heal.Peer{{ID: "g1sentry", Working: s.Working}}
+	return s
+}
+
+// A validator whose trusted peers give no height waits: its own fresh
+// block does not show it is not behind the network.
+func TestWatchPatchValidatorWithoutWitnessWaits(t *testing.T) {
+	g := newGateHarness(t)
+	g.l.c.Role = RoleValidator
+	g.l.c.Heal.Trusted = map[string]bool{"g1sentry": true}
+	g.restart(t)
+	g.ready(t)
+	for range 3 {
+		g.w.tick(g.l.ctx)
+	}
+	assert.Nil(t, g.sent())
+	deferred := g.al.named("patch-deferred")
+	require.Len(t, deferred, 1)
+	assert.Contains(t, deferred[0].Detail, "reason=not-in-sync")
+
+	g.l.c.Probe = &levelPeersProbe{staticProbe{clock: g.clock.now, s: heal.Sample{Height: 1000, Working: 1001}}}
+	g.restart(t)
+	g.ready(t)
+	g.w.tick(g.l.ctx)
+	assert.NotNil(t, g.sent(), "a trusted peer at its height")
+}
+
+// A node in the validator set run as a sentry never takes the patch: it
+// would restart with no wait for its sentries.
+func TestWatchPatchRoleMismatchWaits(t *testing.T) {
+	g := newGateHarness(t)
+	g.l.c.Probe = &staticProbe{clock: g.clock.now, s: heal.Sample{Height: 1000, Working: 1001, VotingPower: 10}}
+	g.restart(t)
+	g.ready(t)
+	for range 3 {
+		g.w.tick(g.l.ctx)
+	}
+	assert.Nil(t, g.sent())
+	deferred := g.al.named("patch-deferred")
+	require.Len(t, deferred, 1)
+	assert.Contains(t, deferred[0].Detail, "reason=role-mismatch")
+}
+
 // peersProbe is a node that commits blocks, so heal's sample reads no peer
 // evidence, while most of its trusted peers work ahead of it.
 type peersProbe struct{ staticProbe }
@@ -635,14 +684,22 @@ func TestWatchPatchWaitsForSentries(t *testing.T) {
 	g := newGateHarness(t)
 	var mu sync.Mutex
 	versions := map[string]string{"/a": "v1.2.0", "/b": "v1.2.1"}
+	stale := map[string]bool{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
-		v := versions[strings.TrimSuffix(r.URL.Path, "/status")]
-		w.Write([]byte(`{"result":{"node_info":{"network":"` + testChainID + `"},"build_version":"` + v + `","sync_info":{"catching_up":false}}}`))
+		path := strings.TrimSuffix(r.URL.Path, "/status")
+		bt := g.clock.now().Add(-time.Second)
+		if stale[path] {
+			bt = bt.Add(-10 * time.Minute)
+		}
+		w.Write([]byte(`{"result":{"node_info":{"network":"` + testChainID + `"},"build_version":"` + versions[path] +
+			`","sync_info":{"catching_up":false,"latest_block_time":"` + bt.Format(time.RFC3339Nano) + `"}}}`))
 	}))
 	defer srv.Close()
 	g.l.c.Role = RoleValidator
+	g.l.c.Probe = &levelPeersProbe{staticProbe{clock: g.clock.now, s: heal.Sample{Height: 1000, Working: 1001}}}
+	g.l.c.Heal.Trusted = map[string]bool{"g1sentry": true}
 	g.l.c.Patch.Followers = []string{srv.URL + "/a", srv.URL + "/b"}
 	g.l.c.Patch.Soak = 2 * time.Hour
 	g.w = newPatchWatch(g.l)
@@ -653,8 +710,18 @@ func TestWatchPatchWaitsForSentries(t *testing.T) {
 	require.Len(t, g.al.named("patch-waiting"), 1)
 	assert.Contains(t, g.al.named("patch-waiting")[0].Detail, srv.URL+"/a")
 
+	// On the patch, but its last block is older than --stuck-after: a
+	// sentry stalled with no peers still says catching_up false.
 	mu.Lock()
-	versions["/a"] = "v1.2.1"
+	versions["/a"], stale["/a"] = "v1.2.1", true
+	mu.Unlock()
+	g.clock.add(3 * time.Hour)
+	g.w.tick(g.l.ctx)
+	assert.Nil(t, g.sent(), "a stalled sentry")
+	g.clock.add(time.Hour) // no soak ran meanwhile
+
+	mu.Lock()
+	stale["/a"] = false
 	mu.Unlock()
 	g.w.tick(g.l.ctx) // the soak starts
 	assert.Nil(t, g.sent())
@@ -866,6 +933,19 @@ func (p heightProbe) Sample(context.Context) heal.Sample {
 }
 
 func (heightProbe) Signed(context.Context, int64, string) (bool, bool, error) { return true, true, nil }
+
+// witnessProbe is heightProbe with a trusted peer at the node's height on
+// the patch gate's sample: a validator's evidence. Heal's own sample has no
+// peer.
+type witnessProbe struct{ heightProbe }
+
+func (p witnessProbe) SampleWithPeers(ctx context.Context) heal.Sample {
+	s := p.Sample(ctx)
+	if s.Err == nil {
+		s.Peers = []heal.Peer{{ID: "g1sentry", Working: s.Working}}
+	}
+	return s
+}
 
 func newApplyHarness(t *testing.T, chain fakeChain) (*harness, *ledgerServer, *fakeAlerts) {
 	t.Helper()
@@ -1080,7 +1160,10 @@ func TestPatchFailedRollsBackOnTheHealBudget(t *testing.T) {
 	h, _, al := newApplyHarness(t, chain)
 	h.cfg.Role = RoleValidator // no-peers is no heal restart for a validator
 	h.cfg.MaxRestarts = 10
-	h.cfg.Heal = HealConfig{Enabled: true, MaxRestarts: 2, Window: time.Hour, StuckAfter: time.Hour, AlertRepeat: time.Hour}
+	h.cfg.Heal = HealConfig{Enabled: true, MaxRestarts: 2, Window: time.Hour, StuckAfter: time.Hour, AlertRepeat: time.Hour,
+		Trusted: map[string]bool{"g1sentry": true}}
+	// The gate's witness; heal's own sample still sees no peer.
+	h.cfg.Probe = witnessProbe{heightProbe{h.dataDir}}
 	require.NoError(t, h.runUntil(t, func() bool {
 		b, _ := os.ReadFile(filepath.Join(h.dataDir, "runs.log"))
 		runs := strings.Split(strings.TrimSpace(string(b)), "\n")
@@ -1155,6 +1238,38 @@ func TestPatchPanicAfterConfirmationRollsBack(t *testing.T) {
 	assert.Nil(t, st.Stopped, "no stop")
 	assert.Equal(t, []string{"v1.2.1"}, st.Patch.Refused)
 	assert.NoFileExists(t, filepath.Join(h.dataDir, HaltMarkerFile))
+}
+
+// A newer patch published while the patch the node runs is on trial,
+// confirmed or not, waits for the end of the trial: announcing it would
+// replace the record whose apply time the rollback depends on.
+func TestWatchPatchNoNewCandidateDuringTrial(t *testing.T) {
+	applied := patchNow.Add(-10 * time.Minute)
+	st := &State{Patch: &PatchState{Version: "v1.2.1", Digest: patchDigest, RangeVersion: "v1.2.0", From: "v1.2.0",
+		SeenAt: applied.Add(-25 * time.Hour), Ready: true, ApplyHeight: 990, AppliedAt: applied}}
+	g := newGateHarnessWith(t, slices.Concat(testEntries, []fixtureEntry{{version: "v1.2.1", halt: rolling}}),
+		patchLedger(t, fixtureEntry{version: "v1.2.1", halt: rolling}, fixtureEntry{version: "v1.2.2", halt: rolling}), st)
+	require.Equal(t, "v1.2.1", g.l.runningLeg().Version)
+
+	g.w.tick(g.l.ctx)
+	assert.Empty(t, g.al.named("patch-available"), "the trial of v1.2.1 is not over")
+	got := g.l.patchView().patch
+	require.NotNil(t, got)
+	assert.Equal(t, "v1.2.1", got.Version)
+	assert.Equal(t, applied, got.AppliedAt, "the rollback still has its apply time")
+	assert.True(t, g.l.patchOnTrial(g.l.runningLeg()))
+	assert.Contains(t, g.logs.String(), "is on trial: no new candidate before its end")
+
+	// The trial is over: v1.2.2 is the next candidate, and the restart of
+	// v1.2.1 still counts toward the daily limit.
+	g.clock.add(patchApplyBound)
+	g.w.tick(g.l.ctx)
+	require.Len(t, g.al.named("patch-available"), 1)
+	assert.Equal(t, "v1.2.2", g.al.named("patch-available")[0].Version)
+	got = g.l.patchView().patch
+	assert.Equal(t, "v1.2.2", got.Version)
+	assert.Equal(t, "v1.2.1", got.From)
+	assert.Equal(t, applied, got.LastRestart)
 }
 
 // An hour after its restart the patch is an ordinary release: its panic
@@ -1381,6 +1496,28 @@ func TestPatchStoreFailedKeepsTheRelease(t *testing.T) {
 	assert.Equal(t, patchNow, st.Patch.LastRestart)
 	_, err := os.Stat(filepath.Join(h.dataDir, StoredLedgerFile))
 	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// The stored ledger was renamed into place but its directory not synced: a
+// new start reads the patch from it, so the patch is applied, with its
+// trial, rather than recorded as not applied under a ledger that runs it.
+func TestPatchStoreUnsyncedApplies(t *testing.T) {
+	storedLedgerSyncDir = func(string) error { return errors.New("fsync: input/output error") }
+	t.Cleanup(func() { storedLedgerSyncDir = syncDir })
+	h, _, al := newApplyHarness(t, patchChain())
+	require.NoError(t, h.runUntil(t, al.sent("patch-applied")))
+	assert.Empty(t, al.named("patch-refused"))
+	assert.Contains(t, h.logs.String(), "the stored ledger may not survive a power loss")
+	runs := h.runs(t)
+	require.Len(t, runs, 2, "%v", runs)
+	assert.True(t, strings.HasPrefix(runs[1], "start v1.2.1 "), runs[1])
+	st := h.state(t)
+	assert.Equal(t, patchNow, st.Patch.AppliedAt)
+	stored, err := LoadStoredLedger(h.dataDir, patchLedger(t), nil)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	_, ok := stored.Entry("v1.2.1")
+	assert.True(t, ok)
 }
 
 func TestNoValidatorDownDuringPatch(t *testing.T) {

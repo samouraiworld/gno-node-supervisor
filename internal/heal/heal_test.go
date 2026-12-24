@@ -191,3 +191,33 @@ func TestMostAhead(t *testing.T) {
 		t.Fatal("untrusted peers prove nothing")
 	}
 }
+
+func TestWitnesses(t *testing.T) {
+	d := NewDetector(Params{MaxPlausibleGap: 100, Trusted: map[string]bool{"a": true, "b": true, "c": true}})
+	s := Sample{Height: 90, Working: 91, Peers: []Peer{
+		{ID: "a", Working: 91},      // level
+		{ID: "b", Unreadable: true}, // no height
+		{ID: "c", Working: 500},     // beyond the plausible gap
+		{ID: "evil", Working: 91},   // not trusted
+	}}
+	if got := d.Witnesses(s); got != 1 {
+		t.Fatalf("one trusted peer with a plausible height, got %d", got)
+	}
+	lagging := Sample{Height: 90, Working: 91, Peers: []Peer{{ID: "a", Working: 60}, {ID: "b", Working: 89}}}
+	if got := d.Witnesses(lagging); got != 0 {
+		t.Fatalf("peers behind the node see nothing ahead of it, got %d", got)
+	}
+	ahead := Sample{Height: 90, Working: 91, Peers: []Peer{{ID: "a", Working: 90}, {ID: "b", Working: 95}}}
+	if got := d.Witnesses(ahead); got != 2 {
+		t.Fatalf("one block behind, and ahead: both witnesses, got %d", got)
+	}
+	s.Peers = s.Peers[1:]
+	if got := d.Witnesses(s); got != 0 {
+		t.Fatalf("no witness, got %d", got)
+	}
+	s.Err = errors.New("down")
+	s.Peers = []Peer{{ID: "a", Working: 91}}
+	if got := d.Witnesses(s); got != 0 {
+		t.Fatalf("a failed sample has no witness, got %d", got)
+	}
+}

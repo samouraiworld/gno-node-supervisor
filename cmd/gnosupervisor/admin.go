@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"time"
 
 	"github.com/gnolang/gno/tm2/pkg/commands"
@@ -115,13 +116,19 @@ func patchStatusOf(st *supervisor.State, dataDir string) *patchStatus {
 		ps.Detail = p
 		ps.Candidate = p.Version + "@" + p.Digest
 		ps.SeenAt = p.SeenAt
+		// The states of gnosupervisor_patch_state where status can tell
+		// them; applied where the gauge says none: the node runs the patch.
+		// Refused holds earlier versions too: it says nothing of a new
+		// candidate, which the detail shows beside it.
 		switch {
 		case p.Applying:
 			ps.State = "applying"
-		case veto.Vetoes(p.Version):
+		case !p.AppliedAt.IsZero() && slices.Contains(p.Refused, p.Version):
+			ps.State = "failed"
+		case !p.AppliedAt.IsZero():
+			ps.State = "applied"
+		case vetoErr != nil, veto.Vetoes(p.Version):
 			ps.State = "vetoed"
-		case len(p.Refused) > 0 || p.Withdrawn != "":
-			ps.State = "refused"
 		case p.Ready:
 			ps.State = "ready"
 		default:

@@ -61,6 +61,7 @@ func greenInputs() patchInputs {
 		lastHeal:   now.Add(-2 * time.Hour),
 		blockAge:   2 * time.Second,
 		stuckAfter: 2 * time.Minute,
+		witnesses:  2,
 		role:       RoleValidator,
 		followers: []followerStatus{
 			{URL: "http://sentry-1:26657", Version: "v1.2.1", InSync: true},
@@ -101,12 +102,30 @@ func TestPatchBlocked(t *testing.T) {
 		{"catching up", func(in *patchInputs) { in.catchingUp = true }, "not-in-sync"},
 		{"behind the trusted peers", func(in *patchInputs) { in.behind = true }, "not-in-sync"},
 		{"last block too old", func(in *patchInputs) { in.blockAge = 2 * time.Minute }, "not-in-sync"},
+		{"last block ahead of the clock", func(in *patchInputs) { in.blockAge = -2 * time.Minute }, "not-in-sync"},
+		{"last block a little ahead of the clock", func(in *patchInputs) { in.blockAge = -30 * time.Second }, ""},
+		{"validator, no trusted peer gives a height", func(in *patchInputs) { in.witnesses = 0 }, "not-in-sync"},
+		{"sentry, no trusted peer gives a height", func(in *patchInputs) {
+			in.role, in.followers, in.soakStart, in.witnesses = RoleSentry, nil, time.Time{}, 0
+		}, ""},
 		{"a sentry on the old release", func(in *patchInputs) { in.followers[1].Version = "v1.2.0" }, "waiting-sentries"},
 		{"a sentry catching up", func(in *patchInputs) { in.followers[0].InSync = false }, "waiting-sentries"},
 		{"a sentry unreadable", func(in *patchInputs) { in.followers[0].Err = errors.New("timeout") }, "waiting-sentries"},
 		{"soak not over", func(in *patchInputs) { in.soakStart = in.now.Add(-time.Hour) }, "waiting-sentries"},
 		{"soak not started", func(in *patchInputs) { in.soakStart = time.Time{} }, "waiting-sentries"},
 		{"sentry: no followers", func(in *patchInputs) { in.role, in.followers, in.soakStart = RoleSentry, nil, time.Time{} }, ""},
+		// A node in the validator set run with another role waits: it would
+		// restart with no wait for its sentries.
+		{"sentry with voting power", func(in *patchInputs) {
+			in.role, in.followers, in.soakStart, in.votingPower = RoleSentry, nil, time.Time{}, 10
+		}, "role-mismatch"},
+		{"snapshotter with voting power", func(in *patchInputs) {
+			in.role, in.followers, in.soakStart, in.votingPower = RoleSnapshotter, nil, time.Time{}, 1
+		}, "role-mismatch"},
+		{"validator with voting power", func(in *patchInputs) { in.votingPower = 10 }, ""},
+		{"role mismatch before the halt rules", func(in *patchInputs) {
+			in.role, in.followers, in.votingPower, in.haltErr = RoleSentry, nil, 1, errors.New("x")
+		}, "role-mismatch"},
 		{"validator without followers", func(in *patchInputs) { in.followers, in.soakStart = nil, time.Time{} }, ""},
 		{"no switch, no patch, no heal restart yet", func(in *patchInputs) {
 			in.lastSwitch, in.lastPatch, in.lastHeal = time.Time{}, time.Time{}, time.Time{}
@@ -139,11 +158,15 @@ func TestPatchBlocked(t *testing.T) {
 
 func TestReadFollower(t *testing.T) {
 	status := map[string]string{
-		"/ok":       `{"jsonrpc":"2.0","id":"","result":{"node_info":{"network":"test-chain-1","version":"v1.0.0-rc.0"},"build_version":"v1.2.1","sync_info":{"catching_up":false}}}`,
-		"/meta":     `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1+abc","sync_info":{"catching_up":false}}}`,
-		"/other":    `{"result":{"node_info":{"network":"other-1"},"build_version":"v1.2.1","sync_info":{"catching_up":false}}}`,
-		"/master":   `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"master","sync_info":{"catching_up":false}}}`,
-		"/catching": `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1","sync_info":{"catching_up":true}}}`,
+		"/ok":       `{"jsonrpc":"2.0","id":"","result":{"node_info":{"network":"test-chain-1","version":"v1.0.0-rc.0"},"build_version":"v1.2.1","sync_info":{"catching_up":false,"latest_block_time":"2026-12-22T07:59:59Z"}}}`,
+		"/meta":     `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1+abc","sync_info":{"catching_up":false,"latest_block_time":"2026-12-22T07:59:59Z"}}}`,
+		"/other":    `{"result":{"node_info":{"network":"other-1"},"build_version":"v1.2.1","sync_info":{"catching_up":false,"latest_block_time":"2026-12-22T07:59:59Z"}}}`,
+		"/master":   `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"master","sync_info":{"catching_up":false,"latest_block_time":"2026-12-22T07:59:59Z"}}}`,
+		"/catching": `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1","sync_info":{"catching_up":true,"latest_block_time":"2026-12-22T07:59:59Z"}}}`,
+		"/stale":    `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1","sync_info":{"catching_up":false,"latest_block_time":"2026-12-22T07:50:00Z"}}}`,
+		"/future":   `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1","sync_info":{"catching_up":false,"latest_block_time":"2099-01-01T00:00:00Z"}}}`,
+		"/skewed":   `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1","sync_info":{"catching_up":false,"latest_block_time":"2026-12-22T08:00:30Z"}}}`,
+		"/notime":   `{"result":{"node_info":{"network":"test-chain-1"},"build_version":"v1.2.1","sync_info":{"catching_up":false}}}`,
 		"/error":    `{"jsonrpc":"2.0","id":"","error":{"code":-32603,"message":"internal"}}`,
 		"/garbage":  `not json`,
 	}
@@ -158,7 +181,8 @@ func TestReadFollower(t *testing.T) {
 	}))
 	defer srv.Close()
 	read := func(path string) followerStatus {
-		return readFollower(context.Background(), srv.Client(), srv.URL+path, testChainID)
+		return readFollower(context.Background(), srv.Client(), srv.URL+path, testChainID,
+			time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC), 2*time.Minute)
 	}
 
 	ok := read("/ok")
@@ -175,9 +199,22 @@ func TestReadFollower(t *testing.T) {
 	require.NoError(t, meta.Err)
 	assert.Equal(t, "v1.2.1", meta.Version)
 
+	skewed := read("/skewed")
+	require.NoError(t, skewed.Err)
+	assert.True(t, skewed.InSync, "30 s ahead of the clock: within the skew")
+
 	catching := read("/catching")
 	require.NoError(t, catching.Err)
 	assert.False(t, catching.InSync)
+
+	// catching_up false is no proof of sync: a node stalled with the
+	// network, or with no peer, says it too. Its last block must be fresh.
+	for _, path := range []string{"/stale", "/notime", "/future"} {
+		f := read(path)
+		require.NoError(t, f.Err, path)
+		assert.Equal(t, "v1.2.1", f.Version, path)
+		assert.False(t, f.InSync, path)
+	}
 
 	// Review Focus 5: another chain, or a build that is no release, is no
 	// follower on the patch.

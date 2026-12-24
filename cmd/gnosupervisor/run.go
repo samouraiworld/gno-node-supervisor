@@ -375,9 +375,8 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 	switch {
 	case probe == nil:
 		log.Warn("the node's RPC does not listen on TCP: no health watch, no heal")
-	case len(trusted) == 0 && c.heal && c.role == supervisor.RoleValidator:
-		return errors.New("--heal on a validator needs trusted peers (persistent_peers, private_peer_ids or --trusted-peers): " +
-			"without them a stuck validator cannot be told from a stalled network")
+	case len(trusted) == 0 && noTrustedPeersErr(c.role, c.heal, c.autoPatch) != nil:
+		return noTrustedPeersErr(c.role, c.heal, c.autoPatch)
 	case len(trusted) == 0:
 		log.Warn("no trusted peer (persistent_peers, private_peer_ids, --trusted-peers): a stuck node cannot be told from a stalled network")
 	}
@@ -659,4 +658,22 @@ func (b *byteSize) Set(v string) error {
 		return nil
 	}
 	return fmt.Errorf("%q: want a number of bytes, e.g. 10GiB", v)
+}
+
+// noTrustedPeersErr says why a node with role may not run with no trusted
+// peer configured, or nil when it may. At run time a validator's patch also
+// waits until a trusted peer works at its height or ahead (the gate's
+// not-in-sync).
+func noTrustedPeersErr(role string, heal, autoPatch bool) error {
+	switch {
+	case role != supervisor.RoleValidator:
+		return nil
+	case heal:
+		return errors.New("--heal on a validator needs trusted peers (persistent_peers, private_peer_ids or --trusted-peers): " +
+			"without them a stuck validator cannot be told from a stalled network")
+	case autoPatch:
+		return errors.New("--auto-patch on a validator needs trusted peers (persistent_peers, private_peer_ids or --trusted-peers): " +
+			"its patch restarts only once one of them shows it is not behind the network")
+	}
+	return nil
 }

@@ -323,6 +323,43 @@ func TestStatusShowsThePatch(t *testing.T) {
 	assert.Equal(t, "ready", p["state"])
 	assert.Contains(t, p, "seen_at")
 
+	// The state follows gnosupervisor_patch_state: a refused earlier patch
+	// does not make a new candidate refused, and a patch the node runs is
+	// applied, not ready.
+	applied := at.Add(time.Hour)
+	for _, tc := range []struct {
+		name  string
+		patch supervisor.PatchState
+		veto  bool
+		want  string
+	}{
+		{"waiting", supervisor.PatchState{Version: "v1.2.4"}, false, "waiting"},
+		{"new candidate after a refused one", supervisor.PatchState{Version: "v1.2.4", Ready: true, Refused: []string{"v1.2.3"}}, false, "ready"},
+		{"vetoed", supervisor.PatchState{Version: "v1.2.4", Ready: true}, true, "vetoed"},
+		{"applying", supervisor.PatchState{Version: "v1.2.4", Ready: true, Applying: true, AppliedAt: applied}, false, "applying"},
+		{"applied", supervisor.PatchState{Version: "v1.2.4", Ready: true, AppliedAt: applied}, false, "applied"},
+		{"applied, withdrawn since", supervisor.PatchState{Version: "v1.2.4", Ready: true, AppliedAt: applied, Withdrawn: "v1.2.4"}, false, "applied"},
+		{"rolled back", supervisor.PatchState{Version: "v1.2.4", AppliedAt: applied, Refused: []string{"v1.2.4"}}, false, "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vdir := t.TempDir()
+			p := tc.patch
+			if tc.veto {
+				require.NoError(t, os.WriteFile(filepath.Join(vdir, supervisor.LockFile), nil, 0o600))
+				require.NoError(t, supervisor.WritePatchVeto(vdir, supervisor.PatchVeto{At: at}))
+			}
+			assert.Equal(t, tc.want, patchStatusOf(&supervisor.State{Patch: &p}, vdir).State)
+		})
+	}
+
+	// A veto file that cannot be read vetoes every patch, as the gate does.
+	vdir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(vdir, supervisor.PatchVetoFile), []byte("not json"), 0o600))
+	ready := &supervisor.PatchState{Version: "v1.2.4", Ready: true}
+	ps := patchStatusOf(&supervisor.State{Patch: ready}, vdir)
+	assert.Equal(t, "vetoed", ps.State)
+	assert.NotEmpty(t, ps.VetoErr)
+
 	// A state file of an older supervisor: no patch object.
 	require.NoError(t, (&supervisor.State{}).Save(dir))
 	out.Reset()

@@ -81,6 +81,7 @@ const (
 	patchRestoring      = "restoring"
 	patchHeal           = "heal"
 	patchNotInSync      = "not-in-sync"
+	patchRoleMismatch   = "role-mismatch"
 	patchWaitSentries   = "waiting-sentries"
 )
 
@@ -124,6 +125,12 @@ type patchInputs struct {
 	nodeErr              error
 	catchingUp, behind   bool
 	blockAge, stuckAfter time.Duration
+	// witnesses is how many trusted peers gave a height to compare with
+	// (heal's Detector.Witnesses): with none, behind says nothing.
+	witnesses int
+	// votingPower is the node's own, from the same probe: above 0, the node
+	// is in the validator set, whatever its --role says.
+	votingPower int64
 
 	// A validator's followers (--patch-after) and since when they all run
 	// the patch, in sync (zero: they do not).
@@ -150,6 +157,10 @@ func patchBlocked(in patchInputs) string {
 		// The halt rules compare the node's height: unknown, it is not in
 		// sync, whatever they would make of it.
 		return patchNotInSync
+	case in.role != RoleValidator && in.votingPower > 0:
+		// A validator run with another --role would restart with no wait
+		// for its sentries: the patch waits until --role validator.
+		return patchRoleMismatch
 	case haltBlocked(in) != "":
 		return haltBlocked(in)
 	case within(in.lastSwitch, patchSwitchQuiet):
@@ -164,7 +175,13 @@ func patchBlocked(in patchInputs) string {
 		return patchRestoring
 	case in.healExhausted, within(in.lastHeal, patchHealQuiet):
 		return patchHeal
-	case in.nodeErr != nil, in.catchingUp, in.behind, in.blockAge >= in.stuckAfter:
+	case in.nodeErr != nil, in.catchingUp, in.behind, in.blockAge >= in.stuckAfter,
+		// A last block ahead of the clock, past the skew allowed: the age
+		// check proves nothing on a clock that lags the chain.
+		in.blockAge <= -followerClockSkew,
+		// A validator restarts only once a trusted peer shows it is not
+		// behind: its fresh last block alone may be the network's tail.
+		in.role == RoleValidator && in.witnesses == 0:
 		return patchNotInSync
 	case in.role == RoleValidator && len(in.followers) > 0 &&
 		(!followersOn(in.followers, in.version) || in.soakStart.IsZero() || in.now.Sub(in.soakStart) < in.soak):
@@ -190,10 +207,16 @@ func haltBlocked(in patchInputs) string {
 	return ""
 }
 
-// followerStatus is what a follower's /status says.
+// followerClockSkew is how far ahead of the validator's clock a
+// follower's last block time may be and still count as fresh.
+const followerClockSkew = time.Minute
+
+// followerStatus is what a follower's /status says. InSync: not catching
+// up, and its last block younger than the validator's --stuck-after.
 type followerStatus struct {
 	URL, Version string
 	InSync       bool
+	BlockTime    time.Time
 	Err          error
 }
 
@@ -210,8 +233,10 @@ func followersOn(fs []followerStatus, version string) bool {
 
 // readFollower reads the /status of the node at url. A node of another
 // chain, or one whose build_version is no release tag, is an error: it
-// never counts as running the patch.
-func readFollower(ctx context.Context, client *http.Client, url, chainID string) followerStatus {
+// never counts as running the patch. A node whose last block is maxAge old
+// or more at now, or not given, is not in sync: catching_up stays false on
+// a node that stalled with the network or lost its peers.
+func readFollower(ctx context.Context, client *http.Client, url, chainID string, now time.Time, maxAge time.Duration) followerStatus {
 	f := followerStatus{URL: url}
 	var st struct {
 		Result struct {
@@ -220,7 +245,8 @@ func readFollower(ctx context.Context, client *http.Client, url, chainID string)
 			} `json:"node_info"`
 			BuildVersion string `json:"build_version"`
 			SyncInfo     struct {
-				CatchingUp bool `json:"catching_up"`
+				CatchingUp bool      `json:"catching_up"`
+				BlockTime  time.Time `json:"latest_block_time"`
 			} `json:"sync_info"`
 		} `json:"result"`
 		Error any `json:"error"`
@@ -238,7 +264,12 @@ func readFollower(ctx context.Context, client *http.Client, url, chainID string)
 	case !ok:
 		f.Err = fmt.Errorf("build_version %q is not a release tag", r.BuildVersion)
 	default:
-		f.Version, f.InSync = v, !r.SyncInfo.CatchingUp
+		bt := r.SyncInfo.BlockTime
+		age := now.Sub(bt)
+		f.Version, f.BlockTime = v, bt
+		// A block time ahead of the clock, past the skew allowed, proves
+		// no freshness: a wrong clock, or a lie.
+		f.InSync = !r.SyncInfo.CatchingUp && !bt.IsZero() && age > -followerClockSkew && age < maxAge
 	}
 	return f
 }

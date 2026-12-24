@@ -79,7 +79,7 @@
 # pins), LIVE_DIR (default: gnosupervisor-live-<uid> in $TMPDIR), REGISTRY_PORT
 # (5047), REGISTRY_NAME (container name, gnosupervisor-live-registry),
 # OLD_VERSION (v9.0.0), NEW_VERSION (v9.1.0), A_RPC/A_P2P (46657/46656),
-# N_RPC/N_P2P (46667/46666), PROXY_PORT (46676), SNAP_PORT (46686),
+# N_RPC/N_P2P (46667/46666), W_RPC/W_P2P (46707/46706), PROXY_PORT (46676), SNAP_PORT (46686),
 # LEDGER_PORT (46696), PATCH_VERSIONS (P1 P2 P3: v9.0.1 v9.0.2 v9.0.3),
 # SUPERVISOR_BIN (another gnosupervisor binary to run, default the one setup builds),
 # HALT_OFFSET (25). Linux only; needs docker (registry and image builds only:
@@ -121,6 +121,7 @@ P1=${PATCHES[0]} P2=${PATCHES[1]} P3=${PATCHES[2]}
 CHAIN_ID=dev # r/gov/dao/init/v0 only works on chain "dev"
 A_RPC="${A_RPC:-46657}" A_P2P="${A_P2P:-46656}"
 N_RPC="${N_RPC:-46667}" N_P2P="${N_P2P:-46666}" PROXY_PORT="${PROXY_PORT:-46676}"
+W_RPC="${W_RPC:-46707}" W_P2P="${W_P2P:-46706}"
 SNAP_PORT="${SNAP_PORT:-46686}"
 HALT_OFFSET="${HALT_OFFSET:-25}"
 REGISTRY_PORT="${REGISTRY_PORT:-5047}"
@@ -138,6 +139,7 @@ SUPLOG="$LOGS/supervisor.log"
 SOCK="$RUN/rpc.sock" # scenario C
 SUP_ARGS=()          # extra supervisor flags for the next sup_start
 N_DIR="$RUN/nodeN"   # scenarios G..K: the supervised full node
+W_DIR="$RUN/nodeW"   # scenarios R..U: A's trusted peer, native
 SUP_DIR="$A_DIR"     # the data dir the supervisor runs (N_DIR in G..K)
 FREEZE="$RUN/proxy.freeze" # while it exists, the proxy holds N's bytes to A
 # Exact command prefixes stop_pid matches: a stale pid file never stops
@@ -1019,6 +1021,8 @@ scenario_Q() {
 # ---------------------------------------------------------------- rolling patches (R..U)
 # The shortest timings the supervisor takes: a fetch a minute, no delay, a
 # window all day. A, the only validator, waits for no sentry.
+# A validator's patch waits until a trusted peer works at its height: W, a
+# native full node on OLD peered with A, is that peer (patch_sup).
 PATCH_ARGS=(--role validator --auto-patch --patch-ledger-url "http://127.0.0.1:$LEDGER_PORT/upgrades.json"
 	--patch-check-interval 1m --patch-delay 0 --patch-window 00:00-00:00)
 
@@ -1045,18 +1049,41 @@ serve_ledger() {
 	log "ledger served: $OLD@${GENESIS_DIGEST:-$(digest_of "$OLD")}${*:+, then rolling $*}"
 }
 
-# patch_up: a fresh chain, A stopped, the ledger server up (serving nothing yet).
+# witness_start: W, a native full node on OLD with A as its persistent
+# peer, on its own ports.
+witness_start() {
+	for p in "$W_RPC" "$W_P2P"; do port_free "$p" || die "port $p busy"; done
+	local g="$BIN/gnoland-$OLD" c=(--config-path "$W_DIR/config/config.toml") aid
+	aid=$("$g" secrets get node_id.id --data-dir "$A_DIR/secrets" | tr -d '"')
+	mkdir -p "$W_DIR"
+	"$g" config init "${c[@]}" >/dev/null
+	"$g" secrets init --data-dir "$W_DIR/secrets" >/dev/null
+	"$g" config set "${c[@]}" rpc.laddr "tcp://127.0.0.1:$W_RPC" >/dev/null
+	"$g" config set "${c[@]}" p2p.laddr "tcp://127.0.0.1:$W_P2P" >/dev/null
+	"$g" config set "${c[@]}" p2p.pex false >/dev/null
+	"$g" config set "${c[@]}" p2p.persistent_peers "$aid@127.0.0.1:$A_P2P" >/dev/null
+	"$g" start --data-dir "$W_DIR" --genesis "$GENESIS" --chainid "$CHAIN_ID" \
+		--gnoroot-dir "$GNOROOT" --skip-genesis-sig-verification --log-level info \
+		>>"$LOGS/nodeW-native.log" 2>&1 &
+	echo $! >"$RUN/nodeW.pid"
+}
+
+witness_id() { "$BIN/gnoland-$OLD" secrets get node_id.id --data-dir "$W_DIR/secrets" | tr -d '"'; }
+
+# patch_up: a fresh chain, A stopped, W up, the ledger server up (serving
+# nothing yet).
 patch_up() {
 	chain_up
 	H0=$(height)
 	stop_native
 	write_ledger
+	witness_start
 	ledger_server_start
 }
 
 # patch_sup VERSION: A under the supervisor with --auto-patch, running VERSION.
 patch_sup() {
-	SUP_ARGS=("${PATCH_ARGS[@]}")
+	SUP_ARGS=("${PATCH_ARGS[@]}" --trusted-peers "$(witness_id)")
 	sup_start
 	wait_height $((H0 + 2)) 120 || fail "node A does not run under the supervisor"
 	[ "$(node_version)" = "$1" ] || fail "node A runs $(node_version), not $1"
@@ -1193,6 +1220,7 @@ cmd_status() {
 cmd_down() {
 	sup_stop
 	stop_native
+	stop_pid nodeW "$BIN/gnoland-"
 	stop_pid killer "$KILLER"
 	stop_pid proxy "$PROXY_CMD"
 	stop_pid snapserver "$SNAP_CMD"
