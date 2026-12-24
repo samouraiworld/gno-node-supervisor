@@ -47,8 +47,7 @@ A sentry whose only peer is its stopped validator would block the validator fore
    the validator switches, within `--switch-wait`.
 6. Signer check (decided 2026-12-23; scope widened after review the same day). On
    a node whose config names an external signer (`tmkms_listener.listen_addr` or
-   `remote_signer`), or that ran with one, whatever its `--role`, and not in `--prepare-only`
-   mode (there the operator decides):
+   `remote_signer`), or that ran with one, whatever its `--role`:
    - the config names an external signer and a local key file exists (`LocalSignerPath()`, or
      gnoland's default `secrets/priv_validator_key.json`): refuse. A release that ignores the
      external signer setting would sign with that file and a stale sign state.
@@ -68,6 +67,10 @@ A sentry whose only peer is its stopped validator would block the validator fore
    fix is refused again. The check reads the files gnoland reads a moment later: it narrows the
    window in which a key file comes back, it does not close it. A rolling patch the check refuses
    is not applied (`patch-signer-refused`): the running release is not stopped for it.
+
+   In `--prepare-only` mode the operator decides at a halt, so no switch and no other start is
+   checked, except the first start of a rolling patch (decided 2026-12-24): `--auto-patch` applies it with no
+   operator in that mode too.
 
    Residual: a state file written before this release has no `ExternalSigner`; a supervisor
    upgraded in the same window as a config that loses its external signer is not refused. The

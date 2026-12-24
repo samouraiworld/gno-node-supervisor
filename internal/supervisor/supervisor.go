@@ -875,7 +875,8 @@ wait:
 		}
 		// A patch is a new release: one its signer settings refuse is
 		// not applied, and the running release goes on (it is not
-		// stopped for a start that would be refused).
+		// stopped for a start that would be refused). In prepare-only
+		// mode too: no operator starts a patch.
 		if reason, detail, rerr := l.signerRefusal(); rerr != nil || reason != "" {
 			if !l.patchSignerWarned {
 				l.patchSignerWarned = true

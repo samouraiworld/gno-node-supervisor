@@ -353,6 +353,32 @@ func TestLiveSwitchSignerCheck(t *testing.T) {
 		require.NoError(t, h.run(t, liveChain().Tip))
 		assert.Equal(t, "start v1.3.0 75", h.runs(t)[1])
 	})
+	// v1.2.0, the release of the ledger at 70, as a patch of v1.2.0-rc.
+	for name, p := range map[string]PatchState{
+		"being applied":         {Version: "v1.2.0", Applying: true, AppliedAt: time.Now()},
+		"applying, out of date": {Version: "v1.2.0", Applying: true, AppliedAt: time.Now().Add(-2 * patchApplyBound)},
+		"applying expired":      {Version: "v1.2.0", AppliedAt: time.Now().Add(-2 * patchApplyBound)},
+	} {
+		t.Run("prepare-only, patch "+name+": refused, no operator starts it", func(t *testing.T) {
+			h := newNode(t, 70)
+			h.cfg.PrepareOnly = true
+			h.cfg.Signer = fakeSigner(true, keyFile(t, h), "")
+			require.NoError(t, (&State{ExternalSigner: true, LastStarted: "v1.2.0-rc", Patch: &p}).Save(h.dataDir))
+			require.ErrorIs(t, h.run(t, liveChain().Tip), ErrStopped)
+			assert.NoFileExists(t, filepath.Join(h.dataDir, "runs.log"), "gnoland never started")
+			refused(t, h, StopSwitchRefusedKeyFile, 70)
+		})
+	}
+	t.Run("prepare-only, patch started before: a restart is not refused", func(t *testing.T) {
+		h := newNode(t, 70)
+		h.cfg.PrepareOnly = true
+		h.cfg.Signer = fakeSigner(true, keyFile(t, h), "")
+		require.NoError(t, (&State{ExternalSigner: true, LastStarted: "v1.2.0",
+			Patch: &PatchState{Version: "v1.2.0", AppliedAt: time.Now()}}).Save(h.dataDir))
+		require.ErrorIs(t, h.run(t, liveChain().Tip), ErrStopped)
+		assert.Equal(t, []string{"start v1.2.0 70"}, h.runs(t))
+		assert.Equal(t, StopHaltReadyManual, h.state(t).Stopped.Reason)
+	})
 	t.Run("stale tmkms socket removed before the start", func(t *testing.T) {
 		h := newNode(t, 70)
 		sock := filepath.Join(shortSocketDir(t), "pv.sock")
@@ -366,6 +392,29 @@ func TestLiveSwitchSignerCheck(t *testing.T) {
 		assert.ErrorIs(t, err, os.ErrNotExist)
 		assert.Contains(t, h.logs.String(), "removed a stale signer socket")
 	})
+}
+
+func TestOperatorDecides(t *testing.T) {
+	expired := &PatchState{Version: "v1.2.1", AppliedAt: time.Now().Add(-2 * patchApplyBound)}
+	for name, tc := range map[string]struct {
+		automatic bool // no --prepare-only
+		st        State
+		want      bool
+	}{
+		"automatic mode":                       {automatic: true},
+		"no patch":                             {want: true},
+		"patch of another release":             {st: State{Patch: &PatchState{Version: "v1.2.2"}}, want: true},
+		"patch being applied":                  {st: State{Patch: &PatchState{Version: "v1.2.1", Applying: true}}},
+		"expired patch, never started":         {st: State{LastStarted: "v1.2.0", Patch: expired}},
+		"expired patch, started":               {st: State{LastStarted: "v1.2.1", Patch: expired}, want: true},
+		"expired patch, switch to it":          {st: State{Patch: expired, Switching: &Switch{Version: "v1.2.1"}}, want: true},
+		"expired patch, switch to another one": {st: State{Patch: expired, Switching: &Switch{Version: "v1.2.0"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := &live{c: &Config{PrepareOnly: !tc.automatic}, st: &tc.st}
+			assert.Equal(t, tc.want, l.operatorDecides("v1.2.1"))
+		})
+	}
 }
 
 // shortSocketDir is a directory whose paths fit a unix socket address.

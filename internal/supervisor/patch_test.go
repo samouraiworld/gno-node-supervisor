@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1005,6 +1006,50 @@ func TestPatchAppliedEndToEnd(t *testing.T) {
 	assert.Equal(t, patchNow, p.LastRestart)
 	assert.Equal(t, "start v1.2.1 "+strconv.FormatInt(p.ApplyHeight, 10), runs[1], "applied at the committed height")
 	assert.Empty(t, al.named("patch-failed"))
+}
+
+// A patch the signer check refuses is not applied and the running release is
+// not stopped; it is applied once the refusal is gone. No operator starts a
+// patch, so prepare-only mode does not exempt it.
+func TestPatchSignerRefusal(t *testing.T) {
+	for _, prepareOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("key file, prepare-only %t", prepareOnly), func(t *testing.T) {
+			h, _, al := newApplyHarness(t, patchChain())
+			h.cfg.PrepareOnly = prepareOnly
+			key := filepath.Join(h.dataDir, defaultKeyFile)
+			require.NoError(t, os.MkdirAll(filepath.Dir(key), 0o700))
+			require.NoError(t, os.WriteFile(key, []byte("{}"), 0o600))
+			h.cfg.Signer = fakeSigner(true, key, "")
+			startsAtRefusal := -1
+			require.NoError(t, h.runUntil(t, func() bool {
+				if startsAtRefusal < 0 && al.sent("patch-signer-refused")() {
+					startsAtRefusal = len(h.runs(t))
+					assert.Empty(t, al.named("patch-applying"))
+					assert.NoError(t, os.Remove(key))
+				}
+				return al.sent("patch-applied")()
+			}))
+			assert.Equal(t, 1, startsAtRefusal, "the running release was not stopped")
+			assert.Len(t, h.runs(t), 2, "one restart, on the patch")
+			assert.Contains(t, al.named("patch-signer-refused")[0].Detail, StopSwitchRefusedKeyFile)
+		})
+		t.Run(fmt.Sprintf("external signer gone, prepare-only %t", prepareOnly), func(t *testing.T) {
+			h, _, al := newApplyHarness(t, patchChain())
+			h.cfg.PrepareOnly = prepareOnly
+			// Gone once the first start is recorded, so before any patch check.
+			h.cfg.Signer = func() (SignerInfo, error) {
+				st, err := LoadState(h.dataDir)
+				if err != nil {
+					return SignerInfo{}, err
+				}
+				return SignerInfo{External: st.LastStarted == "", LocalKey: filepath.Join(h.dataDir, "nokey")}, nil
+			}
+			require.NoError(t, h.runUntil(t, al.sent("patch-signer-refused")))
+			assert.Len(t, h.runs(t), 1)
+			assert.Empty(t, al.named("patch-applying"))
+			assert.Contains(t, al.named("patch-signer-refused")[0].Detail, StopSwitchRefusedSigner)
+		})
+	}
 }
 
 // A halt the chain schedules while the node is being stopped for the patch,

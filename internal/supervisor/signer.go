@@ -52,11 +52,11 @@ const defaultKeyFile = "secrets/priv_validator_key.json"
 // external signer, a local key file exists (a release that ignored the
 // external signer setting would sign with it, from a stale sign state), or
 // a node that ran with an external signer no longer names one. Empty
-// reason: no refusal. In prepare-only mode the operator decides: nothing is
-// refused.
+// reason: no refusal. The callers exempt what an operator decides in
+// prepare-only mode (operatorDecides).
 func (l *live) signerRefusal() (reason, detail string, err error) {
 	c := l.c
-	if c.Signer == nil || c.PrepareOnly {
+	if c.Signer == nil {
 		return "", "", nil
 	}
 	s, err := c.Signer()
@@ -91,8 +91,29 @@ func (l *live) signerRefusal() (reason, detail string, err error) {
 	return "", "", nil
 }
 
-// checkSigner stops the supervisor, at height, when signerRefusal refuses.
+// operatorDecides reports whether signerRefusal does not apply to the start
+// of version: in prepare-only mode the operator starts the new release of a
+// halt. A rolling patch is applied with no operator in that mode too, so its
+// first start is not exempt: a patch being applied, or, once Applying has
+// expired (patchApplyBound), the recorded patch that was never started
+// (unless it is the release of the switch the operator approved).
+func (l *live) operatorDecides(version string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.c.PrepareOnly {
+		return false
+	}
+	p, sw := l.st.Patch, l.st.Switching
+	return p == nil || !p.Applying &&
+		(p.Version != version || l.st.LastStarted == version || sw != nil && sw.Version == version)
+}
+
+// checkSigner stops the supervisor, at height, when signerRefusal refuses a
+// live switch.
 func (l *live) checkSigner(height int64) error {
+	if l.c.PrepareOnly {
+		return nil
+	}
 	reason, detail, err := l.signerRefusal()
 	if err != nil || reason == "" {
 		return err
@@ -119,9 +140,12 @@ func (l *live) beforeStart(leg Leg, height int64) error {
 	newRelease := (last != "" && last != leg.Version) || l.st.Switching != nil ||
 		(l.st.Patch != nil && l.st.Patch.Applying)
 	l.mu.Unlock()
-	reason, detail, err := l.signerRefusal()
-	if err != nil {
-		return err
+	var reason, detail string
+	if !l.operatorDecides(leg.Version) {
+		var err error
+		if reason, detail, err = l.signerRefusal(); err != nil {
+			return err
+		}
 	}
 	switch {
 	case reason == "":
