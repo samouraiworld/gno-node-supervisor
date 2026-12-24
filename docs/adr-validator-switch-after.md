@@ -22,7 +22,7 @@ A sentry whose only peer is its stopped validator would block the validator fore
 ## Decision
 
 1. A validator lists the nodes it waits for with `--switch-after <url,...>` (`--role validator`
-   only; independent of `--auto-patch` and `--patch-after`; Lours 2026-12-23). Without it, nothing
+   only; independent of `--auto-patch` and `--patch-after`; decided 2026-12-23). Without it, nothing
    changes.
 2. In `crossHalt`, once the release is ready and the switch checks pass (no downgrade, floor,
    config, signer), and before the approval is read again and `Switching` is written, the
@@ -39,13 +39,13 @@ A sentry whose only peer is its stopped validator would block the validator fore
    `Switching` is recorded, the wait is over: a restart starts the new release. The wait start
    is kept in the state file (`Pending.WaitSince`), so `--switch-wait` is not stretched by
    restarts; a re-voted halt is a new `Pending` and waits a full `--switch-wait`.
-5. Timeout (Lours 2026-12-23): after `--switch-wait` (default 10m) the validator starts the new
+5. Timeout (decided 2026-12-23): after `--switch-wait` (default 10m) the validator starts the new
    release anyway and sends `switch-sentry-timeout`, naming the nodes not ready. The wait guards
    liveness only (tmkms guards against double signing), so a broken `/status` on a running
    sentry must not keep the validator down. `--switch-wait 0` waits with no limit. At most 16
    URLs, duplicates dropped. `/status` is not authenticated: a node that lies changes only when
    the validator switches, within `--switch-wait`.
-6. Signer check (Lours 2026-12-23; scope widened after review, Lours 2026-12-23, option i). On
+6. Signer check (decided 2026-12-23; scope widened after review the same day). On
    a node whose config names an external signer (`tmkms_listener.listen_addr` or
    `remote_signer`), or that ran with one, whatever its `--role`, and not in `--prepare-only`
    mode (there the operator decides):
@@ -72,7 +72,7 @@ A sentry whose only peer is its stopped validator would block the validator fore
    Residual: a state file written before this release has no `ExternalSigner`; a supervisor
    upgraded in the same window as a config that loses its external signer is not refused. The
    role's admission check covers the playbook path.
-7. Stale signer socket (Lours 2026-12-23): before each start, when `tmkms_listener.listen_addr`
+7. Stale signer socket (decided 2026-12-23): before each start, when `tmkms_listener.listen_addr`
    is `unix://<path>`, the supervisor removes `<path>` only if it is a unix socket and a connect
    to it is refused (no listener), and it belongs to the supervisor's user (gnoland runs as that
    user). One log line per removal; a socket with a listener is left in place (the start then
@@ -84,5 +84,5 @@ A sentry whose only peer is its stopped validator would block the validator fore
 ## Role variable
 
 A follow-up PR in gno-validator-tools adds the role variable that passes `--switch-after` and
-`--switch-wait`, with the image digest of the first supervisor release that has them (Lours
+`--switch-wait`, with the image digest of the first supervisor release that has them (decided
 2026-12-23). Until then the role's pinned image (v0.3.0) does not know the flags.
