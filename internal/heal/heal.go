@@ -235,17 +235,18 @@ func (d *Detector) MostAhead(s Sample) bool {
 	return n > 0 && 2*ahead > n
 }
 
-// Witnesses is how many trusted peers in s work at the node's height (± 1)
-// or ahead of it, within MaxPlausibleGap: the peers that can show the node
-// is not behind. A peer whose state cannot be read, or that lags the node,
-// is none: it would not see a network ahead of both. With 0, MostAhead's
-// false proves nothing.
+// Witnesses is how many trusted peers in s work at the node's height (± 1):
+// the peers that can show the node is not behind. A peer ahead is none: it
+// shows the opposite, also when too few are ahead for MostAhead. A peer
+// whose state cannot be read, or that lags the node, is none either: it
+// would not see a network ahead of both. With 0, MostAhead's false proves
+// nothing.
 func (d *Detector) Witnesses(s Sample) int {
 	if s.Err != nil {
 		return 0
 	}
-	_, ahead, level := d.count(s)
-	return ahead + level
+	_, _, level := d.count(s)
+	return level
 }
 
 // TrustedMax is the highest committed height a trusted peer reports in s
