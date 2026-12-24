@@ -55,8 +55,10 @@ type live struct {
 	// restartedAt is the halt the running release was restarted past (its
 	// floor met already), under mu: it is not scheduled again.
 	restartedAt int64
-	// signerWarned: a refusal of the next new release was alerted.
-	signerWarned bool
+	// signerWarned: a refusal of the next new release was alerted;
+	// patchSignerWarned: a patch it refuses was.
+	signerWarned      bool
+	patchSignerWarned bool
 
 	// down tracks whether gnoland runs (validator-down, metrics).
 	down *downtime

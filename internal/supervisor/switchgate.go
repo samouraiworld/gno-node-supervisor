@@ -123,7 +123,7 @@ func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 	if start.IsZero() {
 		start = time.Now().UTC()
 		if err := l.update(func(st *State) bool {
-			if st.Pending == nil || st.Pending.Height != p.Height {
+			if st.Pending == nil || st.Pending.Height != p.Height || !st.Pending.WaitSince.IsZero() {
 				return false
 			}
 			st.Pending.WaitSince = start

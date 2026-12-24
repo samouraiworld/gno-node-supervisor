@@ -53,8 +53,8 @@ A sentry whose only peer is its stopped validator would block the validator fore
      gnoland's default `secrets/priv_validator_key.json`): refuse. A release that ignores the
      external signer setting would sign with that file and a stale sign state.
    - the state file records that this node ran with an external signer (`ExternalSigner`, set at
-     every start whose config names one), and `config.toml` no longer names one: refuse; an
-     alert `signer-missing` comes at the start already.
+     every start whose config names one), and `config.toml` no longer names one: refuse, at any
+     start.
 
    When: at a live switch, before the wait and again before `Switching` is written; and right
    before every start of gnoland. A start of a new release (another one than `LastStarted`, kept
@@ -66,7 +66,8 @@ A sentry whose only peer is its stopped validator would block the validator fore
    `switch-refused-key-file` or `switch-refused-signer`; `gnosupervisor resume` after the latter
    forgets `ExternalSigner`; `LastStarted` changes only when a start passes, so a resume without a
    fix is refused again. The check reads the files gnoland reads a moment later: it narrows the
-   window in which a key file comes back, it does not close it.
+   window in which a key file comes back, it does not close it. A rolling patch the check refuses
+   is not applied (`patch-signer-refused`): the running release is not stopped for it.
 
    Residual: a state file written before this release has no `ExternalSigner`; a supervisor
    upgraded in the same window as a config that loses its external signer is not refused. The

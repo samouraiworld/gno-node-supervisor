@@ -873,6 +873,20 @@ wait:
 			c.Log.Info("auto-patch: a stale patch ledger; ignored", "version", leg.Version)
 			goto wait
 		}
+		// A patch is a new release: one its signer settings refuse is
+		// not applied, and the running release goes on (it is not
+		// stopped for a start that would be refused).
+		if reason, detail, rerr := l.signerRefusal(); rerr != nil || reason != "" {
+			if !l.patchSignerWarned {
+				l.patchSignerWarned = true
+				if rerr != nil {
+					detail = rerr.Error()
+				}
+				c.alert("patch-signer-refused", "version", leg.Version, "refusal", reason, "detail", detail,
+					"note", "the patch is not applied; the running release goes on")
+			}
+			goto wait
+		}
 		c.Log.Info("auto-patch: stopping gnoland for the patch", "version", leg.Version)
 		ev = childEvent{patch: p}
 		err = c.stop(cmd, done)

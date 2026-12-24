@@ -179,6 +179,21 @@ func TestLiveSwitchWaitSurvivesRestarts(t *testing.T) {
 	assert.Contains(t, h.logs.String(), "alert=switch-sentry-timeout")
 }
 
+// A sentry that never answers cannot stretch --switch-wait: each read is
+// bounded by what is left of it.
+func TestLiveSwitchWaitBoundsReads(t *testing.T) {
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	t.Cleanup(hang.Close)
+	h := newSwitchHarness(t, hang)
+	h.cfg.switchClient = &http.Client{} // no timeout of its own
+	h.cfg.SwitchWait = 300 * time.Millisecond
+	t0 := time.Now()
+	require.NoError(t, h.run(t, liveChain().Tip))
+	assert.Equal(t, "start v1.3.0 75", h.runs(t)[3], h.logs.String())
+	assert.Contains(t, h.logs.String(), "alert=switch-sentry-timeout")
+	assert.Less(t, time.Since(t0), 20*time.Second)
+}
+
 // A sentry, and a validator in prepare-only mode (the operator's switch is
 // the go-ahead), do not wait.
 func TestLiveSwitchAfterOnlyAutomaticValidator(t *testing.T) {
