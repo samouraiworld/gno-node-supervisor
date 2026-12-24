@@ -1238,7 +1238,7 @@ v_up() {
 
 a_wait_log() { SUPLOG="$A_SUP_LOG" SUP_PID="$A_SUP_PID" wait_log "$@"; }
 a_alert() { SUPLOG="$A_SUP_LOG" alert_line "$1"; }
-log_time() { grep -E "alert=$2" "$1" | head -1 | sed -E 's/^time=([^ ]+) .*/\1/'; }
+log_time() { { grep -E "$2" "$1" || true; } | head -1 | sed -E 's/^time=([^ ]+) .*/\1/'; } # log_time LOG ERE
 
 # The chain passed H+10 with A and N on NEW.
 v_switched() {
@@ -1260,15 +1260,16 @@ scenario_V() {
 	SUP_ARGS=(--role sentry --prepare-only)
 	sup_start
 	wait_log 'alert=switch-started' 120 || fail "N: no switch-started"
+	# catching_up is true here: N's only peer, A, is stopped at the halt.
 	log "N on $(n_status | jq -r '.result.build_version') at $(n_height), catching_up=$(n_catching_up)"
 	a_wait_log 'alert=switching' 120 || fail "A did not switch once N ran $NEW"
 	local tn ta
-	tn=$(log_time "$SUPLOG" switch-started)
-	ta=$(log_time "$A_SUP_LOG" switching)
-	[[ "$tn" < "$ta" ]] || fail "A switched at $ta, before N ran $NEW at $tn"
+	tn=$(log_time "$SUPLOG" "msg=\"starting gnoland\" .*version=$NEW ")
+	ta=$(log_time "$A_SUP_LOG" 'alert=switching')
+	[ -n "$tn" ] && [[ "$tn" < "$ta" ]] || fail "A switched at $ta, before N started $NEW at ${tn:-never}"
 	grep -qE 'alert=switch-sentry-timeout' "$A_SUP_LOG" && fail "A timed out"
 	v_switched
-	pass "A waited at H=$H; N ran $NEW at $tn, A switched at $ta; chain at $(height)"
+	pass "A waited at H=$H; N started $NEW at $tn, A switched at $ta; chain at $(height)"
 }
 
 scenario_W() {
