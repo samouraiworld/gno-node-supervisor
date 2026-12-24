@@ -584,8 +584,9 @@ func (c *runCfg) checkSwitchFlags() ([]string, error) {
 }
 
 // rpcURLs parses a comma-separated list of RPC URLs, http or https (a
-// sentry's RPC is often on a private network). A URL with credentials is
-// refused: the URLs are quoted in alerts.
+// sentry's RPC is often on a private network). A URL with credentials, a
+// query or a fragment is refused (/status is appended to the path); alerts
+// quote the scheme and host only.
 func rpcURLs(flagName, list string) ([]string, error) {
 	if list == "" {
 		return nil, nil
@@ -594,8 +595,9 @@ func rpcURLs(flagName, list string) ([]string, error) {
 	for _, raw := range strings.Split(list, ",") {
 		raw = strings.TrimSpace(raw)
 		u, err := url.Parse(raw)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
-			return nil, fmt.Errorf("%s %q: want an http:// or https:// RPC URL, with no credentials", flagName, raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil ||
+			u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return nil, fmt.Errorf("%s %q: want an http:// or https:// RPC URL, with no credentials, query or fragment", flagName, raw)
 		}
 		out = append(out, raw)
 	}

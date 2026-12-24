@@ -43,48 +43,84 @@ func (n *Node) Signer() SignerInfo {
 	return s
 }
 
-// checkSigner is the key check of a validator that switches by itself at
-// a live halt, right before the switch is recorded: with an external
-// signer, no local key file may exist (a release that ignored the external
-// signer setting would sign with it, from a stale sign state), and a node
-// that ran with an external signer must still name one.
-func (l *live) checkSigner(height int64) error {
+// defaultKeyFile is where gnoland's default config puts the local signer's
+// key: a release that does not read priv_validator.local_signer as this
+// supervisor does reads it there.
+const defaultKeyFile = "secrets/priv_validator_key.json"
+
+// signerRefusal says why a new release may not start on this node: with an
+// external signer, a local key file exists (a release that ignored the
+// external signer setting would sign with it, from a stale sign state), or
+// a node that ran with an external signer no longer names one. Empty
+// reason: no refusal. In prepare-only mode the operator decides: nothing is
+// refused.
+func (l *live) signerRefusal() (reason, detail string, err error) {
 	c := l.c
-	if c.Signer == nil || c.Role != RoleValidator || c.PrepareOnly {
-		return nil
+	if c.Signer == nil || c.PrepareOnly {
+		return "", "", nil
 	}
 	s, err := c.Signer()
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	l.mu.Lock()
 	ran := l.st.ExternalSigner
 	l.mu.Unlock()
 	switch {
 	case s.External:
-		_, err := os.Lstat(s.LocalKey)
-		switch {
-		case err == nil:
-			return l.stop(StopSwitchRefusedKeyFile, height, fmt.Sprintf(
-				"the config names an external signer, and the local key file %s exists: a release that ignored the external signer would sign with it; "+
-					"remove the file (keep a backup of the signer's own key), then run gnosupervisor resume", s.LocalKey))
-		case !errors.Is(err, os.ErrNotExist):
-			return fmt.Errorf("local key file %s: %w", s.LocalKey, err)
+		keys := []string{s.LocalKey}
+		if def := filepath.Join(c.DataDir, defaultKeyFile); def != filepath.Clean(s.LocalKey) {
+			keys = append(keys, def)
+		}
+		for _, k := range keys {
+			_, err := os.Lstat(k)
+			switch {
+			case err == nil:
+				return StopSwitchRefusedKeyFile, fmt.Sprintf(
+					"the config names an external signer, and the local key file %s exists: a release that ignored the external signer would sign with it; "+
+						"remove the file (keep a backup of the signer's own key), then run gnosupervisor resume", k), nil
+			case !errors.Is(err, os.ErrNotExist):
+				return "", "", fmt.Errorf("local key file %s: %w", k, err)
+			}
 		}
 	case ran:
-		return l.stop(StopSwitchRefusedSigner, height,
-			"the node ran with an external signer, and its config no longer names one (tmkms_listener or remote_signer); "+
-				"fix config.toml, or, if the node signs with its local key on purpose, run gnosupervisor resume")
+		return StopSwitchRefusedSigner,
+			"the node ran with an external signer, and its config no longer names one (tmkms_listener or remote_signer); " +
+				"fix config.toml, or, if the node signs with its local key on purpose, run gnosupervisor resume", nil
 	}
-	return nil
+	return "", "", nil
 }
 
-// beforeStart runs before each start of gnoland: it records an external
-// signer in the state file, and removes a stale tmkms socket.
-func (l *live) beforeStart() error {
+// checkSigner stops the supervisor, at height, when signerRefusal refuses.
+func (l *live) checkSigner(height int64) error {
+	reason, detail, err := l.signerRefusal()
+	if err != nil || reason == "" {
+		return err
+	}
+	return l.stop(reason, height, detail)
+}
+
+// beforeStart runs before each start of gnoland at height. A start of a new
+// release (another one than this supervisor started last, or the first one
+// after a switch or a rolling patch it recorded) goes through checkSigner:
+// a live switch, a ledger halt, a rolling patch alike. A restart of the same
+// release is not checked: that release ran with these settings. It also
+// records an external signer in the state file, and removes a stale tmkms
+// socket.
+func (l *live) beforeStart(leg Leg, height int64) error {
 	c := l.c
 	if c.Signer == nil {
 		return nil
+	}
+	l.mu.Lock()
+	newRelease := (l.lastStarted != "" && l.lastStarted != leg.Version) || l.st.Switching != nil ||
+		(l.st.Patch != nil && l.st.Patch.Applying)
+	ran := l.st.ExternalSigner
+	l.mu.Unlock()
+	if newRelease {
+		if err := l.checkSigner(height); err != nil {
+			return err
+		}
 	}
 	s, err := c.Signer()
 	if err != nil {
@@ -101,10 +137,15 @@ func (l *live) beforeStart() error {
 		}); err != nil {
 			return err
 		}
+	} else if ran && !l.signerWarned && !c.PrepareOnly {
+		l.signerWarned = true
+		c.alert("signer-missing", "note", "the node ran with an external signer and its config no longer names one; "+
+			"the next new release is refused (switch-refused-signer) until config.toml is fixed or gnosupervisor resume confirms it")
 	}
 	if s.Socket != "" {
 		removeStaleSocket(c, s.Socket)
 	}
+	l.lastStarted = leg.Version
 	return nil
 }
 

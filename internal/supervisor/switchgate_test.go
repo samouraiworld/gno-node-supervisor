@@ -147,10 +147,17 @@ func TestLiveSwitchWaitNoLimit(t *testing.T) {
 	assert.True(t, st.Pending.Ready)
 
 	// A supervisor restarted at the halt waits again, then switches.
-	srv2, _ := fakeSentry(t, func(int64) (string, string, int64, bool) { return switchChain, liveFloor, liveHalt, false })
+	srv2, reads2 := fakeSentry(t, func(n int64) (string, string, int64, bool) {
+		if n < 4 {
+			return switchChain, "v1.2.0", liveHalt, false
+		}
+		return switchChain, liveFloor, liveHalt, false
+	})
 	h.cfg.SwitchAfter, h.cfg.switchClient = []string{srv2.URL}, srv2.Client()
 	require.NoError(t, h.run(t, liveChain().Tip))
 	assert.Equal(t, "start v1.3.0 75", h.runs(t)[3], h.logs.String())
+	assert.GreaterOrEqual(t, reads2.Load(), int64(4))
+	assert.Equal(t, 2, strings.Count(h.logs.String(), "alert=switch-waiting-sentries"))
 }
 
 // A sentry, and a validator in prepare-only mode (the operator's switch is
@@ -181,71 +188,128 @@ func TestLiveSwitchAfterOnlyAutomaticValidator(t *testing.T) {
 	})
 }
 
-// fakeSigner reports an external signer (or not) and a local key path.
-func fakeSigner(external bool, key string) func() (SignerInfo, error) {
-	return func() (SignerInfo, error) { return SignerInfo{External: external, LocalKey: key}, nil }
+// fakeSigner reports an external signer (or not), a local key path and a
+// tmkms socket.
+func fakeSigner(external bool, key, socket string) func() (SignerInfo, error) {
+	return func() (SignerInfo, error) { return SignerInfo{External: external, LocalKey: key, Socket: socket}, nil }
 }
 
 func TestLiveSwitchSignerCheck(t *testing.T) {
-	newValidator := func(t *testing.T) *harness {
+	// newNode is a node at the live halt of liveChain, with no --role: an
+	// external signer makes it a validator to the check. at: where it
+	// starts (0: genesis).
+	newNode := func(t *testing.T, at int64) *harness {
 		t.Helper()
 		chain := liveChain()
 		chain.StayAt = liveHalt
 		h, _ := newLiveHarness(t, chain)
-		h.cfg.Role = RoleValidator
+		if at > 0 {
+			writeHeight(h.dataDir, at)
+		}
 		return h
 	}
-	t.Run("external signer, no key file: switches, recorded", func(t *testing.T) {
-		h := newValidator(t)
-		h.cfg.Signer = fakeSigner(true, filepath.Join(h.dataDir, "secrets", "priv_validator_key.json"))
+	keyFile := func(t *testing.T, h *harness) string {
+		t.Helper()
+		key := filepath.Join(h.dataDir, defaultKeyFile)
+		require.NoError(t, os.MkdirAll(filepath.Dir(key), 0o700))
+		require.NoError(t, os.WriteFile(key, []byte("{}"), 0o600))
+		return key
+	}
+	refused := func(t *testing.T, h *harness, reason string, height int64) {
+		t.Helper()
+		st := h.state(t)
+		require.NotNil(t, st.Stopped, h.logs.String())
+		assert.Equal(t, reason, st.Stopped.Reason)
+		assert.Equal(t, height, st.Stopped.Height)
+		assert.Contains(t, h.logs.String(), "alert="+reason)
+	}
+
+	t.Run("external signer, no key file: every release starts, recorded", func(t *testing.T) {
+		h := newNode(t, 0)
+		h.cfg.Signer = fakeSigner(true, filepath.Join(h.dataDir, defaultKeyFile), "")
 		require.NoError(t, h.run(t, liveChain().Tip))
-		assert.Equal(t, "start v1.3.0 75", h.runs(t)[3])
+		assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60", "start v1.3.0 75"}, h.runs(t))
 		assert.True(t, h.state(t).ExternalSigner)
 	})
-	for _, kind := range []string{"file", "dangling symlink"} {
-		t.Run("external signer and key "+kind+": refused", func(t *testing.T) {
-			h := newValidator(t)
-			key := filepath.Join(h.dataDir, "priv_validator_key.json")
-			if kind == "file" {
-				require.NoError(t, os.WriteFile(key, []byte("{}"), 0o600))
-			} else {
-				require.NoError(t, os.Symlink(filepath.Join(h.dataDir, "missing"), key))
-			}
-			h.cfg.Signer = fakeSigner(true, key)
-			require.ErrorIs(t, h.run(t, liveChain().Tip), ErrStopped)
-			assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60"}, h.runs(t))
-			st := h.state(t)
-			require.NotNil(t, st.Stopped)
-			assert.Equal(t, StopSwitchRefusedKeyFile, st.Stopped.Reason)
-			assert.Nil(t, st.Switching)
-			assert.Contains(t, h.logs.String(), "alert="+StopSwitchRefusedKeyFile)
-		})
-	}
-	t.Run("external signer gone: refused", func(t *testing.T) {
-		h := newValidator(t)
-		require.NoError(t, (&State{ExternalSigner: true}).Save(h.dataDir))
-		h.cfg.Signer = fakeSigner(false, filepath.Join(h.dataDir, "nokey"))
+	t.Run("key file: the first start runs, a ledger release is refused", func(t *testing.T) {
+		h := newNode(t, 0)
+		h.cfg.Signer = fakeSigner(true, keyFile(t, h), "")
 		require.ErrorIs(t, h.run(t, liveChain().Tip), ErrStopped)
-		st := h.state(t)
-		require.NotNil(t, st.Stopped)
-		assert.Equal(t, StopSwitchRefusedSigner, st.Stopped.Reason)
+		assert.Equal(t, []string{"start v1.0.0 0"}, h.runs(t))
+		refused(t, h, StopSwitchRefusedKeyFile, 30)
+	})
+	t.Run("key file: the live switch is refused before it is recorded", func(t *testing.T) {
+		h := newNode(t, 70)
+		h.cfg.Signer = fakeSigner(true, keyFile(t, h), "")
+		require.ErrorIs(t, h.run(t, liveChain().Tip), ErrStopped)
+		assert.Equal(t, []string{"start v1.2.0 70"}, h.runs(t))
+		refused(t, h, StopSwitchRefusedKeyFile, liveHalt)
+		assert.Nil(t, h.state(t).Switching)
+	})
+	t.Run("default key file beside another local_signer", func(t *testing.T) {
+		h := newNode(t, 70)
+		keyFile(t, h)
+		h.cfg.Signer = fakeSigner(true, filepath.Join(h.dataDir, "secrets", "other.json"), "")
+		require.ErrorIs(t, h.run(t, liveChain().Tip), ErrStopped)
+		refused(t, h, StopSwitchRefusedKeyFile, liveHalt)
+	})
+	t.Run("dangling symlink as key file", func(t *testing.T) {
+		h := newNode(t, 70)
+		key := filepath.Join(h.dataDir, "pv.json")
+		require.NoError(t, os.Symlink(filepath.Join(h.dataDir, "missing"), key))
+		h.cfg.Signer = fakeSigner(true, key, "")
+		require.ErrorIs(t, h.run(t, liveChain().Tip), ErrStopped)
+		refused(t, h, StopSwitchRefusedKeyFile, liveHalt)
+	})
+	t.Run("key file back after the switch was recorded: refused at the start", func(t *testing.T) {
+		h := newNode(t, liveHalt)
+		st := &State{ExternalSigner: true, Switching: &Switch{Height: liveHalt, From: "v1.2.0", Version: liveFloor,
+			Image: "ghcr.io/gnolang/gno/gnoland", Digest: "sha256:" + strings.Repeat("f", 64)}}
+		require.NoError(t, st.Save(h.dataDir))
+		h.cfg.Signer = fakeSigner(true, keyFile(t, h), "")
+		require.ErrorIs(t, h.run(t, liveChain().Tip), ErrStopped)
+		_, err := os.Stat(filepath.Join(h.dataDir, "runs.log"))
+		assert.ErrorIs(t, err, os.ErrNotExist, "gnoland never started")
+		refused(t, h, StopSwitchRefusedKeyFile, liveHalt)
+	})
+	t.Run("external signer gone: alerted at start, the switch refused", func(t *testing.T) {
+		h := newNode(t, 70)
+		require.NoError(t, (&State{ExternalSigner: true}).Save(h.dataDir))
+		h.cfg.Signer = fakeSigner(false, filepath.Join(h.dataDir, "nokey"), "")
+		require.ErrorIs(t, h.run(t, liveChain().Tip), ErrStopped)
+		assert.Contains(t, h.logs.String(), "alert=signer-missing")
+		refused(t, h, StopSwitchRefusedSigner, liveHalt)
 	})
 	t.Run("local signer from the start: switches", func(t *testing.T) {
-		h := newValidator(t)
-		key := filepath.Join(h.dataDir, "priv_validator_key.json")
-		require.NoError(t, os.WriteFile(key, []byte("{}"), 0o600))
-		h.cfg.Signer = fakeSigner(false, key)
+		h := newNode(t, 0)
+		h.cfg.Signer = fakeSigner(false, keyFile(t, h), "")
 		require.NoError(t, h.run(t, liveChain().Tip))
 		assert.Equal(t, "start v1.3.0 75", h.runs(t)[3])
 	})
-	t.Run("prepare-only and sentry: not checked", func(t *testing.T) {
-		h := newValidator(t)
-		key := filepath.Join(h.dataDir, "priv_validator_key.json")
-		require.NoError(t, os.WriteFile(key, []byte("{}"), 0o600))
-		h.cfg.Signer = fakeSigner(true, key)
-		h.cfg.Role = RoleSentry
+	t.Run("prepare-only: the operator decides, nothing refused", func(t *testing.T) {
+		h := newNode(t, 70)
+		h.cfg.PrepareOnly = true
+		h.cfg.Signer = fakeSigner(true, keyFile(t, h), "")
+		require.ErrorIs(t, h.run(t, liveChain().Tip), ErrStopped)
+		st := h.state(t)
+		require.Equal(t, StopHaltReadyManual, st.Stopped.Reason)
+		st.Pending.Approved, st.Stopped = true, nil
+		require.NoError(t, st.Save(h.dataDir))
 		require.NoError(t, h.run(t, liveChain().Tip))
-		assert.Equal(t, "start v1.3.0 75", h.runs(t)[3])
+		assert.Equal(t, "start v1.3.0 75", h.runs(t)[1])
+	})
+	t.Run("stale tmkms socket removed before the start", func(t *testing.T) {
+		h := newNode(t, 70)
+		sock := filepath.Join(shortSocketDir(t), "pv.sock")
+		ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
+		require.NoError(t, err)
+		ln.SetUnlinkOnClose(false)
+		require.NoError(t, ln.Close())
+		h.cfg.Signer = fakeSigner(true, filepath.Join(h.dataDir, defaultKeyFile), sock)
+		require.NoError(t, h.run(t, liveChain().Tip))
+		_, err = os.Lstat(sock)
+		assert.ErrorIs(t, err, os.ErrNotExist)
+		assert.Contains(t, h.logs.String(), "removed a stale signer socket")
 	})
 }
 

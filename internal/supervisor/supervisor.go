@@ -371,7 +371,7 @@ func Run(ctx context.Context, c Config) error {
 		if h, _ := ReadHold(c.DataDir); h != nil {
 			continue // set while the release was prepared: waitHold
 		}
-		if err := l.beforeStart(); err != nil {
+		if err := l.beforeStart(leg, height); err != nil {
 			return err
 		}
 		c.Log.Info("starting gnoland", "version", leg.Version, "next_block", height+1,
