@@ -652,6 +652,7 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 		return fmt.Errorf("the chain halted at %d for %s, and no release source is configured", p.Height, p.Floor)
 	}
 	waiting := false
+	waitedSentries := false
 	for {
 		// A release an earlier run marked ready is checked again before the
 		// switch is recorded (a supervisor started at the halt has not checked
@@ -718,6 +719,22 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 			}
 		}
 
+		// A validator waits for its sentries once the release is ready, so
+		// that it does not start the new release before them; the approval
+		// below is read after the wait.
+		if !waitedSentries && !c.PrepareOnly {
+			if err := l.waitSwitchAfter(ctx, *p); err != nil {
+				return err
+			}
+			waitedSentries = true
+			if p = l.pending(); p == nil {
+				return errContinue // the halt was dropped meanwhile; resolve again
+			}
+			if !p.Ready || p.Digest == "" {
+				continue
+			}
+		}
+
 		// The approval is read again right before the switch is decided:
 		// one withdrawn while the release was prepared, or while a
 		// background preparation was waited for, stops the switch.
@@ -775,6 +792,9 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 		if err := c.CheckConfig(); err != nil {
 			return err
 		}
+	}
+	if err := l.checkSigner(p.Height); err != nil {
+		return err
 	}
 	if p.Digest == "" {
 		return fmt.Errorf("release %s for the halt at %d has no digest; stopping", p.Version, p.Height)

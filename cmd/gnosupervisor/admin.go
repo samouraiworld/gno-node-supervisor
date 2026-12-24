@@ -258,6 +258,12 @@ directory lock too: stop the supervisor first.`,
 					st.Restoring = nil
 				}
 				if st.Stopped != nil {
+					if st.Stopped.Reason == supervisor.StopSwitchRefusedSigner {
+						// The operator confirms the node signs without an
+						// external signer on purpose.
+						io.Printf("forgot that the node ran with an external signer\n")
+						st.ExternalSigner = false
+					}
 					io.Printf("lifted the stop %q at %d\n", st.Stopped.Reason, st.Stopped.Height)
 					st.Stopped = nil
 				}

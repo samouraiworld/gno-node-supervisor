@@ -136,3 +136,24 @@ func TestNoTrustedPeersErr(t *testing.T) {
 	assert.ErrorContains(t, noTrustedPeersErr("validator", true, false), "--heal on a validator needs trusted peers")
 	assert.ErrorContains(t, noTrustedPeersErr("validator", false, true), "--auto-patch on a validator needs trusted peers")
 }
+
+func TestSwitchFlags(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		args []string
+		want string
+	}{
+		"switch after, sentry":   {[]string{"--ledger", "x", "--role", "sentry", "--switch-after", "http://10.0.0.2:26657"}, "--switch-after: only a validator"},
+		"switch after, no role":  {[]string{"--ledger", "x", "--switch-after", "http://10.0.0.2:26657"}, "--switch-after: only a validator"},
+		"switch after, not URL":  {[]string{"--ledger", "x", "--role", "validator", "--switch-after", "http://10.0.0.2:26657,sentry-2"}, `--switch-after "sentry-2"`},
+		"switch after, creds":    {[]string{"--ledger", "x", "--role", "validator", "--switch-after", "http://u:p@10.0.0.2:26657"}, "with no credentials"},
+		"switch wait negative":   {[]string{"--ledger", "x", "--switch-wait", "-1s"}, "--switch-wait must be 0 or more"},
+		"switch after, no patch": {[]string{"--ledger", "/nonexistent/upgrades.json", "--role", "validator", "--switch-after", "http://10.0.0.2:26657, https://sentry-2.example.org", "--switch-wait", "0"}, "read ledger"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			err := newRunCmd(commands.NewTestIO()).ParseAndRun(context.Background(), tc.args)
+			assert.ErrorContains(t, err, tc.want)
+		})
+	}
+}

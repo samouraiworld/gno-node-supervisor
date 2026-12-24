@@ -1,0 +1,327 @@
+package supervisor
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const switchChain = "test-switch"
+
+// fakeSentry serves /status: version and height from report, called with
+// the number of reads so far.
+func fakeSentry(t *testing.T, report func(n int64) (network, version string, height int64, catchingUp bool)) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	var reads atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/status" {
+			http.NotFound(w, r)
+			return
+		}
+		network, version, height, catching := report(reads.Add(1))
+		var body struct {
+			Result struct {
+				NodeInfo struct {
+					Network string `json:"network"`
+				} `json:"node_info"`
+				BuildVersion string `json:"build_version"`
+				SyncInfo     struct {
+					Height     string `json:"latest_block_height"`
+					CatchingUp bool   `json:"catching_up"`
+				} `json:"sync_info"`
+			} `json:"result"`
+		}
+		body.Result.NodeInfo.Network = network
+		body.Result.BuildVersion = version
+		body.Result.SyncInfo.Height = strconv.FormatInt(height, 10)
+		body.Result.SyncInfo.CatchingUp = catching
+		_ = json.NewEncoder(w).Encode(body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &reads
+}
+
+func TestReadSwitchNode(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		network, ver    string
+		height          int64
+		catching, ready bool
+		state           string
+	}{
+		{"ready", switchChain, "v1.3.0", liveHalt, false, true, "ready"},
+		{"ready while catching up: no peer at a halt", switchChain, "v1.3.0", liveHalt, true, true, "ready"},
+		{"above the floor", switchChain, "v1.3.2", liveHalt + 3, false, true, "ready"},
+		{"build metadata", switchChain, "v1.3.0+abc", liveHalt, false, true, "ready"},
+		{"old release", switchChain, "v1.2.0", liveHalt, false, false, "below the floor"},
+		{"below the halt", switchChain, "v1.3.0", liveHalt - 1, false, false, "below the halt"},
+		{"other chain", "other", "v1.3.0", liveHalt, false, false, "not \"" + switchChain + "\""},
+		{"no release tag", switchChain, "master.123", liveHalt, false, false, "not a release tag"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := fakeSentry(t, func(int64) (string, string, int64, bool) { return tc.network, tc.ver, tc.height, tc.catching })
+			n := readSwitchNode(context.Background(), srv.Client(), srv.URL+"/", switchChain)
+			assert.Equal(t, tc.ready, n.ready(liveFloor, liveHalt), n.state(liveFloor, liveHalt))
+			assert.Contains(t, n.state(liveFloor, liveHalt), tc.state)
+		})
+	}
+	t.Run("unreachable", func(t *testing.T) {
+		n := readSwitchNode(context.Background(), http.DefaultClient, "http://127.0.0.1:1", switchChain)
+		assert.Error(t, n.Err)
+		assert.False(t, n.ready(liveFloor, liveHalt))
+	})
+}
+
+// newSwitchHarness is a validator at the live halt of liveChain, waiting
+// for one sentry.
+func newSwitchHarness(t *testing.T, sentry *httptest.Server) *harness {
+	t.Helper()
+	chain := liveChain()
+	chain.StayAt = liveHalt
+	h, _ := newLiveHarness(t, chain)
+	h.cfg.Role = RoleValidator
+	h.cfg.ChainID = switchChain
+	h.cfg.SwitchAfter = []string{sentry.URL}
+	h.cfg.switchClient = sentry.Client()
+	return h
+}
+
+// The validator stays stopped at the halt until its sentry runs the new
+// release, then switches.
+func TestLiveSwitchWaitsForSentries(t *testing.T) {
+	srv, reads := fakeSentry(t, func(n int64) (string, string, int64, bool) {
+		if n < 4 {
+			return switchChain, "v1.2.0", liveHalt, false
+		}
+		return switchChain, liveFloor, liveHalt, true
+	})
+	h := newSwitchHarness(t, srv)
+	h.cfg.SwitchWait = time.Minute
+	require.NoError(t, h.run(t, liveChain().Tip))
+
+	assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60", "start v1.3.0 75"}, h.runs(t), h.logs.String())
+	assert.GreaterOrEqual(t, reads.Load(), int64(4))
+	logs := h.logs.String()
+	assert.Equal(t, 1, strings.Count(logs, "alert=switch-waiting-sentries"), logs)
+	assert.Contains(t, logs, "below the floor")
+	assert.NotContains(t, logs, "alert=switch-sentry-timeout")
+	// The switch is recorded only after the wait.
+	assert.Less(t, strings.Index(logs, "alert=switch-waiting-sentries"), strings.Index(logs, "alert=switching"))
+	assert.Len(t, h.state(t).Switches, 1)
+}
+
+// A sentry that never switches holds the validator for --switch-wait,
+// then it switches all the same, with an alert.
+func TestLiveSwitchSentryTimeout(t *testing.T) {
+	srv, _ := fakeSentry(t, func(int64) (string, string, int64, bool) { return switchChain, "v1.2.0", liveHalt, false })
+	h := newSwitchHarness(t, srv)
+	h.cfg.SwitchWait = 100 * time.Millisecond
+	require.NoError(t, h.run(t, liveChain().Tip))
+	assert.Equal(t, "start v1.3.0 75", h.runs(t)[3], h.logs.String())
+	assert.Contains(t, h.logs.String(), "alert=switch-sentry-timeout")
+	assert.Len(t, h.state(t).Switches, 1)
+}
+
+// --switch-wait 0 waits with no limit: the node stays stopped at the halt.
+func TestLiveSwitchWaitNoLimit(t *testing.T) {
+	srv, reads := fakeSentry(t, func(int64) (string, string, int64, bool) { return switchChain, "v1.2.0", liveHalt, false })
+	h := newSwitchHarness(t, srv)
+	h.cfg.SwitchWait = 0
+	require.NoError(t, h.runUntil(t, func() bool { return reads.Load() >= 20 }))
+	assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60"}, h.runs(t))
+	st := h.state(t)
+	assert.Nil(t, st.Switching)
+	require.NotNil(t, st.Pending, "a restarted supervisor waits again")
+	assert.True(t, st.Pending.Ready)
+
+	// A supervisor restarted at the halt waits again, then switches.
+	srv2, _ := fakeSentry(t, func(int64) (string, string, int64, bool) { return switchChain, liveFloor, liveHalt, false })
+	h.cfg.SwitchAfter, h.cfg.switchClient = []string{srv2.URL}, srv2.Client()
+	require.NoError(t, h.run(t, liveChain().Tip))
+	assert.Equal(t, "start v1.3.0 75", h.runs(t)[3], h.logs.String())
+}
+
+// A sentry, and a validator in prepare-only mode (the operator's switch is
+// the go-ahead), do not wait.
+func TestLiveSwitchAfterOnlyAutomaticValidator(t *testing.T) {
+	never := func(int64) (string, string, int64, bool) { return switchChain, "v1.2.0", liveHalt, false }
+	t.Run("sentry", func(t *testing.T) {
+		srv, reads := fakeSentry(t, never)
+		h := newSwitchHarness(t, srv)
+		h.cfg.Role = RoleSentry
+		h.cfg.SwitchWait = time.Hour
+		require.NoError(t, h.run(t, liveChain().Tip))
+		assert.Equal(t, "start v1.3.0 75", h.runs(t)[3])
+		assert.Zero(t, reads.Load())
+	})
+	t.Run("prepare-only", func(t *testing.T) {
+		srv, reads := fakeSentry(t, never)
+		h := newSwitchHarness(t, srv)
+		h.cfg.PrepareOnly = true
+		h.cfg.SwitchWait = time.Hour
+		require.ErrorIs(t, h.run(t, liveChain().Tip), ErrStopped)
+		st := h.state(t)
+		st.Pending.Approved, st.Stopped = true, nil
+		require.NoError(t, st.Save(h.dataDir))
+		require.NoError(t, h.run(t, liveChain().Tip))
+		assert.Equal(t, "start v1.3.0 75", h.runs(t)[3])
+		assert.Zero(t, reads.Load())
+	})
+}
+
+// fakeSigner reports an external signer (or not) and a local key path.
+func fakeSigner(external bool, key string) func() (SignerInfo, error) {
+	return func() (SignerInfo, error) { return SignerInfo{External: external, LocalKey: key}, nil }
+}
+
+func TestLiveSwitchSignerCheck(t *testing.T) {
+	newValidator := func(t *testing.T) *harness {
+		t.Helper()
+		chain := liveChain()
+		chain.StayAt = liveHalt
+		h, _ := newLiveHarness(t, chain)
+		h.cfg.Role = RoleValidator
+		return h
+	}
+	t.Run("external signer, no key file: switches, recorded", func(t *testing.T) {
+		h := newValidator(t)
+		h.cfg.Signer = fakeSigner(true, filepath.Join(h.dataDir, "secrets", "priv_validator_key.json"))
+		require.NoError(t, h.run(t, liveChain().Tip))
+		assert.Equal(t, "start v1.3.0 75", h.runs(t)[3])
+		assert.True(t, h.state(t).ExternalSigner)
+	})
+	for _, kind := range []string{"file", "dangling symlink"} {
+		t.Run("external signer and key "+kind+": refused", func(t *testing.T) {
+			h := newValidator(t)
+			key := filepath.Join(h.dataDir, "priv_validator_key.json")
+			if kind == "file" {
+				require.NoError(t, os.WriteFile(key, []byte("{}"), 0o600))
+			} else {
+				require.NoError(t, os.Symlink(filepath.Join(h.dataDir, "missing"), key))
+			}
+			h.cfg.Signer = fakeSigner(true, key)
+			require.ErrorIs(t, h.run(t, liveChain().Tip), ErrStopped)
+			assert.Equal(t, []string{"start v1.0.0 0", "start v1.1.1 30", "start v1.2.0 60"}, h.runs(t))
+			st := h.state(t)
+			require.NotNil(t, st.Stopped)
+			assert.Equal(t, StopSwitchRefusedKeyFile, st.Stopped.Reason)
+			assert.Nil(t, st.Switching)
+			assert.Contains(t, h.logs.String(), "alert="+StopSwitchRefusedKeyFile)
+		})
+	}
+	t.Run("external signer gone: refused", func(t *testing.T) {
+		h := newValidator(t)
+		require.NoError(t, (&State{ExternalSigner: true}).Save(h.dataDir))
+		h.cfg.Signer = fakeSigner(false, filepath.Join(h.dataDir, "nokey"))
+		require.ErrorIs(t, h.run(t, liveChain().Tip), ErrStopped)
+		st := h.state(t)
+		require.NotNil(t, st.Stopped)
+		assert.Equal(t, StopSwitchRefusedSigner, st.Stopped.Reason)
+	})
+	t.Run("local signer from the start: switches", func(t *testing.T) {
+		h := newValidator(t)
+		key := filepath.Join(h.dataDir, "priv_validator_key.json")
+		require.NoError(t, os.WriteFile(key, []byte("{}"), 0o600))
+		h.cfg.Signer = fakeSigner(false, key)
+		require.NoError(t, h.run(t, liveChain().Tip))
+		assert.Equal(t, "start v1.3.0 75", h.runs(t)[3])
+	})
+	t.Run("prepare-only and sentry: not checked", func(t *testing.T) {
+		h := newValidator(t)
+		key := filepath.Join(h.dataDir, "priv_validator_key.json")
+		require.NoError(t, os.WriteFile(key, []byte("{}"), 0o600))
+		h.cfg.Signer = fakeSigner(true, key)
+		h.cfg.Role = RoleSentry
+		require.NoError(t, h.run(t, liveChain().Tip))
+		assert.Equal(t, "start v1.3.0 75", h.runs(t)[3])
+	})
+}
+
+// shortSocketDir is a directory whose paths fit a unix socket address.
+func shortSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "gs")
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+func TestRemoveStaleSocket(t *testing.T) {
+	c := &Config{Log: slogTo(&syncBuffer{})}
+	t.Run("stale: removed", func(t *testing.T) {
+		path := filepath.Join(shortSocketDir(t), "pv.sock")
+		ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+		require.NoError(t, err)
+		ln.SetUnlinkOnClose(false)
+		require.NoError(t, ln.Close())
+		_, err = os.Lstat(path)
+		require.NoError(t, err, "a closed listener left its socket, as a SIGKILL does")
+		removeStaleSocket(c, path)
+		_, err = os.Lstat(path)
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	})
+	t.Run("listening: kept", func(t *testing.T) {
+		path := filepath.Join(shortSocketDir(t), "pv.sock")
+		ln, err := net.Listen("unix", path)
+		require.NoError(t, err)
+		defer ln.Close()
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				conn.Close()
+			}
+		}()
+		removeStaleSocket(c, path)
+		_, err = os.Lstat(path)
+		assert.NoError(t, err)
+	})
+	t.Run("regular file: kept", func(t *testing.T) {
+		path := filepath.Join(shortSocketDir(t), "pv.sock")
+		require.NoError(t, os.WriteFile(path, nil, 0o600))
+		removeStaleSocket(c, path)
+		_, err := os.Lstat(path)
+		assert.NoError(t, err)
+	})
+}
+
+func TestNodeSigner(t *testing.T) {
+	for _, tc := range []struct {
+		name, toml string
+		want       SignerInfo
+	}{
+		{"local", "", SignerInfo{}},
+		{"tmkms unix", "[consensus.priv_validator.tmkms_listener]\nlisten_addr = \"unix:///run/gnoland/privval.sock\"\nchain_id = \"test\"\n",
+			SignerInfo{External: true, Socket: "/run/gnoland/privval.sock"}},
+		{"tmkms tcp", "[consensus.priv_validator.tmkms_listener]\nlisten_addr = \"tcp://127.0.0.1:26659\"\nchain_id = \"test\"\nallowed_kms_pubkeys = [\"" + strings.Repeat("ab", 32) + "\"]\n",
+			SignerInfo{External: true}},
+		{"gnokms", "[consensus.priv_validator.remote_signer]\nserver_address = \"tcp://127.0.0.1:26659\"\n",
+			SignerInfo{External: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(dir, "config"), 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "config", "config.toml"), []byte("db_backend = \"pebbledb\"\n"+tc.toml), 0o600))
+			n, err := OpenNode(dir)
+			require.NoError(t, err)
+			got := n.Signer()
+			assert.Equal(t, tc.want.External, got.External)
+			assert.Equal(t, tc.want.Socket, got.Socket)
+			assert.Equal(t, filepath.Join(dir, "secrets", "priv_validator_key.json"), got.LocalKey)
+		})
+	}
+}

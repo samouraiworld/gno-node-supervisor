@@ -71,6 +71,13 @@
 #                    that changes OLD's digest: patch-source-refused, A untouched
 #                 U  a voted halt is scheduled above the tip, then P1 served:
 #                    patch-deferred halt-scheduled, no restart
+#               A validator after its sentry: N (sentry, --prepare-only) and A
+#               (validator, --switch-after N) each under a supervisor:
+#                 V  at the halt A waits (switch-waiting-sentries) while N is
+#                    stopped; once the operator switches N, N runs NEW and A
+#                    switches after it; the chain goes on
+#                 W  N is never switched: after --switch-wait 30s A switches
+#                    all the same (switch-sentry-timeout); the chain goes on
 #   status      supervisor state file, node A height and version
 #   down        stop the supervisor and node A this script started
 #   rm-registry remove the registry container and the release images
@@ -376,12 +383,12 @@ write_ledger() {
 sup_start() {
 	echo "-- supervisor start ${SUP_ARGS[*]:-} ----" >>"$SUPLOG"
 	"$SUPERVISOR" run --ledger "$RUN/upgrades.json" --genesis "$GENESIS" \
-		--data-dir "$SUP_DIR" --cache-dir "$RUN/cache" --registry "$REG" \
+		--data-dir "$SUP_DIR" --cache-dir "${CACHE_DIR:-$RUN/cache}" --registry "$REG" \
 		--release-policy "$CA/policy.json" --poll-interval 1s --halt-confirm-after 10s \
 		"${VC_ARGS[@]}" "${SUP_ARGS[@]}" -- --chainid "$CHAIN_ID" --skip-genesis-sig-verification --log-level info \
 		>>"$SUPLOG" 2>&1 &
 	SUP_PID=$!
-	echo "$SUP_PID" >"$RUN/supervisor.pid"
+	echo "$SUP_PID" >"$RUN/${SUP_PIDFILE:-supervisor}.pid"
 	log "supervisor pid=$SUP_PID log=$SUPLOG"
 }
 
@@ -1200,9 +1207,83 @@ scenario_U() {
 	pass "$P1 deferred (halt-scheduled) with the halt at $H pending, no restart, A on $OLD at $(height)"
 }
 
+# ---------------------------------------------------------------- a validator after its sentry (V, W)
+A_SUP_LOG="$LOGS/supervisor-a.log"
+
+# v_up: N under its supervisor (sentry, prepare-only), synced with A; then A
+# under its own supervisor: validator, waiting for N at a live halt. Then
+# the halt proposal. N's supervisor is SUP_PID, A's A_SUP_PID.
+v_up() {
+	sign "$NEW" --replace
+	n_up --prepare-only
+	N_SUP_PID=$SUP_PID
+	local h0
+	h0=$(height)
+	stop_native
+	(
+		SUP_DIR="$A_DIR" SUPLOG="$A_SUP_LOG" CACHE_DIR="$RUN/cache-a" SUP_PIDFILE=supervisor-a
+		SUP_ARGS=(--role validator --switch-after "http://127.0.0.1:$N_RPC" --switch-wait "$1")
+		sup_start
+	)
+	A_SUP_PID=$(cat "$RUN/supervisor-a.pid")
+	SUP_PID=$N_SUP_PID
+	wait_height $((h0 + 2)) 120 || fail "node A does not run under its supervisor"
+	H=$(($(height) + HALT_OFFSET))
+	echo "$H" >"$RUN/halt_height"
+	propose_halt "$H" "$NEW"
+	wait_log 'alert=halt-ready-manual' $((HALT_OFFSET * 3 + 120)) || fail "N: no halt-ready-manual"
+	a_wait_log 'alert=switch-waiting-sentries' 120 || fail "A: no switch-waiting-sentries"
+	a_alert switch-waiting-sentries >&2
+}
+
+a_wait_log() { SUPLOG="$A_SUP_LOG" SUP_PID="$A_SUP_PID" wait_log "$@"; }
+a_alert() { SUPLOG="$A_SUP_LOG" alert_line "$1"; }
+log_time() { grep -E "alert=$2" "$1" | head -1 | sed -E 's/^time=([^ ]+) .*/\1/'; }
+
+# The chain passed H+10 with A and N on NEW.
+v_switched() {
+	wait_height $((H + 10)) 180 || fail "the chain did not pass H+10=$((H + 10)) (height $(height))"
+	[ "$(node_version)" = "$NEW" ] || fail "A runs $(node_version), not $NEW"
+	local nv
+	nv=$(n_status | jq -r '.result.build_version')
+	[ "$nv" = "$NEW" ] || fail "N runs $nv, not $NEW"
+}
+
+scenario_V() {
+	v_up 10m
+	sleep 20
+	grep -qE 'alert=switching' "$A_SUP_LOG" && fail "A switched while N is stopped at the halt"
+	sup_exit 30
+	[ "$SUP_CODE" = 3 ] || fail "N's supervisor: exit $SUP_CODE, want 3 (prepare-only stop)"
+	"$SUPERVISOR" switch --data-dir "$N_DIR" >>"$LOGS/switch-cli.log" 2>&1 || fail "gnosupervisor switch on N failed"
+	SUP_DIR="$N_DIR"
+	SUP_ARGS=(--role sentry --prepare-only)
+	sup_start
+	wait_log 'alert=switch-started' 120 || fail "N: no switch-started"
+	log "N on $(n_status | jq -r '.result.build_version') at $(n_height), catching_up=$(n_catching_up)"
+	a_wait_log 'alert=switching' 120 || fail "A did not switch once N ran $NEW"
+	local tn ta
+	tn=$(log_time "$SUPLOG" switch-started)
+	ta=$(log_time "$A_SUP_LOG" switching)
+	[[ "$tn" < "$ta" ]] || fail "A switched at $ta, before N ran $NEW at $tn"
+	grep -qE 'alert=switch-sentry-timeout' "$A_SUP_LOG" && fail "A timed out"
+	v_switched
+	pass "A waited at H=$H; N ran $NEW at $tn, A switched at $ta; chain at $(height)"
+}
+
+scenario_W() {
+	v_up 30s
+	a_wait_log 'alert=switch-sentry-timeout' 90 || fail "A: no switch-sentry-timeout"
+	a_alert switch-sentry-timeout >&2
+	a_wait_log 'alert=switch-done' 180 || fail "A: no switch-done after the timeout"
+	wait_height $((H + 10)) 180 || fail "the chain did not pass H+10 (height $(height))"
+	[ "$(node_version)" = "$NEW" ] || fail "A runs $(node_version), not $NEW"
+	pass "N never switched; A switched after --switch-wait 30s; chain at $(height)"
+}
+
 cmd_run() {
 	SCENARIO=${1:-}
-	case "$SCENARIO" in [A-U]) ;; *) die "scenario: one of A..U" ;; esac
+	case "$SCENARIO" in [A-W]) ;; *) die "scenario: one of A..W" ;; esac
 	need_gnoroot
 	local t0=$SECONDS
 	"scenario_$SCENARIO"
@@ -1219,6 +1300,7 @@ cmd_status() {
 
 cmd_down() {
 	sup_stop
+	stop_pid supervisor-a "$SUPERVISOR"
 	stop_native
 	stop_pid nodeW "$BIN/gnoland-"
 	stop_pid killer "$KILLER"
@@ -1230,7 +1312,7 @@ cmd_down() {
 	local d p
 	for d in /proc/[0-9]*; do
 		p=${d#/proc/}
-		proc_is "$p" "$RUN/cache/" && { kill -TERM "$p"; log "stopped orphan gnoland $p"; }
+		{ proc_is "$p" "$RUN/cache/" || proc_is "$p" "$RUN/cache-a/"; } && { kill -TERM "$p"; log "stopped orphan gnoland $p"; }
 	done
 	return 0
 }

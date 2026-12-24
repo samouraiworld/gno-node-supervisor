@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -95,6 +96,18 @@ type Config struct {
 	Approvals *Approvals
 	// CheckConfig checks the node's config again right before a switch.
 	CheckConfig func() error
+	// Signer reads the node's signer settings (nil: not read). A validator
+	// that switches by itself is refused a new release when they are unsafe
+	// (checkSigner), and a stale tmkms socket is removed before each start.
+	Signer func() (SignerInfo, error)
+	// SwitchAfter are the RPC URLs of the nodes a validator waits for at a
+	// live halt (--switch-after): it starts the new release once each runs
+	// a release that meets the floor and holds the halt height, or after
+	// SwitchWait (0: no limit).
+	SwitchAfter []string
+	SwitchWait  time.Duration
+	// switchClient reads the /status of the SwitchAfter nodes (tests).
+	switchClient *http.Client
 	// HaltConfirmAfter is how long a node must sit at a scheduled halt
 	// height before the halt is confirmed.
 	HaltConfirmAfter time.Duration
@@ -357,6 +370,9 @@ func Run(ctx context.Context, c Config) error {
 
 		if h, _ := ReadHold(c.DataDir); h != nil {
 			continue // set while the release was prepared: waitHold
+		}
+		if err := l.beforeStart(); err != nil {
+			return err
 		}
 		c.Log.Info("starting gnoland", "version", leg.Version, "next_block", height+1,
 			"range_from", leg.Range.From, "range_to", leg.Range.To, "digest", art.Digest)
