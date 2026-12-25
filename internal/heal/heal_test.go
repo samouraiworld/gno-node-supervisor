@@ -208,8 +208,21 @@ func TestWitnesses(t *testing.T) {
 		t.Fatalf("peers behind the node see nothing ahead of it, got %d", got)
 	}
 	ahead := Sample{Height: 90, Working: 91, Peers: []Peer{{ID: "a", Working: 90}, {ID: "b", Working: 95}}}
-	if got := d.Witnesses(ahead); got != 2 {
-		t.Fatalf("one block behind, and ahead: both witnesses, got %d", got)
+	if got := d.Witnesses(ahead); got != 1 {
+		t.Fatalf("one block behind is a witness, ahead is not, got %d", got)
+	}
+	// One peer ahead is not most of two, and nothing shows it wrong.
+	for name, other := range map[string]Peer{
+		"unreadable": {ID: "b", Unreadable: true},
+		"lagging":    {ID: "b", Working: 60},
+	} {
+		tie := Sample{Height: 90, Working: 91, Peers: []Peer{{ID: "a", Working: 95}, other}}
+		if d.MostAhead(tie) {
+			t.Fatalf("%s: one of two is not most", name)
+		}
+		if got := d.Witnesses(tie); got != 0 {
+			t.Fatalf("%s: a peer ahead does not show the node is in sync, got %d", name, got)
+		}
 	}
 	s.Peers = s.Peers[1:]
 	if got := d.Witnesses(s); got != 0 {

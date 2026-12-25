@@ -125,7 +125,7 @@ type patchInputs struct {
 	nodeErr              error
 	catchingUp, behind   bool
 	blockAge, stuckAfter time.Duration
-	// witnesses is how many trusted peers gave a height to compare with
+	// witnesses is how many trusted peers work at the node's height
 	// (heal's Detector.Witnesses): with none, behind says nothing.
 	witnesses int
 	// votingPower is the node's own, from the same probe: above 0, the node

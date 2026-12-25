@@ -107,7 +107,7 @@ all of these hold:
   the patch version in `/status` and is in sync (not catching up, last block younger than
   `--stuck-after`, at most a minute ahead of the validator's clock), for at least `--patch-soak`
   (2 h). A validator with `--auto-patch` needs trusted peers, as for heal, and its patch waits
-  until one of them works at its height or ahead: without that it cannot tell it is behind the network.
+  until one of them works at its height (± 1): without that it cannot tell it is behind the network.
 
 While a patch is ready the gate is checked every minute (the fetch stays at the interval). Each
 blocked attempt is logged; the delay and the window are only logged (`patch-available` gave the
