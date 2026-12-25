@@ -175,8 +175,9 @@ trusted peers are ahead, it is stuck in block sync, or no trusted peer is
 connected; never at a halt, never while the halt params cannot be read, never
 while the trusted peers are at its height (a network stall). Restarts are
 counted in the state file: at most --max-restarts-per-hour. Alerts are log
-lines, and JSON posted to the webhook URL read from --webhook-url-file or
-GNOSUPERVISOR_WEBHOOK_URL when set.
+lines, and JSON (a message for a Discord webhook) posted to the webhook URL
+read from --webhook-url-file or GNOSUPERVISOR_WEBHOOK_URL when set; try it
+with gnosupervisor test-alert.
 
 With --auto-patch, the chain's ledger is fetched every --patch-check-interval
 from gno's published copy (or --patch-ledger-url). A rolling patch of the
