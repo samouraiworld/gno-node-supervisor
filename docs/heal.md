@@ -57,6 +57,8 @@ Every alert is a log line `alert=<event>`. With a webhook URL, the alert is also
  "version":"v1.9.0","detail":"condition=behind-stuck for=10m2s","time":"2026-12-10T12:00:00Z"}
 ```
 
+A Discord webhook refuses that body (status 400), so it gets a Discord message with the same values instead. No setting is needed: the format follows from the URL, `https://discord.com/api/webhooks/<id>/<token>` (also `discordapp.com`, their subdomains such as `ptb.` and `canary.`, and `/api/v10/`). Any other URL gets the JSON above, including Discord's own `/slack` and `/github` forms, which refuse it: use the plain webhook URL. The message mentions nobody and renders no markup or link from the values. A detail too long for Discord's 2000 characters is cut and marked `... (truncated)`; the log line has it whole. A webhook of a forum channel needs `?thread_id=<id>` at the end of the URL.
+
 The URL is read at start, from one of two places (both set at once is an error):
 
 - `--webhook-url-file <path>`: a regular file (a symbolic link to one is followed) holding the URL on one line; a trailing newline is trimmed. It must be owned by the supervisor's user (or by root, for a supervisor run as root), with no permission for group or others (`chmod 600`): the supervisor refuses to start otherwise, and says why. The path is on the command line, the URL is not.
@@ -64,7 +66,22 @@ The URL is read at start, from one of two places (both set at once is an error):
 
 The two forms hide the token from different readers. gnoland runs as the supervisor's user, so it can read the file. It cannot read the variable: the variable is not in gnoland's environment, and the supervisor's own (`/proc/<pid>/environ`) is not readable by that user, as the supervisor is not dumpable. The variable shows, however, wherever the container's or the unit's configuration shows (`docker inspect`, the compose `.env` or environment file). Against a compromised gnoland, the variable is the stronger form, and the default to prefer; the file only keeps the token out of configuration dumps. A file the supervisor's user cannot own is refused, so a systemd credential (`LoadCredential=`, owned by root and opened to the user through an ACL) is not accepted. A separate user for gnoland (not yet available) would close the gap. The URL is never logged, and no error quotes it.
 
-Alerts are queued and sent in the background with one retry, so a webhook that is down never holds the supervisor back. `--node-name` (default: the host name) and `--role` label every alert. They go to the webhook's operator with the validator address and error texts: set `--node-name` if the host name should not. gnoland gets no `GNOSUPERVISOR_*` variable. The supervisor being not dumpable costs no core dump of the supervisor, and `strace -p` or `gdb` on it need root (or `CAP_SYS_PTRACE`). A redirect from the webhook counts as a failed delivery and is not followed.
+Alerts are queued and sent in the background with one retry, so a webhook that is down never holds the supervisor back. When the webhook limits the rate (status 429), the retry waits for the time it asks for, up to 1 minute; above that the alert is given up. At exit, the supervisor waits at most 15 seconds for the alerts still queued. An alert given up is logged as `alert webhook: not delivered`, with the status and the start of the webhook's answer, from which the URL and its token are removed. `--node-name` (default: the host name) and `--role` label every alert. They go to the webhook's operator with the validator address and error texts: set `--node-name` if the host name should not. gnoland gets no `GNOSUPERVISOR_*` variable. The supervisor being not dumpable costs no core dump of the supervisor, and `strace -p` or `gdb` on it need root (or `CAP_SYS_PTRACE`). A redirect from the webhook counts as a failed delivery and is not followed.
+
+### Test the webhook
+
+`gnosupervisor test-alert` sends one alert, `test-alert`, in the format of the real ones, and waits for the answer. It exits with code 0 if the webhook accepted it, and 1 with the status and the reason otherwise. It reads the URL as `run` does, so give it the same `--webhook-url-file`, or the same environment:
+
+```sh
+# compose, URL in GNOSUPERVISOR_WEBHOOK_URL:
+docker compose exec gnosupervisor gnosupervisor test-alert --node-name sentry-1
+# URL in a file, as the supervisor's user:
+gnosupervisor test-alert --webhook-url-file /etc/gnosupervisor/webhook-url --node-name sentry-1
+```
+
+It runs beside a live supervisor: it takes no lock, and does not touch the data directory or gnoland. It checks the webhook and the way to it, not the running supervisor: one started before the URL was changed still uses the old URL.
+
+### Events
 
 Heal raises the following alerts. A lasting condition is raised again every 30 minutes.
 

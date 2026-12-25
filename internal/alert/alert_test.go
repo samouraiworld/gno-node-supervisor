@@ -112,7 +112,7 @@ func TestWebhookDoesNotFollowRedirects(t *testing.T) {
 	var logs bytes.Buffer
 	wh, err := NewWebhook(srv.URL+"/secret-token", slog.New(slog.NewTextHandler(&logs, nil)))
 	require.NoError(t, err)
-	assert.ErrorContains(t, wh.postOnce([]byte(`{}`)), "status 307")
+	assert.ErrorContains(t, wh.postOnce(t.Context(), []byte(`{}`)), "status 307")
 	assert.False(t, followed)
 	wh.Close(time.Second)
 	wh.Send(Event{Event: "after close"}) // dropped, no panic
