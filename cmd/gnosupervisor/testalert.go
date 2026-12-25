@@ -45,7 +45,8 @@ the flags run has: it does not know those of a running supervisor.
 
 It is safe beside a running supervisor: it takes no lock, and reads and writes
 nothing in the data directory. Run it as the supervisor's user, who owns the
-URL file (docker compose exec does, and has the container's environment).`,
+URL file. With Docker, run it in a container of its own (docker compose run
+--rm --no-deps): gnoland, in the node's container, then cannot see it.`,
 		},
 		cfg,
 		func(ctx context.Context, _ []string) error {
@@ -55,8 +56,9 @@ URL file (docker compose exec does, and has the container's environment).`,
 }
 
 func execTestAlert(ctx context.Context, c *testAlertCfg, io commands.IO) error {
-	// As in run: a gnoland beside it, of the same user, must not read the
-	// URL in this process.
+	// As in run, against a gnoland of the same user. Unlike run, a gnoland
+	// may run already: it could read this process's environment before this
+	// line, unless the command runs in its own container (docs/heal.md).
 	if err := supervisor.SetNotDumpable(); err != nil {
 		return err
 	}

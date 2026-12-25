@@ -60,6 +60,9 @@ type Webhook struct {
 	closed  bool
 	closing chan struct{} // closed by Close, after closeBy is set
 	closeBy time.Time
+	// notBefore is the end of the pause the last 429 asked for: it holds
+	// for the webhook, not only for the alert that got it.
+	notBefore time.Time
 }
 
 const (
@@ -70,6 +73,9 @@ const (
 	// maxRetryAfter is the longest pause a 429 gets. It holds back only the
 	// alerts queued behind: Send does not wait, and Close cuts it short.
 	maxRetryAfter = time.Minute
+	// maxRateLimit bounds how long the webhook's word is taken for. Alerts
+	// due more than maxRetryAfter before its end are not sent.
+	maxRateLimit = time.Hour
 )
 
 // NewWebhook validates rawURL (http or https, with a host) and returns a
@@ -159,20 +165,38 @@ func (w *Webhook) Deliver(ctx context.Context, e Event) error {
 	if err != nil {
 		return fmt.Errorf("encode: %w", err)
 	}
+	if d := w.rateLimited(); d > 0 && !w.pause(ctx, d) {
+		return fmt.Errorf("not sent: the webhook limits the rate for another %s", d.Round(time.Second))
+	}
 	for attempt := 1; ; attempt++ {
 		err = w.postOnce(ctx, body)
-		if err == nil || attempt == 2 {
-			return err
+		if err == nil {
+			return nil
 		}
 		pause := retryPause
 		var se *statusError
-		if errors.As(err, &se) && se.retryAfter > 0 {
-			pause = se.retryAfter
+		if errors.As(err, &se) {
+			if se.retryAfter > 0 {
+				pause = se.retryAfter
+				w.mu.Lock()
+				w.notBefore = time.Now().Add(pause)
+				w.mu.Unlock()
+			}
+			if w.discord && se.permanent() {
+				return err
+			}
 		}
-		if pause > maxRetryAfter || !w.pause(ctx, pause) {
+		if attempt == 2 || !w.pause(ctx, pause) {
 			return err
 		}
 	}
+}
+
+// rateLimited is what is left of the pause the last 429 asked for.
+func (w *Webhook) rateLimited() time.Duration {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return time.Until(w.notBefore)
 }
 
 func (w *Webhook) encode(e Event) ([]byte, error) {
@@ -182,9 +206,12 @@ func (w *Webhook) encode(e Event) ([]byte, error) {
 	return json.Marshal(e)
 }
 
-// pause waits for d, and reports whether it did: not when ctx ends, or
-// Close gives up, before then.
+// pause waits for d, and reports whether it did: not when d is above
+// maxRetryAfter, nor when ctx ends, or Close gives up, before then.
 func (w *Webhook) pause(ctx context.Context, d time.Duration) bool {
+	if d > maxRetryAfter {
+		return false
+	}
 	until := time.Now().Add(d)
 	if end, ok := ctx.Deadline(); ok && end.Before(until) {
 		return false
@@ -214,6 +241,11 @@ type statusError struct {
 	code       int
 	reason     string        // from the body, cleaned; may be empty
 	retryAfter time.Duration // what a 429 asks for; 0: nothing
+}
+
+// permanent reports whether a retry would get the same answer.
+func (e *statusError) permanent() bool {
+	return e.code >= 400 && e.code < 500 && e.code != http.StatusRequestTimeout && e.code != http.StatusTooManyRequests
 }
 
 func (e *statusError) Error() string {
@@ -251,9 +283,9 @@ func (w *Webhook) postOnce(ctx context.Context, body []byte) error {
 	return nil
 }
 
-// retryAfter is the pause a 429 asks for, in seconds in the Retry-After
-// header and, on Discord, in the body's retry_after: the longer of the two.
-// 0 is no usable pause; a pause above maxRetryAfter is only said to be so.
+// retryAfter is the pause a 429 asks for, at most maxRateLimit: the longer
+// of the Retry-After header (seconds, or a date) and, on Discord, the body's
+// retry_after. 0 is no usable pause.
 func retryAfter(resp *http.Response, answer []byte) time.Duration {
 	if resp.StatusCode != http.StatusTooManyRequests {
 		return 0
@@ -263,12 +295,15 @@ func retryAfter(resp *http.Response, answer []byte) time.Duration {
 	}
 	_ = json.Unmarshal(answer, &b)
 	secs := b.RetryAfter
-	if h, err := strconv.ParseFloat(resp.Header.Get("Retry-After"), 64); err == nil && h > secs {
+	header := resp.Header.Get("Retry-After")
+	if h, err := strconv.ParseFloat(header, 64); err == nil && h > secs {
 		secs = h
+	} else if at, err := http.ParseTime(header); err == nil {
+		secs = max(secs, time.Until(at).Seconds())
 	}
 	switch {
-	case secs > maxRetryAfter.Seconds():
-		return maxRetryAfter + 1
+	case secs > maxRateLimit.Seconds():
+		return maxRateLimit
 	case secs > 0:
 		return time.Duration(secs * float64(time.Second))
 	}

@@ -1,9 +1,12 @@
 package alert
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -15,9 +18,9 @@ const (
 	// secretWindow is the length from which a piece of a secret is hidden:
 	// an answer may quote a token cut short.
 	secretWindow = 8
-	// minSecret is the shortest part of the URL hidden: "v1" is no secret,
-	// and hiding it would garble the reason.
-	minSecret = 4
+	// shortSecret is the length below which a part of the URL is hidden
+	// only as a whole word: "v1" would garble every reason otherwise.
+	shortSecret = 4
 )
 
 // secrets hides the webhook URL in text the webhook, or net/http, wrote.
@@ -26,21 +29,24 @@ type secrets struct {
 	parts  []string // what the URL adds to it, in lower case
 }
 
-// newSecrets lists the parts of u that may be a token: the user info, each
-// segment of the path and each value of the query, as written in the URL
-// and decoded.
+// newSecrets lists the parts of u that may be a token: the user info, the
+// host, each segment of the path, each key and value of the query, as
+// written in the URL and decoded. On Discord, only the webhook's id and
+// token and the query's values: its messages use the other words.
 func newSecrets(u *url.URL) secrets {
 	s := secrets{origin: lowerASCII(u.Scheme + "://" + u.Host)}
 	add := func(p string) {
-		if len(p) >= minSecret {
+		if p != "" {
 			s.parts = append(s.parts, lowerASCII(p))
 		}
 	}
 	path, decoded := u.EscapedPath(), u.Path
-	if m := discordPath.FindStringSubmatch(path); m != nil && isDiscord(u) {
-		// The rest of the path is Discord's own, and its messages use the
-		// word "webhooks".
+	discord := isDiscord(u)
+	if discord {
+		m := discordPath.FindStringSubmatch(path)
 		path, decoded = m[1]+"/"+m[2], ""
+	} else {
+		add(u.Hostname())
 	}
 	for _, p := range strings.Split(path, "/") {
 		add(p)
@@ -52,13 +58,15 @@ func newSecrets(u *url.URL) secrets {
 		add(p)
 	}
 	for _, kv := range strings.Split(u.RawQuery, "&") {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok {
-			v = k // a bare token
+		k, v, _ := strings.Cut(kv, "=")
+		if discord && v != "" {
+			k = ""
 		}
-		add(v)
-		if d, err := url.QueryUnescape(v); err == nil && d != v {
-			add(d)
+		for _, p := range []string{k, v} {
+			add(p)
+			if d, err := url.QueryUnescape(p); err == nil && d != p {
+				add(d)
+			}
 		}
 	}
 	if u.User != nil {
@@ -66,6 +74,8 @@ func newSecrets(u *url.URL) secrets {
 		pw, _ := u.User.Password()
 		add(pw)
 		add(u.User.String())
+		// As net/http sends it, in the Authorization header.
+		add(base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + pw)))
 	}
 	return s
 }
@@ -73,7 +83,8 @@ func newSecrets(u *url.URL) secrets {
 // clean is text on one short line, without the webhook's URL nor any piece
 // of its token.
 func (s secrets) clean(text string) string {
-	text = oneLine(text) // first: a token split by a control character is not whole
+	// First: a token split by an escape or a control character is not whole.
+	text = oneLine(unescapeJSON(text))
 	low := lowerASCII(text)
 	hide := make([]bool, len(text))
 	mark := func(from, n int) {
@@ -92,6 +103,9 @@ func (s secrets) clean(text string) string {
 	for _, p := range s.parts {
 		n := min(len(p), secretWindow)
 		for i := 0; i+n <= len(low); i++ {
+			if n < shortSecret && !wholeWord(low, i, n) {
+				continue
+			}
 			if strings.Contains(p, low[i:i+n]) {
 				mark(i, n)
 			}
@@ -117,6 +131,27 @@ func (s secrets) err(e error) error {
 		return fmt.Errorf("%s webhook: %s", ue.Op, s.clean(ue.Err.Error()))
 	}
 	return errors.New(s.clean(e.Error()))
+}
+
+// wholeWord reports whether no letter or digit is next to s[i:i+n].
+func wholeWord(s string, i, n int) bool {
+	alnum := func(c byte) bool { return 'a' <= c && c <= 'z' || '0' <= c && c <= '9' }
+	return (i == 0 || !alnum(s[i-1])) && (i+n == len(s) || !alnum(s[i+n]))
+}
+
+var jsonEscape = regexp.MustCompile(`\\u00[0-7][0-9a-fA-F]`)
+
+// unescapeJSON undoes the escapes a JSON encoder may put in a URL: \/, and
+// \u0026 and the like.
+func unescapeJSON(s string) string {
+	s = strings.ReplaceAll(s, `\/`, "/")
+	return jsonEscape.ReplaceAllStringFunc(s, func(e string) string {
+		c, err := strconv.ParseUint(e[2:], 16, 8)
+		if err != nil {
+			return e
+		}
+		return string(rune(c))
+	})
 }
 
 // lowerASCII is strings.ToLower on ASCII letters only: it keeps every

@@ -170,6 +170,8 @@ func TestGenericBodyUnchanged(t *testing.T) {
 		"https://notdiscord.com/api/webhooks/1/token",
 		"https://example.com/discord.com/api/webhooks/1/token",
 		"https://discord.com@example.com/api/webhooks/1/token",
+		"https://discord.com:8443/api/webhooks/1/token",
+		"https://other.discord.com/api/webhooks/1/token",
 		"https://discord.com/api/webhooks/1/token/slack",
 		"https://discord.com/api/webhooks/1/token/github",
 	} {
@@ -217,6 +219,8 @@ func TestReasonHidesTheURL(t *testing.T) {
 		"query":    "https://alerts.example.com/hook?token=" + secret,
 		"bare":     "https://alerts.example.com/hook?" + secret,
 		"userinfo": "https://bot:" + secret + "@alerts.example.com/hook",
+		"key":      "https://alerts.example.com/hook?" + secret + "=1",
+		"host":     "https://" + secret + ".example.com/hook",
 	}
 	for name, u := range urls {
 		t.Run(name, func(t *testing.T) {
@@ -253,6 +257,13 @@ func TestReasonHidesTheURL(t *testing.T) {
 	u, err = url.Parse("https://alerts.example.com/h/ab%2Fcd%2Bef?t=x%26y%3Dzz")
 	require.NoError(t, err)
 	assert.Equal(t, "a [redacted] b [redacted] c [redacted]", newSecrets(u).clean("a ab/cd+ef b x&y=zz c ab%2Fcd%2Bef"))
+
+	// The same, escaped by a JSON encoder; a part too short to be cut; the
+	// credentials as net/http sends them.
+	assert.Equal(t, `{"url":"[redacted]"}`, newSecrets(u).clean(`{"url":"x\u0026y\u003dzz"}`))
+	u, err = url.Parse("https://bot:pw@alerts.example.com/abc")
+	require.NoError(t, err)
+	assert.Equal(t, "no [redacted] in abcd, Basic [redacted]", newSecrets(u).clean("no abc in abcd, Basic Ym90OnB3"))
 
 	// net/http quotes a Location it cannot parse.
 	wh, _ := webhookTo(t, urls["path"], http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -308,6 +319,40 @@ func TestRateLimitIsRespected(t *testing.T) {
 	assert.Less(t, time.Since(start), time.Second)
 }
 
+// The pause holds for the alerts queued behind too.
+func TestRateLimitHoldsForTheQueue(t *testing.T) {
+	for name, tc := range map[string]struct {
+		header string
+		calls  int
+	}{"too long, not sent": {"300", 1}, "waited for": {"1", 5}} {
+		t.Run(name, func(t *testing.T) {
+			l := &limited{header: tc.header}
+			wh, logs := webhookTo(t, discordURL, l)
+			for range 4 {
+				wh.Send(healEvent)
+			}
+			wh.Start()
+			wh.Close(10 * time.Second)
+			assert.Equal(t, tc.calls, l.calls())
+			if tc.calls == 1 {
+				assert.Equal(t, 4, strings.Count(logs.String(), "not delivered"))
+				assert.Equal(t, 3, strings.Count(logs.String(), "limits the rate for another 5m0s"))
+			}
+		})
+	}
+}
+
+// Discord asks not to post again to a webhook that is gone.
+func TestDiscordRefusalIsNotRetried(t *testing.T) {
+	calls := 0
+	wh, _ := webhookTo(t, discordURL, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	require.ErrorContains(t, wh.Deliver(t.Context(), healEvent), "status 404")
+	assert.Equal(t, 1, calls)
+}
+
 func TestRetryAfter(t *testing.T) {
 	for _, tc := range []struct {
 		code         int
@@ -315,17 +360,20 @@ func TestRetryAfter(t *testing.T) {
 		want         time.Duration
 	}{
 		{429, "2", "", 2 * time.Second},
-		{429, "65", `{"retry_after": 64.57}`, maxRetryAfter + 1},
+		{429, "65", `{"retry_after": 64.57}`, 65 * time.Second},
 		{429, "1", `{"retry_after": 1.5}`, 1500 * time.Millisecond},
-		{429, "1e300", "", maxRetryAfter + 1},
+		{429, "1e300", "", maxRateLimit},
 		{429, "NaN", "", 0},
 		{429, "-5", "", 0},
 		{429, "soon", "not json", 0},
+		{429, "Mon, 01 Jan 2024 00:00:00 GMT", "", 0},
 		{400, "5", "", 0},
 	} {
 		resp := &http.Response{StatusCode: tc.code, Header: http.Header{"Retry-After": {tc.header}}}
 		assert.Equal(t, tc.want, retryAfter(resp, []byte(tc.body)), "%+v", tc)
 	}
+	resp := &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {time.Now().Add(40 * time.Second).UTC().Format(http.TimeFormat)}}}
+	assert.InDelta(t, 40, retryAfter(resp, nil).Seconds(), 5, "a date")
 }
 
 // A pause that ends after Close's timeout is cut short; one that ends

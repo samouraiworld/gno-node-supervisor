@@ -30,13 +30,14 @@ var discordPath = regexp.MustCompile(`^/api(?:/v[0-9]+)?/webhooks/([^/]+)/([^/]+
 // isDiscord reports whether u is a Discord webhook, which refuses the
 // event's own JSON.
 func isDiscord(u *url.URL) bool {
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	for _, d := range []string{"discord.com", "discordapp.com"} {
-		if host == d || strings.HasSuffix(host, "."+d) { // ptb., canary.
-			return discordPath.MatchString(u.EscapedPath())
-		}
+	if p := u.Port(); p != "" && p != "443" {
+		return false
 	}
-	return false
+	host := strings.ToLower(u.Hostname())
+	for _, client := range []string{"ptb.", "canary."} { // Discord's test clients
+		host = strings.TrimPrefix(host, client)
+	}
+	return (host == "discord.com" || host == "discordapp.com") && discordPath.MatchString(u.EscapedPath())
 }
 
 // discordPostURL is u with wait=true: without it, Discord reports no error
