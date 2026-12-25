@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -135,4 +137,37 @@ func TestNoTrustedPeersErr(t *testing.T) {
 	assert.NoError(t, noTrustedPeersErr("validator", false, false))
 	assert.ErrorContains(t, noTrustedPeersErr("validator", true, false), "--heal on a validator needs trusted peers")
 	assert.ErrorContains(t, noTrustedPeersErr("validator", false, true), "--auto-patch on a validator needs trusted peers")
+}
+
+func TestSwitchFlags(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		args []string
+		want string
+	}{
+		"switch after, sentry":   {[]string{"--ledger", "x", "--role", "sentry", "--switch-after", "http://10.0.0.2:26657"}, "--switch-after: only a validator"},
+		"switch after, no role":  {[]string{"--ledger", "x", "--switch-after", "http://10.0.0.2:26657"}, "--switch-after: only a validator"},
+		"switch after, not URL":  {[]string{"--ledger", "x", "--role", "validator", "--switch-after", "http://10.0.0.2:26657,sentry-2"}, `--switch-after "sentry-2"`},
+		"switch after, creds":    {[]string{"--ledger", "x", "--role", "validator", "--switch-after", "http://u:p@10.0.0.2:26657"}, "with no credentials"},
+		"switch after, query":    {[]string{"--ledger", "x", "--role", "validator", "--switch-after", "https://rpc.example.org/?token=x"}, "no credentials, query or fragment"},
+		"switch after, too many": {[]string{"--ledger", "x", "--role", "validator", "--switch-after", manyURLs(17)}, "at most 16"},
+		"switch after, twice":    {[]string{"--ledger", "/nonexistent/upgrades.json", "--role", "validator", "--switch-after", manyURLs(16) + ",http://10.0.1.1:26657"}, "read ledger"},
+		"switch wait negative":   {[]string{"--ledger", "x", "--switch-wait", "-1s"}, "--switch-wait must be 0 or more"},
+		"switch after, no patch": {[]string{"--ledger", "/nonexistent/upgrades.json", "--role", "validator", "--switch-after", "http://10.0.0.2:26657, https://sentry-2.example.org", "--switch-wait", "0"}, "read ledger"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			err := newRunCmd(commands.NewTestIO()).ParseAndRun(context.Background(), tc.args)
+			assert.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+// manyURLs is n distinct RPC URLs, comma-separated.
+func manyURLs(n int) string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("http://10.0.1.%d:26657", i+1)
+	}
+	return strings.Join(out, ",")
 }

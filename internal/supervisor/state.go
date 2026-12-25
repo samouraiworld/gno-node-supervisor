@@ -48,6 +48,16 @@ type State struct {
 	Patch *PatchState `json:"patch,omitempty"`
 	// Source is the remote ledger last fetched, for status and the alerts.
 	Source *PatchSource `json:"patch_source,omitempty"`
+	// ExternalSigner is set once the node started with an external signer
+	// in its config (tmkms_listener or remote_signer). A validator that
+	// switches automatically refuses to start a new release once its config
+	// no longer names one. gnosupervisor resume, after that refusal, clears
+	// it.
+	ExternalSigner bool `json:"external_signer,omitempty"`
+	// LastStarted is the release the supervisor last started gnoland on.
+	// A start of another release is a new release, whose signer settings
+	// are checked (empty, in a state file written before it: not checked).
+	LastStarted string `json:"last_started,omitempty"`
 }
 
 // PatchState is the rolling patch the supervisor tracks: the candidate
@@ -195,6 +205,10 @@ type Pending struct {
 	// after a halt-state-unknown stop.
 	Approved bool      `json:"approved,omitempty"`
 	SeenAt   time.Time `json:"seen_at"`
+	// WaitSince is when a validator started to wait at this halt for the
+	// nodes of --switch-after: --switch-wait counts from it, across
+	// restarts of the supervisor.
+	WaitSince time.Time `json:"wait_since,omitzero"`
 }
 
 // Stop reasons.
@@ -203,6 +217,13 @@ const (
 	StopHaltNotReady    = "halt-not-ready"     // at the halt without a verified release
 	StopHaltUnknown     = "halt-state-unknown" // stopped at the halt, which could not be confirmed
 	StopSwitchFailed    = "switch-failed"
+	// StopSwitchRefusedKeyFile: a validator that switches automatically has
+	// an external signer and a local key file; a release that ignored the
+	// external signer setting would sign with that file.
+	StopSwitchRefusedKeyFile = "switch-refused-key-file"
+	// StopSwitchRefusedSigner: a validator that switches automatically ran
+	// with an external signer and its config no longer names one.
+	StopSwitchRefusedSigner = "switch-refused-signer"
 	// StopCrashLoop: with heal on, gnoland kept exiting beyond the restart
 	// budget.
 	StopCrashLoop = "crash-loop"

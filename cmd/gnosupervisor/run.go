@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -44,6 +45,8 @@ type runCfg struct {
 	webhookFile  string
 	pollInterval time.Duration
 	haltConfirm  time.Duration
+	switchAfter  string
+	switchWait   time.Duration
 
 	heal            bool
 	role            string
@@ -97,6 +100,10 @@ func (c *runCfg) RegisterFlags(fs *flag.FlagSet) {
 	fs.Int64Var(&c.continueAt, "continue-after-halt", 0, "go on, on the same release, after a stop at this height that the ledger does not record as a halt (a pause)")
 	fs.StringVar(&c.policy, "release-policy", "", "JSON file of the release policy for a live halt (signing identity, trusted root); default: gnolang's release workflow on the public-good Sigstore")
 	fs.BoolVar(&c.prepareOnly, "prepare-only", false, "at a live halt, prepare and verify the release but do not switch: stop the node and wait for gnosupervisor switch")
+	fs.StringVar(&c.switchAfter, "switch-after", "",
+		"validator only: comma-separated RPC URLs of its sentries; at a live halt it starts the new release once all of them run it and hold the halt height")
+	fs.DurationVar(&c.switchWait, "switch-wait", 10*time.Minute,
+		"with --switch-after: how long the validator waits for its sentries at a live halt before it switches all the same (0: no limit)")
 	fs.StringVar(&c.approved, "approved-releases", "", "file of the releases a live halt may switch to, one vX.Y.Z@sha256:<digest> per line, read again at every check; a release it does not list is not pulled nor run (default: every release the policy accepts)")
 	fs.StringVar(&c.webhookFile, "webhook-url-file", "", "file holding the alert webhook URL, which often carries a token: one line, mode 600, owned by the supervisor's user; gnoland, which runs as that user, can read it (the other form is "+alert.EnvWebhookURL+", which gnoland cannot read); not both")
 	fs.DurationVar(&c.pollInterval, "poll-interval", 5*time.Second, "how often the running node's height and the chain's halt params are read")
@@ -262,6 +269,10 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		return errors.New("--stuck-after must be at least 1m")
 	}
 	window, followers, err := c.checkPatchFlags()
+	if err != nil {
+		return err
+	}
+	switchAfter, err := c.checkSwitchFlags()
 	if err != nil {
 		return err
 	}
@@ -459,6 +470,10 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		log.Warn("patch flags given without --auto-patch do nothing: no patch is fetched nor applied", "flags", strings.Join(ignored, " "))
 	}
 
+	if c.prepareOnly && len(switchAfter) > 0 {
+		log.Warn("--switch-after does nothing with --prepare-only: the operator's gnosupervisor switch is the go-ahead")
+	}
+
 	return supervisor.Run(ctx, supervisor.Config{
 		Plan:        plan,
 		Node:        node,
@@ -472,13 +487,22 @@ func execRun(ctx context.Context, c *runCfg, extra []string, io commands.IO) err
 		BackoffMin:  2 * time.Second,
 		BackoffMax:  time.Minute,
 
-		Live:             live,
-		HaltParams:       node.HaltParams(),
-		NodeVersion:      node.NodeVersion(),
-		Releases:         src,
-		PrepareOnly:      c.prepareOnly,
-		Approvals:        approvals,
-		CheckConfig:      func() error { _, err := supervisor.OpenNode(dataDir); return err },
+		Live:        live,
+		HaltParams:  node.HaltParams(),
+		NodeVersion: node.NodeVersion(),
+		Releases:    src,
+		PrepareOnly: c.prepareOnly,
+		Approvals:   approvals,
+		CheckConfig: func() error { _, err := supervisor.OpenNode(dataDir); return err },
+		Signer: func() (supervisor.SignerInfo, error) {
+			n, err := supervisor.OpenNode(dataDir)
+			if err != nil {
+				return supervisor.SignerInfo{}, err
+			}
+			return n.Signer(), nil
+		},
+		SwitchAfter:      switchAfter,
+		SwitchWait:       c.switchWait,
 		HaltConfirmAfter: c.haltConfirm,
 		SwitchWaitAlert:  15 * time.Minute,
 
@@ -547,6 +571,48 @@ func (c *runCfg) checkPatchFlags() (supervisor.PatchWindow, []string, error) {
 	}
 	return window, followers, nil
 }
+
+// checkSwitchFlags checks --switch-after and --switch-wait, and returns the
+// URLs --switch-after gives.
+func (c *runCfg) checkSwitchFlags() ([]string, error) {
+	switch {
+	case c.switchAfter != "" && c.role != supervisor.RoleValidator:
+		return nil, errors.New("--switch-after: only a validator waits for its sentries (--role validator)")
+	case c.switchWait < 0:
+		return nil, errors.New("--switch-wait must be 0 or more")
+	}
+	return rpcURLs("--switch-after", c.switchAfter)
+}
+
+// rpcURLs parses a comma-separated list of RPC URLs, http or https (a
+// sentry's RPC is often on a private network). A URL with credentials, a
+// query or a fragment is refused (/status is appended to the path); alerts
+// quote the scheme and host only.
+func rpcURLs(flagName, list string) ([]string, error) {
+	if list == "" {
+		return nil, nil
+	}
+	var out []string
+	for _, raw := range strings.Split(list, ",") {
+		raw = strings.TrimSpace(raw)
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil ||
+			u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return nil, fmt.Errorf("%s %q: want an http:// or https:// RPC URL, with no credentials, query or fragment", flagName, raw)
+		}
+		if slices.Contains(out, u.String()) {
+			continue
+		}
+		out = append(out, u.String())
+	}
+	if len(out) > maxRPCURLs {
+		return nil, fmt.Errorf("%s: %d URLs, at most %d", flagName, len(out), maxRPCURLs)
+	}
+	return out, nil
+}
+
+// maxRPCURLs bounds --switch-after: each URL is read at every poll.
+const maxRPCURLs = 16
 
 // ignoredPatchFlags names the patch flags set away from their default while
 // --auto-patch is off: a validator given --patch-after alone would

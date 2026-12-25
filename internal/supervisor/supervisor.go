@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -95,6 +96,18 @@ type Config struct {
 	Approvals *Approvals
 	// CheckConfig checks the node's config again right before a switch.
 	CheckConfig func() error
+	// Signer reads the node's signer settings (nil: not read). A validator
+	// that switches by itself is refused a new release when they are unsafe
+	// (checkSigner), and a stale tmkms socket is removed before each start.
+	Signer func() (SignerInfo, error)
+	// SwitchAfter are the RPC URLs of the nodes a validator waits for at a
+	// live halt (--switch-after): it starts the new release once each runs
+	// a release that meets the floor and holds the halt height, or after
+	// SwitchWait (0: no limit).
+	SwitchAfter []string
+	SwitchWait  time.Duration
+	// switchClient reads the /status of the SwitchAfter nodes (tests).
+	switchClient *http.Client
 	// HaltConfirmAfter is how long a node must sit at a scheduled halt
 	// height before the halt is confirmed.
 	HaltConfirmAfter time.Duration
@@ -357,6 +370,9 @@ func Run(ctx context.Context, c Config) error {
 
 		if h, _ := ReadHold(c.DataDir); h != nil {
 			continue // set while the release was prepared: waitHold
+		}
+		if err := l.beforeStart(leg, height); err != nil {
+			return err
 		}
 		c.Log.Info("starting gnoland", "version", leg.Version, "next_block", height+1,
 			"range_from", leg.Range.From, "range_to", leg.Range.To, "digest", art.Digest)
@@ -855,6 +871,21 @@ wait:
 	case p := <-l.patchApply:
 		if !l.patchFor(leg) {
 			c.Log.Info("auto-patch: a stale patch ledger; ignored", "version", leg.Version)
+			goto wait
+		}
+		// A patch is a new release: one its signer settings refuse is
+		// not applied, and the running release goes on (it is not
+		// stopped for a start that would be refused). In prepare-only
+		// mode too: no operator starts a patch.
+		if reason, detail, rerr := l.signerRefusal(); rerr != nil || reason != "" {
+			if !l.patchSignerWarned {
+				l.patchSignerWarned = true
+				if rerr != nil {
+					detail = rerr.Error()
+				}
+				c.alert("patch-signer-refused", "version", leg.Version, "refusal", reason, "detail", detail,
+					"note", "the patch is not applied; the running release goes on")
+			}
 			goto wait
 		}
 		c.Log.Info("auto-patch: stopping gnoland for the patch", "version", leg.Version)

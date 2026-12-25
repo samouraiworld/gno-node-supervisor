@@ -55,6 +55,10 @@ type live struct {
 	// restartedAt is the halt the running release was restarted past (its
 	// floor met already), under mu: it is not scheduled again.
 	restartedAt int64
+	// signerWarned: a refusal of the next new release was alerted;
+	// patchSignerWarned: a patch it refuses was.
+	signerWarned      bool
+	patchSignerWarned bool
 
 	// down tracks whether gnoland runs (validator-down, metrics).
 	down *downtime
@@ -652,6 +656,7 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 		return fmt.Errorf("the chain halted at %d for %s, and no release source is configured", p.Height, p.Floor)
 	}
 	waiting := false
+	waitedFor := "" // the release the sentries were waited for: height, floor, version
 	for {
 		// A release an earlier run marked ready is checked again before the
 		// switch is recorded (a supervisor started at the halt has not checked
@@ -718,6 +723,30 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 			}
 		}
 
+		// A validator waits for its sentries once the release is ready, so
+		// that it does not start the new release before them; the approval
+		// below is read after the wait.
+		// The checks the switch needs come first: a switch they refuse is
+		// refused now, not after the wait.
+		if key := fmt.Sprintf("%d %s %s", p.Height, p.Floor, p.Version); waitedFor != key && !c.PrepareOnly {
+			if err := l.switchChecks(leg, *p); err != nil {
+				return err
+			}
+			if err := l.waitSwitchAfter(ctx, *p); err != nil {
+				return err
+			}
+			if p = l.pending(); p == nil {
+				return errContinue // the halt was dropped meanwhile; resolve again
+			}
+			if fmt.Sprintf("%d %s %s", p.Height, p.Floor, p.Version) != key {
+				continue // the halt changed during the wait: wait for it
+			}
+			waitedFor = key
+			if !p.Ready || p.Digest == "" {
+				continue
+			}
+		}
+
 		// The approval is read again right before the switch is decided:
 		// one withdrawn while the release was prepared, or while a
 		// background preparation was waited for, stops the switch.
@@ -766,15 +795,8 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 		return l.stoppedError()
 	}
 
-	// Startup gates, as gnoland checks them (checkNodeStartupParams): the
-	// new release meets the floor and the node has committed the halt.
-	if !meetsFloor(p.Version, p.Floor) {
-		return fmt.Errorf("release %s does not meet the floor %s", p.Version, p.Floor)
-	}
-	if c.CheckConfig != nil {
-		if err := c.CheckConfig(); err != nil {
-			return err
-		}
+	if err := l.switchChecks(leg, *p); err != nil {
+		return err
 	}
 	if p.Digest == "" {
 		return fmt.Errorf("release %s for the halt at %d has no digest; stopping", p.Version, p.Height)
@@ -785,6 +807,27 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 	}
 	c.alert("switching", "halt_height", sw.Height, "from", sw.From, "to", sw.Version, "digest", sw.Digest)
 	return nil
+}
+
+// switchChecks are the checks of a switch to the release of p from leg:
+// no downgrade; the startup gates, as gnoland checks them
+// (checkNodeStartupParams): the new release meets the floor and the node
+// has committed the halt; the node's config; its signer settings.
+func (l *live) switchChecks(leg Leg, p Pending) error {
+	c := l.c
+	if !versionAbove(p.Version, leg.Version) {
+		return fmt.Errorf("release %s for the halt at %d is not above the running release %s (no downgrade); stopping",
+			p.Version, p.Height, leg.Version)
+	}
+	if !meetsFloor(p.Version, p.Floor) {
+		return fmt.Errorf("release %s does not meet the floor %s", p.Version, p.Floor)
+	}
+	if c.CheckConfig != nil {
+		if err := c.CheckConfig(); err != nil {
+			return err
+		}
+	}
+	return l.checkSigner(p.Height)
 }
 
 var errContinue = errors.New("continue")

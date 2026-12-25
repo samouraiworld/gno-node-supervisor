@@ -366,3 +366,26 @@ func TestStatusShowsThePatch(t *testing.T) {
 	require.NoError(t, newStatusCmd(tio).ParseAndRun(context.Background(), []string{"--data-dir", dir}))
 	assert.NotContains(t, out.String(), `"patch"`)
 }
+
+// resume after a switch refused for a lost external signer forgets that the
+// node ran with one; after a refused key file it does not.
+func TestResumeSwitchRefused(t *testing.T) {
+	for _, tc := range []struct {
+		reason   string
+		external bool
+	}{
+		{supervisor.StopSwitchRefusedSigner, false},
+		{supervisor.StopSwitchRefusedKeyFile, true},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			dir := t.TempDir()
+			st := &supervisor.State{ExternalSigner: true, Stopped: &supervisor.Stop{Reason: tc.reason, Height: 75}}
+			require.NoError(t, st.Save(dir))
+			require.NoError(t, newResumeCmd(commands.NewTestIO()).ParseAndRun(context.Background(), []string{"--data-dir", dir}))
+			got, err := supervisor.LoadState(dir)
+			require.NoError(t, err)
+			assert.Nil(t, got.Stopped)
+			assert.Equal(t, tc.external, got.ExternalSigner)
+		})
+	}
+}
