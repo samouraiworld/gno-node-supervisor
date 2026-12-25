@@ -33,7 +33,7 @@ func isDiscord(u *url.URL) bool {
 	if p := u.Port(); p != "" && p != "443" {
 		return false
 	}
-	host := strings.ToLower(u.Hostname())
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 	for _, client := range []string{"ptb.", "canary."} { // Discord's test clients
 		host = strings.TrimPrefix(host, client)
 	}

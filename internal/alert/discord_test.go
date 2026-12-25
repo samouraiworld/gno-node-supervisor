@@ -189,6 +189,7 @@ func TestGenericBodyUnchanged(t *testing.T) {
 	for _, u := range []string{
 		discordURL,
 		"https://discordapp.com/api/webhooks/1/token",
+		"https://discord.com./api/webhooks/1/token",
 		"https://ptb.discord.com/api/webhooks/1/token",
 		"https://Canary.Discord.com:443/api/v10/webhooks/1/token/",
 	} {
