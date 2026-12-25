@@ -81,7 +81,9 @@ func newSecrets(u *url.URL) secrets {
 }
 
 // clean is text on one short line, without the webhook's URL nor any piece
-// of its token.
+// of its token of secretWindow characters or more. It is meant for a server
+// that quotes the request, not for one set on leaking a token it was given:
+// that one can always write it in a form not known here.
 func (s secrets) clean(text string) string {
 	// First: a token split by an escape or a control character is not whole.
 	text = oneLine(unescapeJSON(text))

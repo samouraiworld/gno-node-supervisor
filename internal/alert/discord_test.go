@@ -110,7 +110,8 @@ func TestDiscordAcceptsTheAlert(t *testing.T) {
 	wh.Close(10 * time.Second)
 
 	require.Len(t, d.messages, 1, "refused: %s", logs)
-	assert.Empty(t, logs.String())
+	assert.NotContains(t, logs.String(), "not delivered")
+	assert.Contains(t, logs.String(), "format=discord")
 }
 
 func TestDiscordMessage(t *testing.T) {
@@ -126,7 +127,7 @@ func TestDiscordMessage(t *testing.T) {
 	assert.Equal(t, []string{}, d.messages[0].AllowedMentions.Parse, "an empty list, not null: nobody is mentioned")
 
 	r := d.requests[0]
-	assert.Equal(t, "/api/webhooks/"+discordID+"/"+discordToken, r.URL.Path)
+	assert.Equal(t, "/api/v10/webhooks/"+discordID+"/"+discordToken, r.URL.Path)
 	assert.Equal(t, url.Values{"thread_id": {"42"}, "wait": {"true"}}, r.URL.Query())
 	assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
 	assert.Regexp(t, `^DiscordBot \(https://\S+, \S+\)$`, r.Header.Get("User-Agent"))
@@ -191,8 +192,10 @@ func TestGenericBodyUnchanged(t *testing.T) {
 		"https://ptb.discord.com/api/webhooks/1/token",
 		"https://Canary.Discord.com:443/api/v10/webhooks/1/token/",
 	} {
-		wh, _ := webhookTo(t, u, &fakeDiscord{})
-		assert.True(t, wh.discord, u)
+		d := &fakeDiscord{}
+		wh, _ := webhookTo(t, u, d)
+		require.NoError(t, wh.Deliver(t.Context(), healEvent), u)
+		assert.Regexp(t, `^/api/v10/webhooks/[0-9]+/[^/]+$`, d.requests[0].URL.Path)
 	}
 }
 
@@ -207,7 +210,7 @@ func TestRefusalReason(t *testing.T) {
 	wh.Close(10 * time.Second)
 	assert.Contains(t, logs.String(), `status 404: { \"message\": \"Unknown Webhook\", \"code\": 10015[31m} more`)
 	assert.Contains(t, logs.String(), "(truncated)")
-	assert.Less(t, logs.Len(), 600)
+	assert.Less(t, logs.Len(), 700)
 }
 
 // The answer, or an error net/http builds from it, may quote the URL.
@@ -309,14 +312,6 @@ func TestRateLimitIsRespected(t *testing.T) {
 	require.Len(t, l.at, 2)
 	assert.GreaterOrEqual(t, l.at[1].Sub(l.at[0]), 300*time.Millisecond)
 	assert.Less(t, l.at[1].Sub(l.at[0]), retryPause, "the pause asked for, not the default one")
-
-	// Too long a pause: given up at once, not retried early.
-	l = &limited{header: "3600"}
-	wh, _ = webhookTo(t, discordURL, l)
-	start := time.Now()
-	require.ErrorContains(t, wh.Deliver(t.Context(), healEvent), "status 429")
-	assert.Len(t, l.at, 1)
-	assert.Less(t, time.Since(start), time.Second)
 }
 
 // The pause holds for the alerts queued behind too.
@@ -324,7 +319,7 @@ func TestRateLimitHoldsForTheQueue(t *testing.T) {
 	for name, tc := range map[string]struct {
 		header string
 		calls  int
-	}{"too long, not sent": {"300", 1}, "waited for": {"1", 5}} {
+	}{"longer than Close waits": {"300", 1}, "waited for": {"1", 5}} {
 		t.Run(name, func(t *testing.T) {
 			l := &limited{header: tc.header}
 			wh, logs := webhookTo(t, discordURL, l)
@@ -362,7 +357,7 @@ func TestRetryAfter(t *testing.T) {
 		{429, "2", "", 2 * time.Second},
 		{429, "65", `{"retry_after": 64.57}`, 65 * time.Second},
 		{429, "1", `{"retry_after": 1.5}`, 1500 * time.Millisecond},
-		{429, "1e300", "", maxRateLimit},
+		{429, "1e300", "", maxRetryAfter},
 		{429, "NaN", "", 0},
 		{429, "-5", "", 0},
 		{429, "soon", "not json", 0},
@@ -370,10 +365,12 @@ func TestRetryAfter(t *testing.T) {
 		{400, "5", "", 0},
 	} {
 		resp := &http.Response{StatusCode: tc.code, Header: http.Header{"Retry-After": {tc.header}}}
-		assert.Equal(t, tc.want, retryAfter(resp, []byte(tc.body)), "%+v", tc)
+		assert.Equal(t, tc.want, retryAfter(resp, []byte(tc.body), true), "%+v", tc)
 	}
+	generic := &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"1"}}}
+	assert.Equal(t, time.Second, retryAfter(generic, []byte(`{"retry_after": 1200}`), false), "the body's field is Discord's")
 	resp := &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {time.Now().Add(40 * time.Second).UTC().Format(http.TimeFormat)}}}
-	assert.InDelta(t, 40, retryAfter(resp, nil).Seconds(), 5, "a date")
+	assert.InDelta(t, 40, retryAfter(resp, nil, true).Seconds(), 5, "a date")
 }
 
 // A pause that ends after Close's timeout is cut short; one that ends

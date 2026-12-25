@@ -71,11 +71,8 @@ const (
 	// another one (429).
 	retryPause = 2 * time.Second
 	// maxRetryAfter is the longest pause a 429 gets. It holds back only the
-	// alerts queued behind: Send does not wait, and Close cuts it short.
-	maxRetryAfter = time.Minute
-	// maxRateLimit bounds how long the webhook's word is taken for. Alerts
-	// due more than maxRetryAfter before its end are not sent.
-	maxRateLimit = time.Hour
+	// alerts, which stay queued: Send does not wait, and Close cuts it short.
+	maxRetryAfter = time.Hour
 )
 
 // NewWebhook validates rawURL (http or https, with a host) and returns a
@@ -102,9 +99,12 @@ func NewWebhook(rawURL string, log *slog.Logger) (*Webhook, error) {
 		queue:   make(chan Event, queueSize),
 		closing: make(chan struct{}),
 	}
+	format := "json"
 	if w.discord {
+		format = "discord"
 		w.url = discordPostURL(u)
 	}
+	log.Info("alert webhook", "format", format)
 	return w, nil
 }
 
@@ -206,12 +206,9 @@ func (w *Webhook) encode(e Event) ([]byte, error) {
 	return json.Marshal(e)
 }
 
-// pause waits for d, and reports whether it did: not when d is above
-// maxRetryAfter, nor when ctx ends, or Close gives up, before then.
+// pause waits for d, and reports whether it did: not when ctx ends, or
+// Close gives up, before then.
 func (w *Webhook) pause(ctx context.Context, d time.Duration) bool {
-	if d > maxRetryAfter {
-		return false
-	}
 	until := time.Now().Add(d)
 	if end, ok := ctx.Deadline(); ok && end.Before(until) {
 		return false
@@ -277,23 +274,25 @@ func (w *Webhook) postOnce(ctx context.Context, body []byte) error {
 		return &statusError{
 			code:       resp.StatusCode,
 			reason:     w.secrets.clean(string(answer)),
-			retryAfter: retryAfter(resp, answer),
+			retryAfter: retryAfter(resp, answer, w.discord),
 		}
 	}
 	return nil
 }
 
-// retryAfter is the pause a 429 asks for, at most maxRateLimit: the longer
+// retryAfter is the pause a 429 asks for, at most maxRetryAfter: the longer
 // of the Retry-After header (seconds, or a date) and, on Discord, the body's
 // retry_after. 0 is no usable pause.
-func retryAfter(resp *http.Response, answer []byte) time.Duration {
+func retryAfter(resp *http.Response, answer []byte, discord bool) time.Duration {
 	if resp.StatusCode != http.StatusTooManyRequests {
 		return 0
 	}
 	var b struct {
 		RetryAfter float64 `json:"retry_after"`
 	}
-	_ = json.Unmarshal(answer, &b)
+	if discord {
+		_ = json.Unmarshal(answer, &b)
+	}
 	secs := b.RetryAfter
 	header := resp.Header.Get("Retry-After")
 	if h, err := strconv.ParseFloat(header, 64); err == nil && h > secs {
@@ -302,8 +301,8 @@ func retryAfter(resp *http.Response, answer []byte) time.Duration {
 		secs = max(secs, time.Until(at).Seconds())
 	}
 	switch {
-	case secs > maxRateLimit.Seconds():
-		return maxRateLimit
+	case secs > maxRetryAfter.Seconds():
+		return maxRetryAfter
 	case secs > 0:
 		return time.Duration(secs * float64(time.Second))
 	}

@@ -40,14 +40,15 @@ func isDiscord(u *url.URL) bool {
 	return (host == "discord.com" || host == "discordapp.com") && discordPath.MatchString(u.EscapedPath())
 }
 
-// discordPostURL is u with wait=true: without it, Discord reports no error
-// for a message it did not save. Other parameters (thread_id) are kept.
+// discordPostURL is u on the API's version 10, with wait=true. Discord does
+// not say which version a URL without one gets, and those before 8 give a
+// 429's pause in milliseconds. Without wait, Discord reports no error for a
+// message it did not save. Other parameters (thread_id) are kept.
 func discordPostURL(u *url.URL) string {
+	m := discordPath.FindStringSubmatch(u.EscapedPath())
 	q := u.Query()
 	q.Set("wait", "true")
-	c := *u
-	c.RawQuery = q.Encode()
-	return c.String()
+	return u.Scheme + "://" + u.Host + "/api/v10/webhooks/" + m[1] + "/" + m[2] + "?" + q.Encode()
 }
 
 // discordUserAgent is the User-Agent form Discord asks of its API's
