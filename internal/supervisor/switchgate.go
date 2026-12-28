@@ -134,8 +134,20 @@ func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 			return err
 		}
 	}
-	var lastAlert time.Time
+	var lastAlert, lifted time.Time
 	for {
+		// A hold lifted since, which this supervisor may not have seen,
+		// restarts the wait. Each counts once, from now at the latest: a
+		// clock set back does not stretch the wait.
+		if at := holdLiftedAt(c.DataDir); !at.Equal(lifted) {
+			lifted = at
+			if now := time.Now(); at.After(now) {
+				at = now
+			}
+			if at.After(start) {
+				start = at
+			}
+		}
 		// The nodes are read at once, each read bounded by what is left of
 		// SwitchWait, so that unreachable nodes do not stretch the wait.
 		rctx, cancel := ctx, context.CancelFunc(func() {})
@@ -162,6 +174,9 @@ func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 		// decide a switch under a hold.
 		if h, _ := ReadHold(c.DataDir); h != nil {
 			return errHeld
+		}
+		if !holdLiftedAt(c.DataDir).Equal(lifted) {
+			continue // held and lifted during the read
 		}
 		if len(waiting) == 0 {
 			if !lastAlert.IsZero() {

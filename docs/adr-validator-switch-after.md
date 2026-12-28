@@ -44,8 +44,11 @@ A sentry whose only peer is its stopped validator would block the validator fore
    the run loop holds the node as it does anywhere else (added 2026-12-28; before, a hold was
    confirmed only once the wait was over). The other waits of `crossHalt`, for the release and its
    approval, end the same way. The hold clears `WaitSince`, so the time on hold does not count and
-   a full wait starts once it is lifted. `gnosupervisor unhold` clears it when no supervisor runs:
-   a hold set and lifted meanwhile is seen by none. The rest of the wait could have been kept
+   a full wait starts once it is lifted. A supervisor may not see a hold: set and lifted while none
+   runs, lifted as one starts, or shorter than a poll. `gnosupervisor unhold` therefore records
+   when it lifts one, as the modification time of `gnosupervisor.unhold`, and no wait counts from
+   before it. It is a file, as the hold is: `unhold` works beside a supervisor, which alone
+   writes the state file. The rest of the wait could have been kept
    instead; a full one needs no new field in the state file, and what the sentries did before a
    hold of any length says little after it. A hold set once `Switching` is recorded still stops
    the start, and the wait is not done again after it.

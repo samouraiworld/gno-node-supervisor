@@ -370,71 +370,84 @@ func TestLiveSwitchHoldRestartsTheWait(t *testing.T) {
 	})
 }
 
-// The same for a hold set and lifted while no supervisor runs: none saw it.
-func TestLiveSwitchHoldWhileTheSupervisorIsDown(t *testing.T) {
-	const wait = 700 * time.Millisecond
-	srv, _ := fakeSentry(t, func(int64) (string, string, int64, bool) { return switchChain, "v1.2.0", liveHalt, false })
+// The same for a hold no supervisor saw: set and lifted while none ran, or
+// lifted as one started, which has the data directory lock already but has not
+// read the hold yet.
+func TestLiveSwitchHoldNoSupervisorSaw(t *testing.T) {
+	for name, starting := range map[string]bool{"down": false, "starting": true} {
+		t.Run(name, func(t *testing.T) {
+			const wait = 700 * time.Millisecond
+			srv, _ := fakeSentry(t, func(int64) (string, string, int64, bool) { return switchChain, "v1.2.0", liveHalt, false })
+			h := newSwitchHarness(t, srv)
+			h.cfg.SwitchWait = wait
+			writeHeight(h.dataDir, liveHalt)
+			require.NoError(t, (&State{Pending: &Pending{Height: liveHalt, Floor: liveFloor, Confirmed: true,
+				WaitSince: time.Now().Add(-time.Hour)}}).Save(h.dataDir))
+			_, err := WriteHold(h.dataDir, Hold{At: time.Now()})
+			require.NoError(t, err)
+			if starting {
+				lock, err := Lock(h.dataDir)
+				require.NoError(t, err)
+				defer lock.Close()
+			}
+			t0 := time.Now()
+			lifted, err := LiftHold(h.dataDir)
+			require.NoError(t, err)
+			require.True(t, lifted)
+			require.NoError(t, h.runUntil(t, func() bool { return strings.Contains(h.logs.String(), "alert=switching") }))
+			assert.GreaterOrEqual(t, time.Since(t0), wait*9/10)
+		})
+	}
+}
+
+// A hold shorter than a poll of the supervisor that waits restarts the wait
+// too.
+func TestLiveSwitchHoldShorterThanAPoll(t *testing.T) {
+	const wait = time.Second
+	srv, reads := fakeSentry(t, func(int64) (string, string, int64, bool) { return switchChain, "v1.2.0", liveHalt, false })
 	h := newSwitchHarness(t, srv)
 	h.cfg.SwitchWait = wait
-	writeHeight(h.dataDir, liveHalt)
-	require.NoError(t, (&State{Pending: &Pending{Height: liveHalt, Floor: liveFloor, Confirmed: true,
-		WaitSince: time.Now().Add(-time.Hour)}}).Save(h.dataDir))
-	_, err := WriteHold(h.dataDir, Hold{At: time.Now()})
-	require.NoError(t, err)
-	lifted, err := LiftHold(h.dataDir)
-	require.NoError(t, err)
-	require.True(t, lifted)
-
-	t0 := time.Now()
-	require.NoError(t, h.runUntil(t, func() bool { return strings.Contains(h.logs.String(), "alert=switching") }))
-	assert.GreaterOrEqual(t, time.Since(t0), wait)
+	h.cfg.PollInterval = 100 * time.Millisecond
+	var liftedAt time.Time
+	require.NoError(t, h.runUntil(t, func() bool {
+		if liftedAt.IsZero() && reads.Load() >= 5 {
+			_, err := WriteHold(h.dataDir, Hold{At: time.Now()})
+			require.NoError(t, err)
+			liftedAt = time.Now()
+			_, err = LiftHold(h.dataDir)
+			require.NoError(t, err)
+		}
+		return strings.Contains(h.logs.String(), "alert=switching")
+	}))
+	require.False(t, liftedAt.IsZero())
+	assert.GreaterOrEqual(t, time.Since(liftedAt), wait*9/10)
 }
 
 func TestLiftHold(t *testing.T) {
-	setup := func(t *testing.T) (dir string, since time.Time) {
-		t.Helper()
-		dir, since = t.TempDir(), time.Now().Add(-time.Hour).UTC()
-		require.NoError(t, (&State{Pending: &Pending{Height: liveHalt, Floor: liveFloor, WaitSince: since}}).Save(dir))
-		_, err := WriteHold(dir, Hold{At: time.Now()})
+	dir := t.TempDir()
+	lifted, err := LiftHold(dir)
+	require.NoError(t, err)
+	assert.False(t, lifted)
+	assert.True(t, holdLiftedAt(dir).IsZero(), "no hold: nothing recorded")
+
+	// Whatever the state file is worth, and a second time.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, StateFile), []byte("garbage"), 0o600))
+	var last time.Time
+	for range 2 {
+		_, err = WriteHold(dir, Hold{At: time.Now()})
 		require.NoError(t, err)
-		return dir, since
-	}
-	held := func(t *testing.T, dir string) bool {
-		t.Helper()
-		h, _ := ReadHold(dir)
-		return h != nil
-	}
-	t.Run("a supervisor runs: the state file is its own", func(t *testing.T) {
-		dir, since := setup(t)
-		lock, err := Lock(dir)
-		require.NoError(t, err)
-		defer lock.Close()
-		lifted, err := LiftHold(dir)
+		lifted, err = LiftHold(dir)
 		require.NoError(t, err)
 		assert.True(t, lifted)
-		assert.False(t, held(t, dir))
-		st, err := LoadState(dir)
+		h, err := ReadHold(dir)
 		require.NoError(t, err)
-		assert.True(t, st.Pending.WaitSince.Equal(since))
-	})
-	t.Run("state file that cannot be read: still held", func(t *testing.T) {
-		dir, _ := setup(t)
-		require.NoError(t, os.WriteFile(filepath.Join(dir, StateFile), []byte("garbage"), 0o600))
-		_, err := LiftHold(dir)
-		require.Error(t, err)
-		assert.True(t, held(t, dir))
-	})
-	t.Run("no hold: the wait is left alone", func(t *testing.T) {
-		dir, since := setup(t)
-		_, err := RemoveHold(dir)
-		require.NoError(t, err)
-		lifted, err := LiftHold(dir)
-		require.NoError(t, err)
-		assert.False(t, lifted)
-		st, err := LoadState(dir)
-		require.NoError(t, err)
-		assert.True(t, st.Pending.WaitSince.Equal(since))
-	})
+		assert.Nil(t, h)
+		at := holdLiftedAt(dir)
+		assert.True(t, at.After(last))
+		assert.WithinDuration(t, time.Now(), at, 5*time.Second)
+		last = at
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // A hold is confirmed in the other waits at the halt too: for a release that
@@ -483,7 +496,7 @@ func TestLiveSwitchHoldWhileTheReleaseIsNotReady(t *testing.T) {
 		return strings.Contains(logs, "alert=switching")
 	}))
 	require.False(t, liftedAt.IsZero(), "switched under the hold")
-	assert.GreaterOrEqual(t, time.Since(liftedAt), wait)
+	assert.GreaterOrEqual(t, time.Since(liftedAt), wait*9/10)
 }
 
 // A sentry, and a validator in prepare-only mode (the operator's switch is

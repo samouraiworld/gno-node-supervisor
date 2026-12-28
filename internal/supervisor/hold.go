@@ -111,44 +111,55 @@ func RemoveHold(dataDir string) (bool, error) {
 	return true, syncDir(dataDir)
 }
 
-// LiftHold is RemoveHold for the operator (gnosupervisor unhold). A hold may
-// have been set and lifted while no supervisor ran, so that none saw it: a
-// wait for the nodes of --switch-after recorded in the state file starts
-// over here then, so that the time on hold does not count in it. A running
-// supervisor, which has the data directory lock, does it itself. The hold
-// stays if the state file cannot be read or written.
+// UnholdFile, in the data directory, is written when the operator lifts a
+// hold: its modification time is when. A wait for the nodes of
+// --switch-after counts from then at the earliest, so that the time on hold
+// does not count, also for a hold no supervisor saw (set and lifted while
+// none ran, as one started, or between two polls).
+const UnholdFile = "gnosupervisor.unhold"
+
+// LiftHold is RemoveHold for the operator (gnosupervisor unhold): it records
+// the time in UnholdFile first. The hold stays if it cannot.
 func LiftHold(dataDir string) (bool, error) {
 	if h, _ := ReadHold(dataDir); h == nil {
 		return false, nil
 	}
-	if err := forgetSwitchWait(dataDir); err != nil {
-		return false, fmt.Errorf("the hold stays: the wait for the nodes of --switch-after cannot be reset: %w", err)
+	if err := writeUnhold(dataDir); err != nil {
+		return false, fmt.Errorf("the hold stays: the time it is lifted cannot be recorded: %w", err)
 	}
 	return RemoveHold(dataDir)
 }
 
-// forgetSwitchWait clears the wait the state file records, unless a
-// supervisor runs.
-func forgetSwitchWait(dataDir string) error {
-	waits := func(st *State) bool { return st.Pending != nil && !st.Pending.WaitSince.IsZero() }
-	// Most often there is none, and the lock is not taken.
-	if st, err := LoadState(dataDir); err != nil || !waits(st) {
+func writeUnhold(dataDir string) error {
+	f, err := os.CreateTemp(dataDir, "."+UnholdFile+"-*")
+	if err != nil {
 		return err
 	}
-	lock, err := Lock(dataDir)
-	if errors.Is(err, ErrLocked) {
-		return nil
+	defer os.Remove(f.Name()) // gone once renamed
+	_, err = fmt.Fprintln(f, time.Now().UTC().Format(time.RFC3339))
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
 	}
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
-	st, err := LoadState(dataDir)
-	if err != nil || !waits(st) {
+	if err := os.Rename(f.Name(), filepath.Join(dataDir, UnholdFile)); err != nil {
 		return err
 	}
-	st.Pending.WaitSince = time.Time{}
-	return st.Save(dataDir)
+	return syncDir(dataDir)
+}
+
+// holdLiftedAt is when the operator last lifted a hold, zero if never. It
+// reads no content: another user may have run unhold.
+func holdLiftedAt(dataDir string) time.Time {
+	fi, err := os.Lstat(filepath.Join(dataDir, UnholdFile))
+	if err != nil {
+		return time.Time{}
+	}
+	return fi.ModTime()
 }
 
 func (c Config) holdPoll() time.Duration {
@@ -193,9 +204,10 @@ func (c Config) waitHold(ctx context.Context, l *live) bool {
 	if h == nil {
 		return false
 	}
-	// Now, for a supervisor stopped under the hold: the time on hold must
-	// not count. A failure is tried again before the node starts.
-	waitErr := l.restartSwitchWait()
+	if err := l.restartSwitchWait(); err != nil {
+		// The time the hold is lifted counts too (UnholdFile).
+		c.Log.Error("could not reset the wait for the nodes of --switch-after", "err", err)
+	}
 	c.Metrics.State(metrics.StateHeld)
 	defer c.reportState(l, false)
 	// Raised again every AlertRepeat: validator-down is not, meanwhile.
@@ -213,14 +225,7 @@ func (c Config) waitHold(ctx context.Context, l *live) bool {
 			return true
 		case <-t.C:
 		}
-		cur, rerr := ReadHold(c.DataDir)
-		if cur == nil && waitErr != nil {
-			if waitErr = l.restartSwitchWait(); waitErr != nil {
-				c.Log.Error("operator hold lifted, but the state file cannot be written; gnoland stays stopped", "err", waitErr)
-				continue
-			}
-		}
-		if h, err = cur, rerr; h == nil {
+		if h, err = ReadHold(c.DataDir); h == nil {
 			c.Log.Info("operator hold lifted; starting gnoland again")
 			// The downtime counts from now: not the hold's.
 			l.down.restart()
