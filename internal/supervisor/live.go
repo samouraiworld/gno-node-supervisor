@@ -69,6 +69,9 @@ type live struct {
 	// running is the leg the child runs, under mu; unset (no Version)
 	// while none runs. The patch watcher compares candidates with it.
 	running Leg
+	// startedFrom is the committed height the last start of gnoland went
+	// from, under mu (runs).
+	startedFrom int64
 	// patchApply carries, from the patch watcher to the run loop, the
 	// accepted ledger whose patch may restart the node now.
 	patchApply chan *upgrades.Ledger
@@ -628,7 +631,8 @@ func contains(s []string, v string) bool {
 // crossHalt handles a node stopped at or past the pending halt, before the
 // next start. It returns nil once the state holds the switch to make (the
 // next leg runs it), errContinue when the halt is a confirmed pause, or why
-// the node must stay stopped.
+// the node must stay stopped. Once ctx ends it returns its cause: errHeld
+// under the operator's hold (untilHold).
 func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 	p := l.pending()
 	c := l.c
@@ -666,7 +670,7 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 		if p.Ready && p.Digest != "" && (!l.wasChecked(*p) || c.Approvals != nil) {
 			if err := l.recheckOnce(ctx, *p); err != nil {
 				if ctx.Err() != nil {
-					return ctx.Err()
+					return context.Cause(ctx)
 				}
 				failed := p.Digest
 				if p = l.pending(); p == nil {
@@ -697,7 +701,7 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 				// A background preparation runs: wait for it rather than race it.
 				select {
 				case <-ctx.Done():
-					return ctx.Err()
+					return context.Cause(ctx)
 				case <-time.After(c.PollInterval):
 				}
 				if p = l.pending(); p == nil {
@@ -712,13 +716,13 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 				break
 			}
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return context.Cause(ctx)
 			}
 			wait := c.prepareBackoff(attempt)
 			l.prepFailed(true, err, "halt_height", p.Height, "floor", p.Floor, "err", err, "retry_in", wait, "note", "the node stays stopped at the halt")
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return context.Cause(ctx)
 			case <-time.After(wait):
 			}
 		}
@@ -759,7 +763,7 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 		l.clearReady(*p)
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		case <-time.After(c.prepareBackoff(1)):
 		}
 		if p = l.pending(); p == nil {
@@ -800,6 +804,9 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 	}
 	if p.Digest == "" {
 		return fmt.Errorf("release %s for the halt at %d has no digest; stopping", p.Version, p.Height)
+	}
+	if h, _ := ReadHold(c.DataDir); h != nil {
+		return errHeld // set during the last checks: no switch is recorded under it
 	}
 	sw := Switch{Height: p.Height, From: leg.Version, Version: p.Version, Image: p.Image, Digest: p.Digest, At: time.Now().UTC()}
 	if err := l.update(func(st *State) bool { st.Switching, st.Pending = &sw, nil; return true }); err != nil {

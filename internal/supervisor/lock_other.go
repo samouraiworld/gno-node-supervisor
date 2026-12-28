@@ -25,6 +25,10 @@ func lockPathUnless(context.Context, string, func() error) (*os.File, error) {
 	return nil, errors.New("the supervisor runs on unix systems only")
 }
 
+func lockDir(context.Context, string) (*os.File, error) {
+	return nil, errors.New("the supervisor runs on unix systems only")
+}
+
 func checkPrivateDir(string) error {
 	return errors.New("the supervisor runs on unix systems only")
 }

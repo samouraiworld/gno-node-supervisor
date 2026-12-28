@@ -78,6 +78,10 @@
 #                    switches after it; the chain goes on
 #                 W  N is never switched: after --switch-wait 30s A switches
 #                    all the same (switch-sentry-timeout); the chain goes on
+#                 X  gnosupervisor hold on A while it waits, longer than
+#                    --switch-wait: held at the next poll, no switch; lifted,
+#                    A waits again; held again, N switches but is not recorded
+#                    as last started before the chain moves; lifted, A switches
 #   status      supervisor state file, node A height and version
 #   down        stop the supervisor and node A this script started
 #   rm-registry remove the registry container and the release images
@@ -1207,7 +1211,7 @@ scenario_U() {
 	pass "$P1 deferred (halt-scheduled) with the halt at $H pending, no restart, A on $OLD at $(height)"
 }
 
-# ---------------------------------------------------------------- a validator after its sentry (V, W)
+# ---------------------------------------------------------------- a validator after its sentry (V..X)
 A_SUP_LOG="$LOGS/supervisor-a.log"
 
 # v_up: N under its supervisor (sentry, prepare-only), synced with A; then A
@@ -1282,9 +1286,54 @@ scenario_W() {
 	pass "N never switched; A switched after --switch-wait 30s; chain at $(height)"
 }
 
+last_started() { jq -r '.last_started' "$1/gnosupervisor.state"; } # last_started DATA_DIR
+
+# a_hold N: hold A, whose supervisor confirms its Nth hold within a poll
+# interval, the shell's own delays allowed for.
+a_hold() {
+	local t0=$SECONDS
+	"$SUPERVISOR" hold --data-dir "$A_DIR" --reason "devnet $1" >>"$LOGS/hold-cli.log" 2>&1 || fail "gnosupervisor hold on A failed"
+	a_wait_log "alert=operator-hold reason=\"devnet $1\"" 10 || fail "A: hold $1 not confirmed 10s after it was set"
+	log "hold $1 confirmed after $((SECONDS - t0))s"
+}
+a_unhold() { "$SUPERVISOR" unhold --data-dir "$A_DIR" >>"$LOGS/hold-cli.log" 2>&1 || fail "gnosupervisor unhold on A failed"; }
+a_not_switched() {
+	grep -qE 'alert=(switching|switch-sentry-timeout)' "$A_SUP_LOG" && fail "A switched or timed out $1"
+	return 0
+}
+
+scenario_X() {
+	v_up 30s
+	a_hold 1
+	sleep 40 # longer than --switch-wait
+	a_not_switched "under the hold"
+	a_unhold
+	sleep 15
+	a_not_switched "right after the hold: the time on hold counted"
+	[ "$(grep -cE 'alert=switch-waiting-sentries' "$A_SUP_LOG")" = 2 ] || fail "A does not wait for N again"
+	a_hold 2
+	sup_exit 30
+	[ "$SUP_CODE" = 3 ] || fail "N's supervisor: exit $SUP_CODE, want 3 (prepare-only stop)"
+	"$SUPERVISOR" switch --data-dir "$N_DIR" >>"$LOGS/switch-cli.log" 2>&1 || fail "gnosupervisor switch on N failed"
+	SUP_DIR="$N_DIR"
+	SUP_ARGS=(--role sentry --prepare-only)
+	sup_start
+	wait_log 'alert=switch-started' 120 || fail "N: no switch-started"
+	sleep 5 # several polls
+	a_not_switched "under the second hold, N ready"
+	[ "$(last_started "$N_DIR")" = "$OLD" ] || fail "N: last_started $(last_started "$N_DIR") before $NEW committed a block"
+	a_unhold
+	a_wait_log 'alert=switching' 60 || fail "A did not switch once the hold was lifted"
+	v_switched
+	grep -qE 'alert=switch-sentry-timeout' "$A_SUP_LOG" && fail "A timed out"
+	[ "$(last_started "$N_DIR")" = "$NEW" ] || fail "N: last_started $(last_started "$N_DIR"), not $NEW"
+	[ "$(last_started "$A_DIR")" = "$NEW" ] || fail "A: last_started $(last_started "$A_DIR"), not $NEW"
+	pass "A held twice at H=$H while it waited, switched after N; chain at $(height)"
+}
+
 cmd_run() {
 	SCENARIO=${1:-}
-	case "$SCENARIO" in [A-W]) ;; *) die "scenario: one of A..W" ;; esac
+	case "$SCENARIO" in [A-X]) ;; *) die "scenario: one of A..X" ;; esac
 	need_gnoroot
 	local t0=$SECONDS
 	"scenario_$SCENARIO"

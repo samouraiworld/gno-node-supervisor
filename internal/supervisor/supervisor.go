@@ -318,7 +318,11 @@ func Run(ctx context.Context, c Config) error {
 						"check the chain's halt params (halt_height %d, halt_min_version %s), then run gnosupervisor switch if the halt holds",
 					leg.Version, p.Height, p.Floor))
 			case height == p.Height:
-				err := l.crossHalt(ctx, leg, height)
+				// The hold ends any wait at the halt: for the release, its
+				// approval or the sentries.
+				hctx, stop := c.untilHold(ctx)
+				err := l.crossHalt(hctx, leg, height)
+				stop()
 				switch {
 				case err == nil:
 					failures = 0
@@ -329,6 +333,11 @@ func Run(ctx context.Context, c Config) error {
 					}
 				case ctx.Err() != nil:
 					return nil
+				case errors.Is(err, errHeld):
+					// Here too, for a hold lifted before waitHold reads it.
+					// A failure does not keep waitHold from confirming it.
+					l.resetSwitchWait()
+					continue
 				default:
 					return err
 				}
@@ -379,6 +388,12 @@ func Run(ctx context.Context, c Config) error {
 		l.setRunning(leg)
 		code, ev, err := c.runChild(ctx, l, leg, art)
 		l.setRunning(Leg{})
+		// Here, before a restore moves the node's db: the watchers may not
+		// have seen its last blocks, or have no RPC to read. An error is
+		// left to the read below, or to the next start's.
+		if h, herr := c.Node.CommittedHeight(); herr == nil {
+			l.ran(leg, h)
+		}
 		if ctx.Err() != nil {
 			c.Log.Info("gnoland stopped", "exit_code", code)
 			// A halt can end the child just as the supervisor is told to
@@ -970,6 +985,7 @@ func (c Config) watchHalt(ctx context.Context, l *live, leg Leg, events chan<- c
 		if err != nil {
 			continue
 		}
+		l.ranOverRPC(ctx, leg, h)
 		if h != lastHeight {
 			lastHeight, lastMove, warned = h, time.Now(), false
 			c.recordIfUnknownHalt(ctx, l, leg, h)
@@ -1021,6 +1037,7 @@ func (c Config) watchLive(ctx context.Context, l *live, leg Leg, events chan<- c
 		if err != nil {
 			continue
 		}
+		l.ranOverRPC(ctx, leg, h)
 		if h != lastHeight {
 			lastHeight, lastMove, stallWarned = h, time.Now(), false
 			c.recordIfUnknownHalt(ctx, l, leg, h)

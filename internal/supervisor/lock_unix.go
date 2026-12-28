@@ -69,6 +69,23 @@ func lockPathUnless(ctx context.Context, path string, stop func() error) (*os.Fi
 	if err != nil {
 		return nil, err
 	}
+	return flockUnless(ctx, f, stop)
+}
+
+// lockDir takes an exclusive lock on the directory dir itself, and waits for
+// it until ctx is done. It leaves no file, which another user could not open
+// later. It is not Lock, which locks LockFile. Closing the file releases it.
+func lockDir(ctx context.Context, dir string) (*os.File, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	return flockUnless(ctx, f, nil)
+}
+
+// flockUnless waits for the lock on f as lockPathUnless does, and closes f
+// if it does not get it.
+func flockUnless(ctx context.Context, f *os.File, stop func() error) (*os.File, error) {
 	for {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
@@ -76,7 +93,7 @@ func lockPathUnless(ctx context.Context, path string, stop func() error) (*os.Fi
 		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) {
 			f.Close()
-			return nil, fmt.Errorf("lock %s: %w", path, err)
+			return nil, fmt.Errorf("lock %s: %w", f.Name(), err)
 		}
 		if stop != nil {
 			if err := stop(); err != nil {

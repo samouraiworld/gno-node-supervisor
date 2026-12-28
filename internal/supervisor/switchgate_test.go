@@ -3,6 +3,7 @@ package supervisor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -192,6 +193,362 @@ func TestLiveSwitchWaitBoundsReads(t *testing.T) {
 	assert.Equal(t, "start v1.3.0 75", h.runs(t)[3], h.logs.String())
 	assert.Contains(t, h.logs.String(), "alert=switch-sentry-timeout")
 	assert.Less(t, time.Since(t0), 20*time.Second)
+}
+
+// newRuns counts the starts of the live halt's release.
+func newRuns(h *harness) int {
+	b, _ := os.ReadFile(filepath.Join(h.dataDir, "runs.log"))
+	return strings.Count(string(b), "start "+liveFloor)
+}
+
+// A hold set while a validator waits for its sentries is confirmed at the
+// next poll, not at the end of the wait: no switch is recorded under it. Once
+// it is lifted, the validator waits for its sentries again.
+func TestLiveSwitchHoldDuringWait(t *testing.T) {
+	var ready atomic.Bool
+	srv, reads := fakeSentry(t, func(int64) (string, string, int64, bool) {
+		if ready.Load() {
+			return switchChain, liveFloor, liveHalt, false
+		}
+		return switchChain, "v1.2.0", liveHalt, false
+	})
+	h := newSwitchHarness(t, srv)
+	h.cfg.SwitchWait = 0 // no limit: the hold is never confirmed by the end of the wait
+	var setAt, heldAt time.Time
+	lifted := false
+	var liftReads int64
+	require.NoError(t, h.runUntil(t, func() bool {
+		switch {
+		case setAt.IsZero():
+			if reads.Load() >= 3 {
+				_, err := WriteHold(h.dataDir, Hold{Reason: "failover", At: time.Now()})
+				require.NoError(t, err)
+				setAt = time.Now()
+			}
+		case heldAt.IsZero():
+			if strings.Contains(h.logs.String(), "alert=operator-hold reason=failover") {
+				heldAt = time.Now()
+				ready.Store(true) // the sentries switch under the hold
+				time.Sleep(200 * time.Millisecond)
+				require.NotContains(t, h.logs.String(), "alert=switching")
+				require.Zero(t, newRuns(h), "started under the hold")
+				liftReads = reads.Load()
+				_, err := RemoveHold(h.dataDir)
+				require.NoError(t, err)
+				lifted = true
+				return false
+			}
+			require.Less(t, time.Since(setAt), 5*time.Second, "the hold is not confirmed during the wait\n%s", h.logs.String())
+		}
+		return lifted && readHeight(h.dataDir) >= liveChain().Tip
+	}))
+	assert.Greater(t, reads.Load(), liftReads, "the sentries are read again after the hold")
+	assert.Equal(t, "start v1.3.0 75", h.runs(t)[3], h.logs.String())
+	assert.Len(t, h.state(t).Switches, 1)
+}
+
+// A sentry that does not answer does not delay the hold: it cuts the read.
+func TestLiveSwitchHoldCutsAReadInProgress(t *testing.T) {
+	var reads atomic.Int64
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reads.Add(1)
+		<-r.Context().Done()
+	}))
+	t.Cleanup(hang.Close)
+	h := newSwitchHarness(t, hang)
+	h.cfg.switchClient = &http.Client{} // no timeout of its own
+	h.cfg.SwitchWait = 0
+	var setAt time.Time
+	require.NoError(t, h.runUntil(t, func() bool {
+		if setAt.IsZero() {
+			if reads.Load() > 0 {
+				_, err := WriteHold(h.dataDir, Hold{At: time.Now()})
+				require.NoError(t, err)
+				setAt = time.Now()
+			}
+			return false
+		}
+		require.Less(t, time.Since(setAt), 5*time.Second, "the hold waits for the read\n%s", h.logs.String())
+		return strings.Contains(h.logs.String(), "alert=operator-hold")
+	}))
+	assert.NotContains(t, h.logs.String(), "alert=switching")
+}
+
+// A hold set just as the last sentry becomes ready is confirmed before the
+// switch is recorded.
+func TestLiveSwitchHoldAsTheSentriesAreReady(t *testing.T) {
+	var h *harness
+	srv, _ := fakeSentry(t, func(n int64) (string, string, int64, bool) {
+		if n == 1 {
+			_, err := WriteHold(h.dataDir, Hold{At: time.Now()})
+			assert.NoError(t, err)
+		}
+		return switchChain, liveFloor, liveHalt, false
+	})
+	h = newSwitchHarness(t, srv)
+	h.cfg.SwitchWait = time.Minute
+	lifted := false
+	require.NoError(t, h.runUntil(t, func() bool {
+		if !lifted && strings.Contains(h.logs.String(), "alert=operator-hold") {
+			assert.NotContains(t, h.logs.String(), "alert=switching")
+			assert.Nil(t, h.state(t).Switching)
+			_, err := RemoveHold(h.dataDir)
+			require.NoError(t, err)
+			lifted = true
+		}
+		return readHeight(h.dataDir) >= liveChain().Tip
+	}))
+	assert.True(t, lifted)
+	assert.Equal(t, "start v1.3.0 75", h.runs(t)[3], h.logs.String())
+}
+
+// No switch is recorded under a hold set after the wait, during the last
+// checks: the sentries are waited for again after it.
+func TestLiveSwitchHoldDuringTheLastChecks(t *testing.T) {
+	srv, reads := fakeSentry(t, func(int64) (string, string, int64, bool) { return switchChain, liveFloor, liveHalt, false })
+	h := newSwitchHarness(t, srv)
+	h.cfg.SwitchWait = time.Minute
+	set := false
+	h.cfg.CheckConfig = func() error {
+		if reads.Load() > 0 && !set {
+			set = true
+			_, err := WriteHold(h.dataDir, Hold{At: time.Now()})
+			return err
+		}
+		return nil
+	}
+	lifted := false
+	require.NoError(t, h.runUntil(t, func() bool {
+		if !lifted && strings.Contains(h.logs.String(), "alert=operator-hold") {
+			assert.Nil(t, h.state(t).Switching)
+			assert.NotNil(t, h.state(t).Pending)
+			_, err := LiftHold(h.dataDir)
+			require.NoError(t, err)
+			lifted = true
+		}
+		return readHeight(h.dataDir) >= liveChain().Tip
+	}))
+	assert.True(t, lifted)
+	assert.GreaterOrEqual(t, reads.Load(), int64(2), "waited again")
+	assert.Equal(t, 1, newRuns(h))
+}
+
+// A state file that cannot be written as the hold arrives does not keep the
+// supervisor from confirming it.
+func TestLiveSwitchHoldStateFileNotWritable(t *testing.T) {
+	srv, reads := fakeSentry(t, func(int64) (string, string, int64, bool) { return switchChain, "v1.2.0", liveHalt, false })
+	h := newSwitchHarness(t, srv)
+	h.cfg.SwitchWait = 0
+	set := false
+	require.NoError(t, h.runUntil(t, func() bool {
+		if !set && reads.Load() >= 3 {
+			// A directory in the way of the file the state is written to first.
+			require.NoError(t, os.Mkdir(filepath.Join(h.dataDir, StateFile+".tmp"), 0o700))
+			_, err := WriteHold(h.dataDir, Hold{At: time.Now()})
+			require.NoError(t, err)
+			set = true
+		}
+		return strings.Contains(h.logs.String(), "alert=operator-hold")
+	}), h.logs.String())
+	assert.Contains(t, h.logs.String(), "could not reset the wait")
+	assert.NotContains(t, h.logs.String(), "alert=switching")
+}
+
+// The time on hold does not count in --switch-wait: a hold longer than it
+// does not let the validator start before its sentries. A full wait starts
+// once the hold is lifted.
+func TestLiveSwitchHoldRestartsTheWait(t *testing.T) {
+	const wait = 700 * time.Millisecond
+	old := func(int64) (string, string, int64, bool) { return switchChain, "v1.2.0", liveHalt, false }
+	// lift removes the hold once it outlasted the wait, then follows the
+	// node to the tip and returns how long the switch took after it.
+	follow := func(t *testing.T, h *harness, set func() bool) time.Duration {
+		t.Helper()
+		isSet := false
+		var heldAt, liftedAt, switchedAt time.Time
+		require.NoError(t, h.runUntil(t, func() bool {
+			logs := h.logs.String()
+			switch {
+			case !isSet:
+				isSet = set()
+			case heldAt.IsZero():
+				if strings.Contains(logs, "alert=operator-hold") {
+					heldAt = time.Now()
+				}
+			case liftedAt.IsZero():
+				if time.Since(heldAt) > 2*wait {
+					require.NotContains(t, logs, "alert=switching")
+					require.NotContains(t, logs, "alert=switch-sentry-timeout")
+					_, err := RemoveHold(h.dataDir)
+					require.NoError(t, err)
+					liftedAt = time.Now()
+				}
+			case switchedAt.IsZero():
+				if strings.Contains(logs, "alert=switching") {
+					switchedAt = time.Now()
+				}
+			}
+			return !switchedAt.IsZero() && readHeight(h.dataDir) >= liveChain().Tip
+		}))
+		assert.Contains(t, h.logs.String(), "alert=switch-sentry-timeout")
+		assert.Equal(t, 1, newRuns(h))
+		return switchedAt.Sub(liftedAt)
+	}
+	t.Run("held during the wait", func(t *testing.T) {
+		srv, reads := fakeSentry(t, old)
+		h := newSwitchHarness(t, srv)
+		h.cfg.SwitchWait = wait
+		took := follow(t, h, func() bool {
+			if reads.Load() == 0 {
+				return false
+			}
+			_, err := WriteHold(h.dataDir, Hold{At: time.Now()})
+			require.NoError(t, err)
+			return true
+		})
+		assert.GreaterOrEqual(t, took, wait*9/10)
+	})
+	t.Run("supervisor started under the hold", func(t *testing.T) {
+		srv, _ := fakeSentry(t, old)
+		h := newSwitchHarness(t, srv)
+		writeHeight(h.dataDir, liveHalt)
+		require.NoError(t, (&State{Pending: &Pending{Height: liveHalt, Floor: liveFloor, Confirmed: true,
+			WaitSince: time.Now().Add(-time.Hour)}}).Save(h.dataDir))
+		h.cfg.SwitchWait = wait
+		_, err := WriteHold(h.dataDir, Hold{At: time.Now()})
+		require.NoError(t, err)
+		took := follow(t, h, func() bool { return true })
+		assert.GreaterOrEqual(t, took, wait*9/10)
+	})
+}
+
+// The same for a hold no supervisor saw: set and lifted while none ran, or
+// lifted as one started, which has the data directory lock already but has not
+// read the hold yet.
+func TestLiveSwitchHoldNoSupervisorSaw(t *testing.T) {
+	for name, starting := range map[string]bool{"down": false, "starting": true} {
+		t.Run(name, func(t *testing.T) {
+			const wait = 700 * time.Millisecond
+			srv, _ := fakeSentry(t, func(int64) (string, string, int64, bool) { return switchChain, "v1.2.0", liveHalt, false })
+			h := newSwitchHarness(t, srv)
+			h.cfg.SwitchWait = wait
+			writeHeight(h.dataDir, liveHalt)
+			require.NoError(t, (&State{Pending: &Pending{Height: liveHalt, Floor: liveFloor, Confirmed: true,
+				WaitSince: time.Now().Add(-time.Hour)}}).Save(h.dataDir))
+			_, err := WriteHold(h.dataDir, Hold{At: time.Now()})
+			require.NoError(t, err)
+			if starting {
+				lock, err := Lock(h.dataDir)
+				require.NoError(t, err)
+				defer lock.Close()
+			}
+			t0 := time.Now()
+			lifted, err := LiftHold(h.dataDir)
+			require.NoError(t, err)
+			require.True(t, lifted)
+			require.NoError(t, h.runUntil(t, func() bool { return strings.Contains(h.logs.String(), "alert=switching") }))
+			assert.GreaterOrEqual(t, time.Since(t0), wait*9/10)
+		})
+	}
+}
+
+// A hold shorter than a poll of the supervisor that waits restarts the wait
+// too.
+func TestLiveSwitchHoldShorterThanAPoll(t *testing.T) {
+	const wait = time.Second
+	srv, reads := fakeSentry(t, func(int64) (string, string, int64, bool) { return switchChain, "v1.2.0", liveHalt, false })
+	h := newSwitchHarness(t, srv)
+	h.cfg.SwitchWait = wait
+	h.cfg.PollInterval = 100 * time.Millisecond
+	var liftedAt time.Time
+	require.NoError(t, h.runUntil(t, func() bool {
+		if liftedAt.IsZero() && reads.Load() >= 5 {
+			_, err := WriteHold(h.dataDir, Hold{At: time.Now()})
+			require.NoError(t, err)
+			liftedAt = time.Now()
+			_, err = LiftHold(h.dataDir)
+			require.NoError(t, err)
+		}
+		return strings.Contains(h.logs.String(), "alert=switching")
+	}))
+	require.False(t, liftedAt.IsZero())
+	assert.GreaterOrEqual(t, time.Since(liftedAt), wait*9/10)
+}
+
+func TestLiftHold(t *testing.T) {
+	dir := t.TempDir()
+	lifted, err := LiftHold(dir)
+	require.NoError(t, err)
+	assert.False(t, lifted)
+	assert.True(t, holdLiftedAt(dir).IsZero(), "no hold: nothing recorded")
+
+	// Whatever the state file is worth, and a second time.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, StateFile), []byte("garbage"), 0o600))
+	var last time.Time
+	for range 2 {
+		_, err = WriteHold(dir, Hold{At: time.Now()})
+		require.NoError(t, err)
+		lifted, err = LiftHold(dir)
+		require.NoError(t, err)
+		assert.True(t, lifted)
+		h, err := ReadHold(dir)
+		require.NoError(t, err)
+		assert.Nil(t, h)
+		at := holdLiftedAt(dir)
+		assert.True(t, at.After(last))
+		assert.WithinDuration(t, time.Now(), at, 5*time.Second)
+		last = at
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A hold is confirmed in the other waits at the halt too: for a release that
+// is not ready, or not approved. A wait for the sentries an earlier run
+// started does not run out meanwhile.
+func TestLiveSwitchHoldWhileTheReleaseIsNotReady(t *testing.T) {
+	const wait = 700 * time.Millisecond
+	srv, _ := fakeSentry(t, func(int64) (string, string, int64, bool) { return switchChain, "v1.2.0", liveHalt, false })
+	chain := liveChain()
+	chain.StayAt = liveHalt
+	h, rel := newLiveHarness(t, chain)
+	h.cfg.Role, h.cfg.ChainID = RoleValidator, switchChain
+	h.cfg.SwitchAfter, h.cfg.switchClient = []string{srv.URL}, srv.Client()
+	h.cfg.SwitchWait = wait
+	h.cfg.BackoffMin, h.cfg.BackoffMax = time.Hour, time.Hour // the hold cuts the pause between two tries
+	rel.err = errors.New("the registry is down")
+	writeHeight(h.dataDir, liveHalt)
+	require.NoError(t, (&State{Pending: &Pending{Height: liveHalt, Floor: liveFloor, Confirmed: true,
+		WaitSince: time.Now()}}).Save(h.dataDir))
+	var setAt, heldAt, liftedAt time.Time
+	require.NoError(t, h.runUntil(t, func() bool {
+		logs := h.logs.String()
+		switch {
+		case setAt.IsZero():
+			if strings.Contains(logs, "alert=halt-not-ready") {
+				_, err := WriteHold(h.dataDir, Hold{At: time.Now()})
+				require.NoError(t, err)
+				setAt = time.Now()
+			}
+		case heldAt.IsZero():
+			if strings.Contains(logs, "alert=operator-hold") {
+				heldAt = time.Now()
+				break
+			}
+			require.Less(t, time.Since(setAt), 5*time.Second, "the hold is not confirmed\n%s", logs)
+		case liftedAt.IsZero():
+			if time.Since(heldAt) > 2*wait {
+				rel.mu.Lock()
+				rel.err = nil
+				rel.mu.Unlock()
+				_, err := RemoveHold(h.dataDir)
+				require.NoError(t, err)
+				liftedAt = time.Now()
+			}
+		}
+		return strings.Contains(logs, "alert=switching")
+	}))
+	require.False(t, liftedAt.IsZero(), "switched under the hold")
+	assert.GreaterOrEqual(t, time.Since(liftedAt), wait*9/10)
 }
 
 // A sentry, and a validator in prepare-only mode (the operator's switch is

@@ -46,11 +46,17 @@ gnosupervisor_node_up alone: it is 0 for a moment before every start. Lift the
 hold with gnosupervisor unhold.
 
 Run it as the supervisor's user (docker compose exec does): a hold another
-user wrote still holds, but the supervisor cannot read its reason. The hold
-guards against restarts, not against a compromised node, which runs as the
-same user and could remove it. It does not take the data directory lock: it
-works beside a running supervisor. A hold already set is kept, with its
-reason. The data directory must be one a supervisor ran on (it holds
+user wrote still holds, but the supervisor cannot read its reason, and only
+that user, or root, can run this command on it again. The hold guards against
+restarts, not against a compromised node, which runs as the same user and
+could remove it. It does not take the data directory lock: it works beside a
+running supervisor. A hold already set is kept, with its reason.
+
+An unhold lifts only the hold it finds as it starts: let every unhold you ran
+return before you run hold, or run hold again once it has. hold and unhold
+wait for each other, 5 seconds at most: if hold exits with an error, do not
+start another node with the same key, whatever the supervisor reports, until
+it succeeds. The data directory must be one a supervisor ran on (it holds
 gnosupervisor.lock).`,
 		},
 		cfg,
@@ -84,11 +90,13 @@ func newUnholdCmd(io commands.IO) *commands.Command {
 			ShortHelp:  "lift the operator's hold: the supervisor starts gnoland again",
 			LongHelp: `Removes the operator's hold (gnosupervisor hold). A running supervisor starts
 gnoland again at its next poll, from the data directory, with every check of a
-start. On a validator, first make sure no other node signs with its key.`,
+start. On a validator, first make sure no other node signs with its key. A
+wait for the nodes of --switch-after starts over: the time the hold is lifted
+is recorded in gnosupervisor.unhold, in the data directory.`,
 		},
 		cfg,
 		func(_ context.Context, _ []string) error {
-			removed, err := supervisor.RemoveHold(cfg.dataDir)
+			removed, err := supervisor.LiftHold(cfg.dataDir)
 			if err != nil {
 				return err
 			}

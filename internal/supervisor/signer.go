@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -95,8 +96,8 @@ func (l *live) signerRefusal() (reason, detail string, err error) {
 // of version: in prepare-only mode the operator starts the new release of a
 // halt. A rolling patch is applied with no operator in that mode too, so its
 // first start is not exempt: a patch being applied, or, once Applying has
-// expired (patchApplyBound), the recorded patch that was never started
-// (unless it is the release of the switch the operator approved).
+// expired (patchApplyBound), the recorded patch that never ran (unless it is
+// the release of the switch the operator approved).
 func (l *live) operatorDecides(version string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -123,19 +124,22 @@ func (l *live) checkSigner(height int64) error {
 
 // beforeStart runs before each start of gnoland at height, right before it.
 // A start of a new release (another one than the state file records as
-// last started, or the first one after a switch or a rolling patch it
-// records) goes through checkSigner: a live switch, a ledger halt, a rolling
-// patch alike. A restart of the same release is checked only for a lost
+// last started and run, or the first one after a switch or a rolling patch
+// it records) goes through checkSigner: a live switch, a ledger halt, a
+// rolling patch alike. A restart of the same release is checked only for a lost
 // external signer (its settings changed); a key file beside the external
 // signer is alerted then (that release ran with it), and refused at the next
-// new release. It also records the external signer and the release in the
-// state file, and removes a stale tmkms socket.
+// new release. It also records the external signer in the state file, and
+// removes a stale tmkms socket. The external signer is recorded before the
+// start, whatever it gives: a config that loses it later is refused. The
+// release is not (see ran): a start that fails shows nothing of it.
 func (l *live) beforeStart(leg Leg, height int64) error {
 	c := l.c
 	if c.Signer == nil {
 		return nil
 	}
 	l.mu.Lock()
+	l.startedFrom = height
 	last := l.st.LastStarted
 	newRelease := (last != "" && last != leg.Version) || l.st.Switching != nil ||
 		(l.st.Patch != nil && l.st.Patch.Applying)
@@ -161,12 +165,26 @@ func (l *live) beforeStart(leg Leg, height int64) error {
 		return err
 	}
 	if err := l.update(func(st *State) bool {
-		if st.LastStarted == leg.Version && (st.ExternalSigner || !s.External) {
-			return false
+		changed := false
+		if st.LastStarted == "" {
+			// A state file that names none: the release this node was on is
+			// the one before a switch or a patch under way, or this one,
+			// whose restart is not refused either way. Named now, so that
+			// another release is a new one even if this one never runs.
+			switch p := st.Patch; {
+			case st.Switching != nil:
+				st.LastStarted = st.Switching.From
+			case p != nil && p.Applying:
+				st.LastStarted = p.From
+			default:
+				st.LastStarted = leg.Version
+			}
+			changed = st.LastStarted != ""
 		}
-		st.LastStarted = leg.Version
-		st.ExternalSigner = st.ExternalSigner || s.External
-		return true
+		if s.External && !st.ExternalSigner {
+			st.ExternalSigner, changed = true, true
+		}
+		return changed
 	}); err != nil {
 		return err
 	}
@@ -174,6 +192,52 @@ func (l *live) beforeStart(leg Leg, height int64) error {
 		removeStaleSocket(c, s.Socket)
 	}
 	return nil
+}
+
+// runs reports whether height, which the node reports or holds, shows that
+// leg, not recorded yet, ran: it is two blocks past the height it was started
+// at. gnoland loads its signer settings before the first; and the first may
+// be the replay of a block stored before the start (at a halt, before it
+// joins the network), so it shows no more than a process that started. The
+// switch-done alert waits for the same two blocks.
+func (l *live) runs(leg Leg, height int64) bool {
+	if l.c.Signer == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.startedFrom == 0 {
+		// An empty db: gnoland sets the height before the chain's first
+		// block, which need not be 1, without running any. Count from there.
+		l.startedFrom = height
+		return false
+	}
+	return height >= l.startedFrom+2 && l.st.LastStarted != leg.Version
+}
+
+// ran records leg as the last release started (State.LastStarted) once
+// height, read from the node's db, shows that it ran.
+func (l *live) ran(leg Leg, height int64) {
+	if !l.runs(leg, height) {
+		return
+	}
+	if err := l.update(func(st *State) bool { st.LastStarted = leg.Version; return true }); err != nil {
+		l.c.Log.Error("could not record the release that runs", "version", leg.Version, "err", err)
+	}
+}
+
+// ranOverRPC is ran for a height the RPC reported, which must be that of a
+// node on leg's release: another node may have the port while leg starts.
+func (l *live) ranOverRPC(ctx context.Context, leg Leg, height int64) {
+	if !l.runs(leg, height) {
+		return
+	}
+	if l.c.NodeVersion != nil {
+		if v, err := l.c.NodeVersion(ctx); err != nil || versionLabel(v) != leg.Version {
+			return
+		}
+	}
+	l.ran(leg, height)
 }
 
 // removeStaleSocket removes path when it is a unix socket nobody listens

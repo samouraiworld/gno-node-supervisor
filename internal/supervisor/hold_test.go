@@ -59,6 +59,110 @@ func TestHoldFile(t *testing.T) {
 	}
 }
 
+// An unhold lifts the hold it was run for, never one that gnosupervisor hold
+// set or confirmed meanwhile, however long the unhold takes (its fsync may
+// block).
+func TestUnholdLiftsNoNewerHold(t *testing.T) {
+	t.Parallel()
+	held := func(t *testing.T, reason string) string {
+		t.Helper()
+		dir := t.TempDir()
+		_, err := WriteHold(dir, Hold{Reason: reason, At: time.Now()})
+		require.NoError(t, err)
+		return dir
+	}
+	inPlace := func(t *testing.T, dir, reason string) {
+		t.Helper()
+		h, err := ReadHold(dir)
+		require.NoError(t, err)
+		require.NotNil(t, h, "the hold was lost")
+		assert.Equal(t, reason, h.Reason)
+	}
+	// blocked runs an unhold that stops right before it looks at the hold a
+	// last time, until resume is called; resume returns how it ended.
+	blocked := func(t *testing.T, dir string) (resume func() (bool, error)) {
+		t.Helper()
+		type result struct {
+			lifted bool
+			err    error
+		}
+		reached, goOn, done := make(chan struct{}), make(chan struct{}), make(chan result, 1)
+		go func() {
+			seen, _ := holdFile(dir)
+			lifted, err := liftHold(dir, seen, func() { close(reached); <-goOn })
+			done <- result{lifted, err}
+		}()
+		<-reached
+		return func() (bool, error) {
+			close(goOn)
+			r := <-done
+			return r.lifted, r.err
+		}
+	}
+
+	t.Run("a hold waits for the unhold, then is set", func(t *testing.T) {
+		t.Parallel()
+		dir := held(t, "first")
+		resume := blocked(t, dir)
+		done := make(chan error, 1)
+		go func() {
+			old, err := WriteHold(dir, Hold{Reason: "second", At: time.Now()})
+			if err == nil && old != nil {
+				err = errors.New("kept the hold the unhold lifts")
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			t.Fatalf("hold did not wait for the unhold: %v", err)
+		case <-time.After(300 * time.Millisecond):
+		}
+		lifted, err := resume()
+		require.NoError(t, err)
+		assert.True(t, lifted)
+		require.NoError(t, <-done)
+		inPlace(t, dir, "second")
+	})
+	t.Run("a second unhold, queued, gets its turn after the new hold", func(t *testing.T) {
+		t.Parallel()
+		dir := held(t, "first")
+		queued, err := holdFile(dir) // what the second unhold saw
+		require.NoError(t, err)
+		_, err = LiftHold(dir)
+		require.NoError(t, err)
+		_, err = WriteHold(dir, Hold{Reason: "second", At: time.Now()})
+		require.NoError(t, err)
+		lifted, err := liftHold(dir, queued, nil)
+		require.Error(t, err)
+		assert.False(t, lifted)
+		inPlace(t, dir, "second")
+	})
+	t.Run("a hold that keeps the one in place", func(t *testing.T) {
+		t.Parallel()
+		dir := held(t, "first")
+		queued, err := holdFile(dir)
+		require.NoError(t, err)
+		old, err := WriteHold(dir, Hold{Reason: "second", At: time.Now()})
+		require.NoError(t, err)
+		require.NotNil(t, old)
+		_, err = liftHold(dir, queued, nil)
+		require.Error(t, err)
+		inPlace(t, dir, "first")
+	})
+	t.Run("an unhold blocked for long: the hold fails, but stays", func(t *testing.T) {
+		t.Parallel()
+		dir := held(t, "first")
+		resume := blocked(t, dir)
+		_, err := WriteHold(dir, Hold{Reason: "second", At: time.Now()})
+		require.ErrorContains(t, err, "until gnosupervisor hold succeeds")
+		_, err = LiftHold(dir)
+		require.ErrorIs(t, err, context.DeadlineExceeded, "a second unhold waits too")
+		_, err = resume()
+		require.Error(t, err)
+		inPlace(t, dir, "first")
+	})
+}
+
 // A hold set before the supervisor starts (after a reboot, say) keeps
 // gnoland stopped; lifted, the node starts from the data directory.
 func TestHoldAtStartRunsNoGnoland(t *testing.T) {

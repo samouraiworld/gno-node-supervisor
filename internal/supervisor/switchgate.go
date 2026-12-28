@@ -99,7 +99,9 @@ func readSwitchNode(ctx context.Context, client *http.Client, url, chainID strin
 // the signer's: tmkms refuses a conflicting signature from its own state;
 // with gnokms (remote_signer) it is gnoland's sign state file, which the
 // switch keeps. It returns early, with nil, when the halt is dropped or
-// changed meanwhile; the caller reads the pending halt again.
+// changed meanwhile; the caller reads the pending halt again. The operator's
+// hold ends ctx (untilHold), and with it a read in progress: it returns
+// errHeld then, never the end of the wait.
 func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 	c := l.c
 	if c.Role != RoleValidator || len(c.SwitchAfter) == 0 {
@@ -132,8 +134,20 @@ func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 			return err
 		}
 	}
-	var lastAlert time.Time
+	var lastAlert, lifted time.Time
 	for {
+		// A hold lifted since, which this supervisor may not have seen,
+		// restarts the wait. Each counts once, from now at the latest: a
+		// clock set back does not stretch the wait.
+		if at := holdLiftedAt(c.DataDir); !at.Equal(lifted) {
+			lifted = at
+			if now := time.Now(); at.After(now) {
+				at = now
+			}
+			if at.After(start) {
+				start = at
+			}
+		}
 		// The nodes are read at once, each read bounded by what is left of
 		// SwitchWait, so that unreachable nodes do not stretch the wait.
 		rctx, cancel := ctx, context.CancelFunc(func() {})
@@ -154,7 +168,15 @@ func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 			}
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return context.Cause(ctx)
+		}
+		// Read once more: neither ready nodes nor the end of SwitchWait
+		// decide a switch under a hold.
+		if h, _ := ReadHold(c.DataDir); h != nil {
+			return errHeld
+		}
+		if !holdLiftedAt(c.DataDir).Equal(lifted) {
+			continue // held and lifted during the read
 		}
 		if len(waiting) == 0 {
 			if !lastAlert.IsZero() {
@@ -175,12 +197,29 @@ func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		case <-time.After(every):
 		}
 		if cur := l.pending(); cur == nil || cur.Height != p.Height || cur.Floor != p.Floor || cur.Version != p.Version {
 			return nil
 		}
+	}
+}
+
+// resetSwitchWait forgets, for a hold, when the wait for the nodes of
+// --switch-after started: the time on hold does not count in SwitchWait, and
+// a full wait starts once the hold is lifted. A failure is logged only: the
+// hold must be confirmed whatever the state file is worth, and the wait
+// counts from the unhold all the same (UnholdFile).
+func (l *live) resetSwitchWait() {
+	if err := l.update(func(st *State) bool {
+		if st.Pending == nil || st.Pending.WaitSince.IsZero() {
+			return false
+		}
+		st.Pending.WaitSince = time.Time{}
+		return true
+	}); err != nil {
+		l.c.Log.Error("could not reset the wait for the nodes of --switch-after", "err", err)
 	}
 }
 

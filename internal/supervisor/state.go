@@ -54,9 +54,11 @@ type State struct {
 	// no longer names one. gnosupervisor resume, after that refusal, clears
 	// it.
 	ExternalSigner bool `json:"external_signer,omitempty"`
-	// LastStarted is the release the supervisor last started gnoland on.
-	// A start of another release is a new release, whose signer settings
-	// are checked (empty, in a state file written before it: not checked).
+	// LastStarted is the release the supervisor last started gnoland on
+	// and that ran: it committed two blocks (live.ran). A start that failed
+	// before leaves it as it was. A start of another release is a new
+	// release, whose signer settings are checked. Empty, in a state file
+	// written before it: the first start is not checked, and names it.
 	LastStarted string `json:"last_started,omitempty"`
 }
 
