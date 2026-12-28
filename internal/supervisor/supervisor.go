@@ -231,7 +231,9 @@ func Run(ctx context.Context, c Config) error {
 	// panicked: the halt the node exited at with code 2 (any panic) before.
 	var probed, panicked int64
 	for {
-		if c.waitHold(ctx, l) {
+		if held, err := c.waitHold(ctx, l); err != nil {
+			return err
+		} else if held {
 			// Lifted: everything is read again from the data directory. A
 			// halt the release before it was restarted to test is tested
 			// again: that run may have been stopped for the hold.
@@ -329,6 +331,12 @@ func Run(ctx context.Context, c Config) error {
 					}
 				case ctx.Err() != nil:
 					return nil
+				case errors.Is(err, errHeld):
+					// Here too, for a hold lifted before waitHold reads it.
+					if err := l.restartSwitchWait(); err != nil {
+						return err
+					}
+					continue
 				default:
 					return err
 				}
@@ -379,6 +387,12 @@ func Run(ctx context.Context, c Config) error {
 		l.setRunning(leg)
 		code, ev, err := c.runChild(ctx, l, leg, art)
 		l.setRunning(Leg{})
+		// Here, before a restore moves the node's db: the watchers may not
+		// have seen its last blocks, or have no RPC to read. An error is
+		// left to the read below, or to the next start's.
+		if h, herr := c.Node.CommittedHeight(); herr == nil {
+			l.ran(leg, h)
+		}
 		if ctx.Err() != nil {
 			c.Log.Info("gnoland stopped", "exit_code", code)
 			// A halt can end the child just as the supervisor is told to
@@ -970,6 +984,7 @@ func (c Config) watchHalt(ctx context.Context, l *live, leg Leg, events chan<- c
 		if err != nil {
 			continue
 		}
+		l.ran(leg, h)
 		if h != lastHeight {
 			lastHeight, lastMove, warned = h, time.Now(), false
 			c.recordIfUnknownHalt(ctx, l, leg, h)
@@ -1021,6 +1036,7 @@ func (c Config) watchLive(ctx context.Context, l *live, leg Leg, events chan<- c
 		if err != nil {
 			continue
 		}
+		l.ran(leg, h)
 		if h != lastHeight {
 			lastHeight, lastMove, stallWarned = h, time.Now(), false
 			c.recordIfUnknownHalt(ctx, l, leg, h)

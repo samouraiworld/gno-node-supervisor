@@ -99,7 +99,8 @@ func readSwitchNode(ctx context.Context, client *http.Client, url, chainID strin
 // the signer's: tmkms refuses a conflicting signature from its own state;
 // with gnokms (remote_signer) it is gnoland's sign state file, which the
 // switch keeps. It returns early, with nil, when the halt is dropped or
-// changed meanwhile; the caller reads the pending halt again.
+// changed meanwhile; the caller reads the pending halt again. It returns
+// errHeld once the operator's hold is in place, never the end of the wait.
 func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 	c := l.c
 	if c.Role != RoleValidator || len(c.SwitchAfter) == 0 {
@@ -132,13 +133,16 @@ func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 			return err
 		}
 	}
+	// The hold ends a read in progress and the pause between two reads.
+	hctx, stop := c.untilHold(ctx)
+	defer stop()
 	var lastAlert time.Time
 	for {
 		// The nodes are read at once, each read bounded by what is left of
 		// SwitchWait, so that unreachable nodes do not stretch the wait.
-		rctx, cancel := ctx, context.CancelFunc(func() {})
+		rctx, cancel := hctx, context.CancelFunc(func() {})
 		if c.SwitchWait > 0 {
-			rctx, cancel = context.WithDeadline(ctx, start.Add(c.SwitchWait))
+			rctx, cancel = context.WithDeadline(hctx, start.Add(c.SwitchWait))
 		}
 		nodes := make([]switchNode, len(c.SwitchAfter))
 		var wg sync.WaitGroup
@@ -153,8 +157,13 @@ func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 				waiting = append(waiting, rpcHost(n.URL)+": "+n.state(p.Floor, p.Height))
 			}
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if hctx.Err() != nil {
+			return context.Cause(hctx)
+		}
+		// Read once more: neither ready nodes nor the end of SwitchWait
+		// decide a switch under a hold.
+		if h, _ := ReadHold(c.DataDir); h != nil {
+			return errHeld
 		}
 		if len(waiting) == 0 {
 			if !lastAlert.IsZero() {
@@ -174,14 +183,27 @@ func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 			lastAlert = time.Now()
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-hctx.Done():
+			return context.Cause(hctx)
 		case <-time.After(every):
 		}
 		if cur := l.pending(); cur == nil || cur.Height != p.Height || cur.Floor != p.Floor || cur.Version != p.Version {
 			return nil
 		}
 	}
+}
+
+// restartSwitchWait forgets when the wait for the nodes of --switch-after
+// started: the time on hold does not count in SwitchWait, and a full wait
+// starts once the hold is lifted.
+func (l *live) restartSwitchWait() error {
+	return l.update(func(st *State) bool {
+		if st.Pending == nil || st.Pending.WaitSince.IsZero() {
+			return false
+		}
+		st.Pending.WaitSince = time.Time{}
+		return true
+	})
 }
 
 // rpcHost is the scheme and host of an RPC URL, for alerts and logs: a

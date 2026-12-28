@@ -39,6 +39,14 @@ A sentry whose only peer is its stopped validator would block the validator fore
    `Switching` is recorded, the wait is over: a restart starts the new release. The wait start
    is kept in the state file (`Pending.WaitSince`), so `--switch-wait` is not stretched by
    restarts; a re-voted halt is a new `Pending` and waits a full `--switch-wait`.
+
+   The operator's hold ends the wait at the next poll, a `/status` read in progress included, and
+   the run loop holds the node as it does anywhere else (added 2026-12-28; before, a hold was
+   confirmed only once the wait was over). It clears `WaitSince`, so the time on hold does not
+   count and a full wait starts once the hold is lifted. The rest of the wait could have been kept
+   instead; a full one needs no new field in the state file, and what the sentries did before a
+   hold of any length says little after it. A hold set once `Switching` is recorded still stops
+   the start, and the wait is not done again after it.
 5. Timeout (decided 2026-12-23): after `--switch-wait` (default 10m) the validator starts the new
    release anyway and sends `switch-sentry-timeout`, naming the nodes not ready. The wait guards
    liveness only (tmkms guards against double signing), so a broken `/status` on a running
@@ -61,9 +69,22 @@ A sentry whose only peer is its stopped validator would block the validator fore
    `Switching` or `Patch.Applying`) is refused on either rule. A restart of the same release is
    refused on the second rule only: its settings changed. On the first it starts, since that
    release ran with that key file, with an alert `signer-refusal-ahead`; an upgraded supervisor
-   (no `LastStarted` yet) does not stop a running node. A refusal is a sticky stop,
+   (no `LastStarted` yet) does not stop a running node.
+
+   `LastStarted` names a release that started and ran (changed 2026-12-28; it was written right
+   before the start, so a release that failed its first start was then taken for one that ran, and
+   a key file back meanwhile raised the alert only). It ran once the node reports, or holds when
+   it is stopped, two blocks past the height it was started at. A process that started, or an RPC
+   that answers, is not enough: gnoland loads its signer settings before its first block, and that
+   block may be the replay of one stored before the start (at a halt, the block past it is). The
+   watchers record it while the node runs, so a supervisor killed later finds it. `ExternalSigner`
+   is still written before the start, whatever it gives: recorded early, it refuses more. A state
+   file with no `LastStarted` names, at its first start, the release before the switch or patch
+   under way, or else the one it starts, so that the release after it is a new one.
+
+   A refusal is a sticky stop,
    `switch-refused-key-file` or `switch-refused-signer`; `gnosupervisor resume` after the latter
-   forgets `ExternalSigner`; `LastStarted` changes only when a start passes, so a resume without a
+   forgets `ExternalSigner`; a refused start does not change `LastStarted`, so a resume without a
    fix is refused again. The check reads the files gnoland reads a moment later: it narrows the
    window in which a key file comes back, it does not close it. A rolling patch the check refuses
    is not applied (`patch-signer-refused`): the running release is not stopped for it.

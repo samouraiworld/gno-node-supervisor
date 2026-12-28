@@ -69,6 +69,9 @@ type live struct {
 	// running is the leg the child runs, under mu; unset (no Version)
 	// while none runs. The patch watcher compares candidates with it.
 	running Leg
+	// startedFrom is the committed height the last start of gnoland went
+	// from, under mu (ran).
+	startedFrom int64
 	// patchApply carries, from the patch watcher to the run loop, the
 	// accepted ledger whose patch may restart the node now.
 	patchApply chan *upgrades.Ledger

@@ -118,13 +118,45 @@ func (c Config) holdPoll() time.Duration {
 	return time.Second
 }
 
+// errHeld ends a wait of the run loop with no gnoland running: the
+// operator's hold is in place, and waitHold takes over.
+var errHeld = errors.New("held by the operator")
+
+// untilHold returns a context that ends with ctx, or, with errHeld as its
+// cause, at the first poll that finds the operator's hold. The function
+// returned releases it.
+func (c Config) untilHold(ctx context.Context) (context.Context, func()) {
+	hctx, cancel := context.WithCancelCause(ctx)
+	go func() {
+		t := time.NewTicker(c.holdPoll())
+		defer t.Stop()
+		for {
+			select {
+			case <-hctx.Done():
+				return
+			case <-t.C:
+			}
+			if h, _ := ReadHold(c.DataDir); h != nil {
+				cancel(errHeld)
+				return
+			}
+		}
+	}()
+	return hctx, func() { cancel(nil) }
+}
+
 // waitHold keeps gnoland stopped while the operator's hold is in place. It
 // reports whether there was one; it returns once the hold is lifted, or ctx
-// ends.
-func (c Config) waitHold(ctx context.Context, l *live) bool {
+// ends. A wait for the sentries the hold interrupted starts over after it.
+func (c Config) waitHold(ctx context.Context, l *live) (bool, error) {
 	h, err := ReadHold(c.DataDir)
 	if h == nil {
-		return false
+		return false, nil
+	}
+	// Now, for a supervisor that is stopped under the hold, and at the end,
+	// where a failure stops the supervisor: the time on hold must not count.
+	if err := l.restartSwitchWait(); err != nil {
+		c.Log.Error("could not restart the wait for the nodes of --switch-after; trying again once the hold is lifted", "err", err)
 	}
 	c.Metrics.State(metrics.StateHeld)
 	defer c.reportState(l, false)
@@ -140,14 +172,14 @@ func (c Config) waitHold(ctx context.Context, l *live) bool {
 		rep.alert("operator-hold", args...)
 		select {
 		case <-ctx.Done():
-			return true
+			return true, nil
 		case <-t.C:
 		}
 		if h, err = ReadHold(c.DataDir); h == nil {
 			c.Log.Info("operator hold lifted; starting gnoland again")
 			// The downtime counts from now: not the hold's.
 			l.down.restart()
-			return true
+			return true, l.restartSwitchWait()
 		}
 	}
 }
