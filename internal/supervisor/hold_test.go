@@ -35,7 +35,14 @@ func TestHoldFile(t *testing.T) {
 	assert.Equal(t, "failover", old.Reason)
 	h, err = ReadHold(dir)
 	require.NoError(t, err)
-	assert.Equal(t, Hold{Reason: "failover", At: at}, *h)
+	assert.NotEmpty(t, h.ID)
+	assert.Equal(t, Hold{Reason: "failover", At: at, ID: h.ID}, *h)
+	// Confirmed, it gets a new ID: an unhold run before does not lift it.
+	_, err = WriteHold(dir, Hold{At: at})
+	require.NoError(t, err)
+	again, err := ReadHold(dir)
+	require.NoError(t, err)
+	assert.NotEqual(t, h.ID, again.ID)
 
 	removed, err := RemoveHold(dir)
 	require.NoError(t, err)
@@ -148,6 +155,24 @@ func TestUnholdLiftsNoNewerHold(t *testing.T) {
 		_, err = liftHold(dir, queued, nil)
 		require.Error(t, err)
 		inPlace(t, dir, "first")
+	})
+	// A file system may give the new file the inode of the old one, and its
+	// clock may be too coarse to tell their times apart.
+	t.Run("a new hold with the inode and the time of the old one", func(t *testing.T) {
+		t.Parallel()
+		dir, other := held(t, "first"), held(t, "second")
+		second, err := os.ReadFile(filepath.Join(other, HoldFile))
+		require.NoError(t, err)
+		path := filepath.Join(dir, HoldFile)
+		fi, err := os.Stat(path)
+		require.NoError(t, err)
+		queued, err := holdFile(dir)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, second, 0o600))
+		require.NoError(t, os.Chtimes(path, fi.ModTime(), fi.ModTime()))
+		_, err = liftHold(dir, queued, nil)
+		require.Error(t, err)
+		inPlace(t, dir, "second")
 	})
 	t.Run("an unhold blocked for long: the hold fails, but stays", func(t *testing.T) {
 		t.Parallel()
@@ -273,5 +298,37 @@ func TestWatchHoldLooksAtOnce(t *testing.T) {
 		assert.True(t, ev.held)
 	case <-time.After(5 * time.Second):
 		t.Fatal("watchHold waited for its first poll")
+	}
+}
+
+// A hold with no identifier (written by v0.4.1 or before, or by hand), or
+// that cannot be parsed or trusted, holds, and an unhold lifts it.
+func TestUnholdLiftsAHoldWithNoID(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		content string
+		mode    os.FileMode
+		bad     bool
+	}{
+		"v0.4.1":         {content: `{"reason":"failover","at":"2026-12-21T10:00:00Z"}`, mode: 0o600},
+		"empty":          {mode: 0o600, bad: true},
+		"garbage":        {content: "garbage", mode: 0o600, bad: true},
+		"id not a text":  {content: `{"at":"2026-12-21T10:00:00Z","id":1}`, mode: 0o600, bad: true},
+		"unreadable":     {content: `{"at":"2026-12-21T10:00:00Z"}`, mode: 0, bad: os.Geteuid() != 0},
+		"group-writable": {content: `{"at":"2026-12-21T10:00:00Z"}`, mode: 0o620, bad: true},
+	} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, HoldFile)
+		require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600), name)
+		require.NoError(t, os.Chmod(path, tc.mode), name)
+		h, err := ReadHold(dir)
+		require.NotNil(t, h, name)
+		assert.Equal(t, tc.bad, err != nil, name)
+		lifted, err := LiftHold(dir)
+		require.NoError(t, err, name)
+		assert.True(t, lifted, name)
+		h, err = ReadHold(dir)
+		require.NoError(t, err, name)
+		assert.Nil(t, h, name)
 	}
 }
