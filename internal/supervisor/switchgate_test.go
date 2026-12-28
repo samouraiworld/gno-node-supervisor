@@ -333,6 +333,27 @@ func TestLiveSwitchHoldDuringTheLastChecks(t *testing.T) {
 	assert.Equal(t, 1, newRuns(h))
 }
 
+// A state file that cannot be written as the hold arrives does not keep the
+// supervisor from confirming it.
+func TestLiveSwitchHoldStateFileNotWritable(t *testing.T) {
+	srv, reads := fakeSentry(t, func(int64) (string, string, int64, bool) { return switchChain, "v1.2.0", liveHalt, false })
+	h := newSwitchHarness(t, srv)
+	h.cfg.SwitchWait = 0
+	set := false
+	require.NoError(t, h.runUntil(t, func() bool {
+		if !set && reads.Load() >= 3 {
+			// A directory in the way of the file the state is written to first.
+			require.NoError(t, os.Mkdir(filepath.Join(h.dataDir, StateFile+".tmp"), 0o700))
+			_, err := WriteHold(h.dataDir, Hold{At: time.Now()})
+			require.NoError(t, err)
+			set = true
+		}
+		return strings.Contains(h.logs.String(), "alert=operator-hold")
+	}), h.logs.String())
+	assert.Contains(t, h.logs.String(), "could not reset the wait")
+	assert.NotContains(t, h.logs.String(), "alert=switching")
+}
+
 // The time on hold does not count in --switch-wait: a hold longer than it
 // does not let the validator start before its sentries. A full wait starts
 // once the hold is lifted.

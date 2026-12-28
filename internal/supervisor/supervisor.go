@@ -335,9 +335,8 @@ func Run(ctx context.Context, c Config) error {
 					return nil
 				case errors.Is(err, errHeld):
 					// Here too, for a hold lifted before waitHold reads it.
-					if err := l.restartSwitchWait(); err != nil {
-						return err
-					}
+					// A failure does not keep waitHold from confirming it.
+					l.resetSwitchWait()
 					continue
 				default:
 					return err

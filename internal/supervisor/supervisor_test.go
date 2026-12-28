@@ -161,7 +161,9 @@ func fakeGnoland(args []string) int {
 	}
 	// What /status reports, while the process runs.
 	rpc := filepath.Join(*dataDir, "rpc")
-	os.WriteFile(rpc, []byte(version), 0o644)
+	// Renamed into place: the supervisor polls it, and must not read it empty.
+	os.WriteFile(rpc+".tmp", []byte(version), 0o644)
+	os.Rename(rpc+".tmp", rpc)
 	defer os.Remove(rpc)
 
 	// Startup gates, as checkNodeStartupParams.

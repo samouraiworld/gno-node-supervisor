@@ -304,8 +304,8 @@ func TestStateFileOfV040(t *testing.T) {
 	require.NotNil(t, st.Pending)
 	assert.Less(t, time.Since(st.Pending.WaitSince), time.Minute)
 
-	// Switched, and stopped before the new release ran: v0.4.0 finds the
-	// release before it as the last started, and checks the next start.
+	// Switched, and stopped once the new release ran: v0.4.0 finds it as the
+	// last started, and takes the next start for a restart.
 	h.cfg.SwitchWait = time.Millisecond
 	require.NoError(t, h.runUntil(t, func() bool { return strings.Contains(h.logs.String(), "alert=switch-done") }))
 	st = decode(t, h)

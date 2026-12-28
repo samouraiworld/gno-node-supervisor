@@ -206,17 +206,21 @@ func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 	}
 }
 
-// restartSwitchWait forgets when the wait for the nodes of --switch-after
-// started: the time on hold does not count in SwitchWait, and a full wait
-// starts once the hold is lifted.
-func (l *live) restartSwitchWait() error {
-	return l.update(func(st *State) bool {
+// resetSwitchWait forgets, for a hold, when the wait for the nodes of
+// --switch-after started: the time on hold does not count in SwitchWait, and
+// a full wait starts once the hold is lifted. A failure is logged only: the
+// hold must be confirmed whatever the state file is worth, and the wait
+// counts from the unhold all the same (UnholdFile).
+func (l *live) resetSwitchWait() {
+	if err := l.update(func(st *State) bool {
 		if st.Pending == nil || st.Pending.WaitSince.IsZero() {
 			return false
 		}
 		st.Pending.WaitSince = time.Time{}
 		return true
-	})
+	}); err != nil {
+		l.c.Log.Error("could not reset the wait for the nodes of --switch-after", "err", err)
+	}
 }
 
 // rpcHost is the scheme and host of an RPC URL, for alerts and logs: a
