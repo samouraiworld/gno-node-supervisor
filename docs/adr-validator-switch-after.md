@@ -42,8 +42,10 @@ A sentry whose only peer is its stopped validator would block the validator fore
 
    The operator's hold ends the wait at the next poll, a `/status` read in progress included, and
    the run loop holds the node as it does anywhere else (added 2026-12-28; before, a hold was
-   confirmed only once the wait was over). It clears `WaitSince`, so the time on hold does not
-   count and a full wait starts once the hold is lifted. The rest of the wait could have been kept
+   confirmed only once the wait was over). The other waits of `crossHalt`, for the release and its
+   approval, end the same way. The hold clears `WaitSince`, so the time on hold does not count and
+   a full wait starts once it is lifted. `gnosupervisor unhold` clears it when no supervisor runs:
+   a hold set and lifted meanwhile is seen by none. The rest of the wait could have been kept
    instead; a full one needs no new field in the state file, and what the sentries did before a
    hold of any length says little after it. A hold set once `Switching` is recorded still stops
    the start, and the wait is not done again after it.
@@ -77,7 +79,9 @@ A sentry whose only peer is its stopped validator would block the validator fore
    it is stopped, two blocks past the height it was started at. A process that started, or an RPC
    that answers, is not enough: gnoland loads its signer settings before its first block, and that
    block may be the replay of one stored before the start (at a halt, the block past it is). The
-   watchers record it while the node runs, so a supervisor killed later finds it. `ExternalSigner`
+   watchers record it while the node runs, if the RPC reports that release, so a supervisor killed
+   later finds it. Without an RPC on TCP it is recorded once gnoland stops only. A release v0.4.0
+   recorded before a failed start stays recorded: the file does not tell the difference. `ExternalSigner`
    is still written before the start, whatever it gives: recorded early, it refuses more. A state
    file with no `LastStarted` names, at its first start, the release before the switch or patch
    under way, or else the one it starts, so that the release after it is a new one.

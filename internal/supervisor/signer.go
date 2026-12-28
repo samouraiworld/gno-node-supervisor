@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -193,26 +194,50 @@ func (l *live) beforeStart(leg Leg, height int64) error {
 	return nil
 }
 
-// ran records leg as the last release started (State.LastStarted) once
-// height, which the node reports or holds, shows that it ran: two blocks past
-// the height it was started at. It loaded its signer settings before the
-// first; and the first may be the replay of a block stored before the start
-// (gnoland does it at a halt, before it joins the network), so it shows no
-// more than a process that started. The switch-done alert waits for the same
-// two blocks.
-func (l *live) ran(leg Leg, height int64) {
+// runs reports whether height, which the node reports or holds, shows that
+// leg, not recorded yet, ran: it is two blocks past the height it was started
+// at. gnoland loads its signer settings before the first; and the first may
+// be the replay of a block stored before the start (at a halt, before it
+// joins the network), so it shows no more than a process that started. The
+// switch-done alert waits for the same two blocks.
+func (l *live) runs(leg Leg, height int64) bool {
 	if l.c.Signer == nil {
-		return
+		return false
 	}
 	l.mu.Lock()
-	known := height < l.startedFrom+2 || l.st.LastStarted == leg.Version
-	l.mu.Unlock()
-	if known {
+	defer l.mu.Unlock()
+	if l.startedFrom == 0 {
+		// An empty db: gnoland sets the height before the chain's first
+		// block, which need not be 1, without running any. Count from there.
+		l.startedFrom = height
+		return false
+	}
+	return height >= l.startedFrom+2 && l.st.LastStarted != leg.Version
+}
+
+// ran records leg as the last release started (State.LastStarted) once
+// height, read from the node's db, shows that it ran.
+func (l *live) ran(leg Leg, height int64) {
+	if !l.runs(leg, height) {
 		return
 	}
 	if err := l.update(func(st *State) bool { st.LastStarted = leg.Version; return true }); err != nil {
 		l.c.Log.Error("could not record the release that runs", "version", leg.Version, "err", err)
 	}
+}
+
+// ranOverRPC is ran for a height the RPC reported, which must be that of a
+// node on leg's release: another node may have the port while leg starts.
+func (l *live) ranOverRPC(ctx context.Context, leg Leg, height int64) {
+	if !l.runs(leg, height) {
+		return
+	}
+	if l.c.NodeVersion != nil {
+		if v, err := l.c.NodeVersion(ctx); err != nil || versionLabel(v) != leg.Version {
+			return
+		}
+	}
+	l.ran(leg, height)
 }
 
 // removeStaleSocket removes path when it is a unix socket nobody listens

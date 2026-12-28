@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -313,17 +314,48 @@ func TestStateFileOfV040(t *testing.T) {
 	assert.True(t, st.ExternalSigner)
 }
 
-// ran takes a height for a run only two blocks past the start: the first
-// may be the replay of a block stored before it.
+// A run is recorded two blocks past the start: the first may be the replay of
+// a block stored before it.
 func TestRanHeight(t *testing.T) {
 	h := newHarness(t, testChain)
 	h.cfg.Signer = fakeSigner(true, "nokey", "")
-	l := &live{c: &h.cfg, st: &State{LastStarted: "v1.1.1"}}
-	require.NoError(t, l.beforeStart(Leg{Version: "v1.2.0"}, 60))
+	leg := Leg{Version: "v1.2.0"}
+	start := func(t *testing.T, at int64) *live {
+		t.Helper()
+		l := &live{c: &h.cfg, st: &State{LastStarted: "v1.1.1"}}
+		require.NoError(t, l.beforeStart(leg, at))
+		return l
+	}
+	l := start(t, 60)
 	for _, height := range []int64{0, 60, 61} {
-		l.ran(Leg{Version: "v1.2.0"}, height)
+		l.ran(leg, height)
 		assert.Equal(t, "v1.1.1", l.st.LastStarted, height)
 	}
-	l.ran(Leg{Version: "v1.2.0"}, 62)
+	l.ran(leg, 62)
 	assert.Equal(t, "v1.2.0", h.state(t).LastStarted)
+
+	// An empty db: gnoland first sets the height before the genesis block,
+	// 999 for a chain that starts at 1000.
+	l = start(t, 0)
+	l.ran(leg, 999)
+	l.ran(leg, 1000)
+	assert.Equal(t, "v1.1.1", l.st.LastStarted)
+	l.ran(leg, 1001)
+	assert.Equal(t, "v1.2.0", l.st.LastStarted)
+}
+
+// A height is taken from the RPC only if the release that was started
+// answers: another node on the port shows nothing of it.
+func TestLastStartedFromAnotherNodesRPC(t *testing.T) {
+	chain := liveChain()
+	chain.Tip = 60
+	h, _ := newLiveHarness(t, chain)
+	writeHeight(h.dataDir, 60)
+	require.NoError(t, (&State{LastStarted: "v1.1.1"}).Save(h.dataDir))
+	h.cfg.Signer = fakeSigner(true, filepath.Join(h.dataDir, defaultKeyFile), "")
+	h.cfg.Live = func(context.Context) (int64, error) { return 64, nil }
+	var asked atomic.Int64
+	h.cfg.NodeVersion = func(context.Context) (string, error) { asked.Add(1); return "v1.1.1", nil }
+	require.NoError(t, h.runUntil(t, func() bool { return asked.Load() > 3 || h.state(t).LastStarted != "v1.1.1" }))
+	assert.Equal(t, "v1.1.1", h.state(t).LastStarted)
 }

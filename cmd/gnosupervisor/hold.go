@@ -84,11 +84,13 @@ func newUnholdCmd(io commands.IO) *commands.Command {
 			ShortHelp:  "lift the operator's hold: the supervisor starts gnoland again",
 			LongHelp: `Removes the operator's hold (gnosupervisor hold). A running supervisor starts
 gnoland again at its next poll, from the data directory, with every check of a
-start. On a validator, first make sure no other node signs with its key.`,
+start. On a validator, first make sure no other node signs with its key. With
+no supervisor running, a wait for the nodes of --switch-after recorded in the
+state file starts over; if that file cannot be read or written, the hold stays.`,
 		},
 		cfg,
 		func(_ context.Context, _ []string) error {
-			removed, err := supervisor.RemoveHold(cfg.dataDir)
+			removed, err := supervisor.LiftHold(cfg.dataDir)
 			if err != nil {
 				return err
 			}

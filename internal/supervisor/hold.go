@@ -111,6 +111,46 @@ func RemoveHold(dataDir string) (bool, error) {
 	return true, syncDir(dataDir)
 }
 
+// LiftHold is RemoveHold for the operator (gnosupervisor unhold). A hold may
+// have been set and lifted while no supervisor ran, so that none saw it: a
+// wait for the nodes of --switch-after recorded in the state file starts
+// over here then, so that the time on hold does not count in it. A running
+// supervisor, which has the data directory lock, does it itself. The hold
+// stays if the state file cannot be read or written.
+func LiftHold(dataDir string) (bool, error) {
+	if h, _ := ReadHold(dataDir); h == nil {
+		return false, nil
+	}
+	if err := forgetSwitchWait(dataDir); err != nil {
+		return false, fmt.Errorf("the hold stays: the wait for the nodes of --switch-after cannot be reset: %w", err)
+	}
+	return RemoveHold(dataDir)
+}
+
+// forgetSwitchWait clears the wait the state file records, unless a
+// supervisor runs.
+func forgetSwitchWait(dataDir string) error {
+	waits := func(st *State) bool { return st.Pending != nil && !st.Pending.WaitSince.IsZero() }
+	// Most often there is none, and the lock is not taken.
+	if st, err := LoadState(dataDir); err != nil || !waits(st) {
+		return err
+	}
+	lock, err := Lock(dataDir)
+	if errors.Is(err, ErrLocked) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	st, err := LoadState(dataDir)
+	if err != nil || !waits(st) {
+		return err
+	}
+	st.Pending.WaitSince = time.Time{}
+	return st.Save(dataDir)
+}
+
 func (c Config) holdPoll() time.Duration {
 	if c.PollInterval > 0 {
 		return c.PollInterval
@@ -148,16 +188,14 @@ func (c Config) untilHold(ctx context.Context) (context.Context, func()) {
 // waitHold keeps gnoland stopped while the operator's hold is in place. It
 // reports whether there was one; it returns once the hold is lifted, or ctx
 // ends. A wait for the sentries the hold interrupted starts over after it.
-func (c Config) waitHold(ctx context.Context, l *live) (bool, error) {
+func (c Config) waitHold(ctx context.Context, l *live) bool {
 	h, err := ReadHold(c.DataDir)
 	if h == nil {
-		return false, nil
+		return false
 	}
-	// Now, for a supervisor that is stopped under the hold, and at the end,
-	// where a failure stops the supervisor: the time on hold must not count.
-	if err := l.restartSwitchWait(); err != nil {
-		c.Log.Error("could not restart the wait for the nodes of --switch-after; trying again once the hold is lifted", "err", err)
-	}
+	// Now, for a supervisor stopped under the hold: the time on hold must
+	// not count. A failure is tried again before the node starts.
+	waitErr := l.restartSwitchWait()
 	c.Metrics.State(metrics.StateHeld)
 	defer c.reportState(l, false)
 	// Raised again every AlertRepeat: validator-down is not, meanwhile.
@@ -172,14 +210,21 @@ func (c Config) waitHold(ctx context.Context, l *live) (bool, error) {
 		rep.alert("operator-hold", args...)
 		select {
 		case <-ctx.Done():
-			return true, nil
+			return true
 		case <-t.C:
 		}
-		if h, err = ReadHold(c.DataDir); h == nil {
+		cur, rerr := ReadHold(c.DataDir)
+		if cur == nil && waitErr != nil {
+			if waitErr = l.restartSwitchWait(); waitErr != nil {
+				c.Log.Error("operator hold lifted, but the state file cannot be written; gnoland stays stopped", "err", waitErr)
+				continue
+			}
+		}
+		if h, err = cur, rerr; h == nil {
 			c.Log.Info("operator hold lifted; starting gnoland again")
 			// The downtime counts from now: not the hold's.
 			l.down.restart()
-			return true, l.restartSwitchWait()
+			return true
 		}
 	}
 }

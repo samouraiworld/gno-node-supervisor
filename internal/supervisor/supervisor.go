@@ -231,9 +231,7 @@ func Run(ctx context.Context, c Config) error {
 	// panicked: the halt the node exited at with code 2 (any panic) before.
 	var probed, panicked int64
 	for {
-		if held, err := c.waitHold(ctx, l); err != nil {
-			return err
-		} else if held {
+		if c.waitHold(ctx, l) {
 			// Lifted: everything is read again from the data directory. A
 			// halt the release before it was restarted to test is tested
 			// again: that run may have been stopped for the hold.
@@ -320,7 +318,11 @@ func Run(ctx context.Context, c Config) error {
 						"check the chain's halt params (halt_height %d, halt_min_version %s), then run gnosupervisor switch if the halt holds",
 					leg.Version, p.Height, p.Floor))
 			case height == p.Height:
-				err := l.crossHalt(ctx, leg, height)
+				// The hold ends any wait at the halt: for the release, its
+				// approval or the sentries.
+				hctx, stop := c.untilHold(ctx)
+				err := l.crossHalt(hctx, leg, height)
+				stop()
 				switch {
 				case err == nil:
 					failures = 0
@@ -984,7 +986,7 @@ func (c Config) watchHalt(ctx context.Context, l *live, leg Leg, events chan<- c
 		if err != nil {
 			continue
 		}
-		l.ran(leg, h)
+		l.ranOverRPC(ctx, leg, h)
 		if h != lastHeight {
 			lastHeight, lastMove, warned = h, time.Now(), false
 			c.recordIfUnknownHalt(ctx, l, leg, h)
@@ -1036,7 +1038,7 @@ func (c Config) watchLive(ctx context.Context, l *live, leg Leg, events chan<- c
 		if err != nil {
 			continue
 		}
-		l.ran(leg, h)
+		l.ranOverRPC(ctx, leg, h)
 		if h != lastHeight {
 			lastHeight, lastMove, stallWarned = h, time.Now(), false
 			c.recordIfUnknownHalt(ctx, l, leg, h)

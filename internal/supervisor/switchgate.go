@@ -99,8 +99,9 @@ func readSwitchNode(ctx context.Context, client *http.Client, url, chainID strin
 // the signer's: tmkms refuses a conflicting signature from its own state;
 // with gnokms (remote_signer) it is gnoland's sign state file, which the
 // switch keeps. It returns early, with nil, when the halt is dropped or
-// changed meanwhile; the caller reads the pending halt again. It returns
-// errHeld once the operator's hold is in place, never the end of the wait.
+// changed meanwhile; the caller reads the pending halt again. The operator's
+// hold ends ctx (untilHold), and with it a read in progress: it returns
+// errHeld then, never the end of the wait.
 func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 	c := l.c
 	if c.Role != RoleValidator || len(c.SwitchAfter) == 0 {
@@ -133,16 +134,13 @@ func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 			return err
 		}
 	}
-	// The hold ends a read in progress and the pause between two reads.
-	hctx, stop := c.untilHold(ctx)
-	defer stop()
 	var lastAlert time.Time
 	for {
 		// The nodes are read at once, each read bounded by what is left of
 		// SwitchWait, so that unreachable nodes do not stretch the wait.
-		rctx, cancel := hctx, context.CancelFunc(func() {})
+		rctx, cancel := ctx, context.CancelFunc(func() {})
 		if c.SwitchWait > 0 {
-			rctx, cancel = context.WithDeadline(hctx, start.Add(c.SwitchWait))
+			rctx, cancel = context.WithDeadline(ctx, start.Add(c.SwitchWait))
 		}
 		nodes := make([]switchNode, len(c.SwitchAfter))
 		var wg sync.WaitGroup
@@ -157,8 +155,8 @@ func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 				waiting = append(waiting, rpcHost(n.URL)+": "+n.state(p.Floor, p.Height))
 			}
 		}
-		if hctx.Err() != nil {
-			return context.Cause(hctx)
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 		// Read once more: neither ready nodes nor the end of SwitchWait
 		// decide a switch under a hold.
@@ -183,8 +181,8 @@ func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 			lastAlert = time.Now()
 		}
 		select {
-		case <-hctx.Done():
-			return context.Cause(hctx)
+		case <-ctx.Done():
+			return context.Cause(ctx)
 		case <-time.After(every):
 		}
 		if cur := l.pending(); cur == nil || cur.Height != p.Height || cur.Floor != p.Floor || cur.Version != p.Version {
