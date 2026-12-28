@@ -805,6 +805,9 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 	if p.Digest == "" {
 		return fmt.Errorf("release %s for the halt at %d has no digest; stopping", p.Version, p.Height)
 	}
+	if h, _ := ReadHold(c.DataDir); h != nil {
+		return errHeld // set during the last checks: no switch is recorded under it
+	}
 	sw := Switch{Height: p.Height, From: leg.Version, Version: p.Version, Image: p.Image, Digest: p.Digest, At: time.Now().UTC()}
 	if err := l.update(func(st *State) bool { st.Switching, st.Pending = &sw, nil; return true }); err != nil {
 		return err

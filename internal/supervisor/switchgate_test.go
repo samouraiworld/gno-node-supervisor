@@ -302,6 +302,37 @@ func TestLiveSwitchHoldAsTheSentriesAreReady(t *testing.T) {
 	assert.Equal(t, "start v1.3.0 75", h.runs(t)[3], h.logs.String())
 }
 
+// No switch is recorded under a hold set after the wait, during the last
+// checks: the sentries are waited for again after it.
+func TestLiveSwitchHoldDuringTheLastChecks(t *testing.T) {
+	srv, reads := fakeSentry(t, func(int64) (string, string, int64, bool) { return switchChain, liveFloor, liveHalt, false })
+	h := newSwitchHarness(t, srv)
+	h.cfg.SwitchWait = time.Minute
+	set := false
+	h.cfg.CheckConfig = func() error {
+		if reads.Load() > 0 && !set {
+			set = true
+			_, err := WriteHold(h.dataDir, Hold{At: time.Now()})
+			return err
+		}
+		return nil
+	}
+	lifted := false
+	require.NoError(t, h.runUntil(t, func() bool {
+		if !lifted && strings.Contains(h.logs.String(), "alert=operator-hold") {
+			assert.Nil(t, h.state(t).Switching)
+			assert.NotNil(t, h.state(t).Pending)
+			_, err := LiftHold(h.dataDir)
+			require.NoError(t, err)
+			lifted = true
+		}
+		return readHeight(h.dataDir) >= liveChain().Tip
+	}))
+	assert.True(t, lifted)
+	assert.GreaterOrEqual(t, reads.Load(), int64(2), "waited again")
+	assert.Equal(t, 1, newRuns(h))
+}
+
 // The time on hold does not count in --switch-wait: a hold longer than it
 // does not let the validator start before its sentries. A full wait starts
 // once the hold is lifted.
