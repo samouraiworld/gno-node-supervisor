@@ -109,6 +109,35 @@ func (l *live) operatorDecides(version string) bool {
 		(p.Version != version || l.st.LastStarted == version || sw != nil && sw.Version == version)
 }
 
+// refuse stops the supervisor, at height, for a start or a switch the signer
+// settings refuse. If the stop cannot be saved under the operator's hold, it
+// is kept in memory and refuse returns errHeld. The settings are not checked
+// again after the hold: what makes a start one to check may have changed.
+func (l *live) refuse(reason, detail string, height int64) error {
+	l.refusal = &Stop{Reason: reason, Height: height, Detail: detail}
+	err := l.saveRefusal()
+	if errors.Is(err, ErrStopped) {
+		return err
+	}
+	if err = l.unsaved(err); errors.Is(err, errHeld) {
+		l.c.Log.Error("the signer settings refuse the start of gnoland; the stop is saved as soon as it can be",
+			"reason", reason, "height", height, "detail", detail)
+	}
+	return err
+}
+
+// saveRefusal records l.refusal, once, and returns it as an error, or why it
+// could not be saved.
+func (l *live) saveRefusal() error {
+	l.mu.Lock()
+	saved := l.st.Stopped != nil
+	l.mu.Unlock()
+	if saved {
+		return l.stoppedError()
+	}
+	return l.stop(l.refusal.Reason, l.refusal.Height, l.refusal.Detail)
+}
+
 // checkSigner stops the supervisor, at height, when signerRefusal refuses a
 // live switch.
 func (l *live) checkSigner(height int64) error {
@@ -119,7 +148,7 @@ func (l *live) checkSigner(height int64) error {
 	if err != nil || reason == "" {
 		return err
 	}
-	return l.stop(reason, height, detail)
+	return l.refuse(reason, detail, height)
 }
 
 // beforeStart runs before each start of gnoland at height, right before it.
@@ -154,7 +183,7 @@ func (l *live) beforeStart(leg Leg, height int64) error {
 	switch {
 	case reason == "":
 	case newRelease || reason == StopSwitchRefusedSigner:
-		return l.stop(reason, height, detail)
+		return l.refuse(reason, detail, height)
 	case !l.signerWarned:
 		l.signerWarned = true
 		c.alert("signer-refusal-ahead", "version", leg.Version, "refusal", reason, "detail", detail,
