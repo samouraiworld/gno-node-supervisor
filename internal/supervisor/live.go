@@ -793,7 +793,7 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 			return true
 		})
 		if err != nil {
-			return err
+			return l.unsaved(err)
 		}
 		c.alert("halt-ready-manual", "halt_height", p.Height, "version", p.Version, "digest", p.Digest)
 		return l.stoppedError()
@@ -810,7 +810,7 @@ func (l *live) crossHalt(ctx context.Context, leg Leg, height int64) error {
 	}
 	sw := Switch{Height: p.Height, From: leg.Version, Version: p.Version, Image: p.Image, Digest: p.Digest, At: time.Now().UTC()}
 	if err := l.update(func(st *State) bool { st.Switching, st.Pending = &sw, nil; return true }); err != nil {
-		return err
+		return l.unsaved(err)
 	}
 	c.alert("switching", "halt_height", sw.Height, "from", sw.From, "to", sw.Version, "digest", sw.Digest)
 	return nil

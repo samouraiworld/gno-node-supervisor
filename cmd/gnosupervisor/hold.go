@@ -47,10 +47,10 @@ hold with gnosupervisor unhold.
 
 Run it as the supervisor's user (docker compose exec does): a hold another
 user wrote still holds, but the supervisor cannot read its reason, and only
-that user, or root, can run this command on it again. The hold guards against
-restarts, not against a compromised node, which runs as the same user and
-could remove it. It does not take the data directory lock: it works beside a
-running supervisor. A hold already set is kept, with its reason.
+that user can run this command on it again: root cannot. The hold guards
+against restarts, not against a compromised node, which runs as the same user
+and could remove it. It does not take the data directory lock: it works beside
+a running supervisor. A hold already set is kept, with its reason.
 
 An unhold lifts only the hold it finds as it starts: let every unhold you ran
 return before you run hold, or run hold again once it has. hold and unhold

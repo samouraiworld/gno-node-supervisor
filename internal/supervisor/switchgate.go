@@ -131,7 +131,7 @@ func (l *live) waitSwitchAfter(ctx context.Context, p Pending) error {
 			st.Pending.WaitSince = start
 			return true
 		}); err != nil {
-			return err
+			return l.unsaved(err)
 		}
 	}
 	var lastAlert, lifted time.Time

@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,10 +29,14 @@ const MaxHoldReason = 200
 type Hold struct {
 	Reason string    `json:"reason,omitempty"`
 	At     time.Time `json:"at"`
+	// ID is new each time gnosupervisor hold runs, so that an unhold lifts
+	// no hold but the one it found (liftHold). Empty in a file written by
+	// v0.4.1 or before, or by hand.
+	ID string `json:"id,omitempty"`
 }
 
-// WriteHold records h, unless a hold is there already: it then returns the
-// hold in place, which it keeps, as a new file: an unhold run before lifts
+// WriteHold records h, unless a hold is there already: it then returns the hold in place,
+// which it keeps. It writes a new file with a new ID either way: an unhold run before lifts
 // only the file it saw (liftHold), so not a hold confirmed since. It waits
 // for an unhold or a hold still running (lockHold). If that one does not end,
 // the hold is written all the same, with an error.
@@ -57,6 +62,7 @@ func writeHold(dataDir string, h Hold) (*Hold, error) {
 	} else if len(h.Reason) > MaxHoldReason {
 		return nil, fmt.Errorf("the reason is longer than %d bytes", MaxHoldReason)
 	}
+	h.ID = rand.Text()
 	b, err := json.Marshal(h)
 	if err != nil {
 		return nil, err
@@ -150,7 +156,7 @@ func LiftHold(dataDir string) (bool, error) {
 // an unhold that waited for it may get it after a newer hold, and a hold does
 // not wait for ever. beforeLast (tests) runs before seen is checked for the
 // last time.
-func liftHold(dataDir string, seen os.FileInfo, beforeLast func()) (bool, error) {
+func liftHold(dataDir string, seen *heldFile, beforeLast func()) (bool, error) {
 	unlock, err := lockHold(dataDir)
 	if err != nil {
 		return false, fmt.Errorf("the hold stays: %w", err)
@@ -161,7 +167,7 @@ func liftHold(dataDir string, seen os.FileInfo, beforeLast func()) (bool, error)
 		if err != nil {
 			return true, fmt.Errorf("the hold stays: %w", err)
 		}
-		if cur != nil && !(os.SameFile(cur, seen) && cur.ModTime().Equal(seen.ModTime())) {
+		if cur != nil && !cur.same(seen) {
 			return true, errors.New("the hold stays: gnosupervisor hold was run after this unhold")
 		}
 		return cur != nil, nil
@@ -182,14 +188,34 @@ func liftHold(dataDir string, seen os.FileInfo, beforeLast func()) (bool, error)
 	return RemoveHold(dataDir)
 }
 
-// holdFile identifies the hold in place, nil if none: gnosupervisor hold
-// writes a new file each time.
-func holdFile(dataDir string) (os.FileInfo, error) {
+// heldFile identifies the hold in place: gnosupervisor hold writes a new file
+// with a new ID each time. The file system may give the new file the inode of
+// the old one, with the same time if its clock is coarse. The ID tells them
+// apart, but there may be none, or none this user can read.
+type heldFile struct {
+	fi os.FileInfo
+	id string
+}
+
+func (f *heldFile) same(g *heldFile) bool {
+	return os.SameFile(f.fi, g.fi) && f.fi.ModTime().Equal(g.fi.ModTime()) && f.id == g.id
+}
+
+// holdFile returns what identifies the hold in place, nil if there is none. A
+// hold that cannot be read or parsed is one too, with no ID.
+func holdFile(dataDir string) (*heldFile, error) {
 	fi, err := os.Lstat(filepath.Join(dataDir, HoldFile))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	return fi, err
+	if err != nil {
+		return nil, err
+	}
+	f := &heldFile{fi: fi}
+	if h, err := ReadHold(dataDir); err == nil && h != nil {
+		f.id = h.ID
+	}
+	return f, nil
 }
 
 // holdLockWait bounds the wait for another hold or unhold to end.
@@ -230,6 +256,20 @@ func (c Config) holdPoll() time.Duration {
 // errHeld ends a wait of the run loop with no gnoland running: the
 // operator's hold is in place, and waitHold takes over.
 var errHeld = errors.New("held by the operator")
+
+// unsaved is err, of a save of the state while no gnoland runs, or errHeld if
+// the operator's hold is in place: the failure does not keep waitHold from
+// confirming it. What could not be saved is not kept in memory (update), so
+// it is done again once the hold is lifted. The file may hold it all the same
+// if only the sync of the directory failed: a supervisor restarted then
+// follows the file.
+func (l *live) unsaved(err error) error {
+	if h, _ := ReadHold(l.c.DataDir); h != nil {
+		l.c.Log.Error("could not save the state; the operator's hold stands", "err", err)
+		return errHeld
+	}
+	return err
+}
 
 // untilHold returns a context that ends with ctx, or, with errHeld as its
 // cause, at the first poll that finds the operator's hold. The function
