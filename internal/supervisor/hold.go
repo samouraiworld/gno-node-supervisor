@@ -260,7 +260,8 @@ var errHeld = errors.New("held by the operator")
 // unsaved is err, of a save of the state while no gnoland runs, or errHeld if
 // the operator's hold is in place: the failure does not keep waitHold from
 // confirming it. What could not be saved is not kept in memory (update), so
-// it is done again once the hold is lifted. The file may hold it all the same
+// it is done again once the hold is lifted; a signer refusal is, and is saved
+// as soon as it can be (live.refuse). The file may hold it all the same
 // if only the sync of the directory failed: a supervisor restarted then
 // follows the file.
 func (l *live) unsaved(err error) error {
@@ -296,7 +297,8 @@ func (c Config) untilHold(ctx context.Context) (context.Context, func()) {
 
 // waitHold keeps gnoland stopped while the operator's hold is in place. It
 // reports whether there was one; it returns once the hold is lifted, or ctx
-// ends. A wait for the sentries the hold interrupted starts over after it.
+// ends. A wait for the sentries the hold interrupted starts over after it. A
+// signer refusal not saved yet (live.refuse) is saved as soon as it can be.
 func (c Config) waitHold(ctx context.Context, l *live) bool {
 	h, err := ReadHold(c.DataDir)
 	if h == nil {
@@ -310,18 +312,29 @@ func (c Config) waitHold(ctx context.Context, l *live) bool {
 	t := time.NewTicker(c.holdPoll())
 	defer t.Stop()
 	for {
-		args := []any{"reason", truncate(h.Reason, MaxHoldReason), "since", h.At, "note", "gnoland stays stopped until gnosupervisor unhold"}
+		note := "gnoland stays stopped until gnosupervisor unhold"
+		if l.refusal != nil {
+			note = "gnoland stays stopped, after gnosupervisor unhold too: its signer settings were refused (" + l.refusal.Reason + ")"
+		}
+		args := []any{"reason", truncate(h.Reason, MaxHoldReason), "since", h.At, "note", note}
 		if err != nil {
 			args = append(args, "err", err)
 		}
 		rep.alert("operator-hold", args...)
+		if l.refusal != nil {
+			_ = l.saveRefusal() // logged by refuse; the run loop tries again
+		}
 		select {
 		case <-ctx.Done():
 			return true
 		case <-t.C:
 		}
 		if h, err = ReadHold(c.DataDir); h == nil {
-			c.Log.Info("operator hold lifted; starting gnoland again")
+			if l.refusal != nil {
+				c.Log.Info("operator hold lifted; gnoland stays stopped: its signer settings were refused")
+			} else {
+				c.Log.Info("operator hold lifted; starting gnoland again")
+			}
 			// The downtime counts from now: not the hold's.
 			l.down.restart()
 			return true

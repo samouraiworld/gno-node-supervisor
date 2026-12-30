@@ -59,6 +59,10 @@ type live struct {
 	// patchSignerWarned: a patch it refuses was.
 	signerWarned      bool
 	patchSignerWarned bool
+	// refusal is a stop for the signer settings that could not be saved, as
+	// the operator's hold was in place: gnoland starts no more in this run.
+	// Run loop only (refuse).
+	refusal *Stop
 
 	// down tracks whether gnoland runs (validator-down, metrics).
 	down *downtime

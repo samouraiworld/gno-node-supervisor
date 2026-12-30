@@ -231,7 +231,22 @@ func Run(ctx context.Context, c Config) error {
 	// panicked: the halt the node exited at with code 2 (any panic) before.
 	var probed, panicked int64
 	for {
-		if c.waitHold(ctx, l) {
+		wasHeld := c.waitHold(ctx, l)
+		if l.refusal != nil {
+			// Refused before the hold was confirmed: no start after it.
+			err := l.saveRefusal()
+			if ctx.Err() != nil {
+				return nil
+			}
+			if errors.Is(err, ErrStopped) {
+				return err
+			}
+			if err = l.unsaved(err); !errors.Is(err, errHeld) {
+				return err
+			}
+			continue // held again
+		}
+		if wasHeld {
 			// Lifted: everything is read again from the data directory. A
 			// halt the release before it was restarted to test is tested
 			// again: that run may have been stopped for the hold.
@@ -329,6 +344,9 @@ func Run(ctx context.Context, c Config) error {
 					continue // the switch is recorded: resolve the leg again
 				case errors.Is(err, errContinue):
 					if err := l.update(func(st *State) bool { st.Pending = nil; return true }); err != nil {
+						if err = l.unsaved(err); errors.Is(err, errHeld) {
+							continue // the halt is still pending: crossed again
+						}
 						return err
 					}
 				case ctx.Err() != nil:
@@ -380,7 +398,9 @@ func Run(ctx context.Context, c Config) error {
 		if h, _ := ReadHold(c.DataDir); h != nil {
 			continue // set while the release was prepared: waitHold
 		}
-		if err := l.beforeStart(leg, height); err != nil {
+		if err := l.beforeStart(leg, height); errors.Is(err, errHeld) {
+			continue // refused, not saved: waitHold, then the stop
+		} else if err != nil {
 			return err
 		}
 		c.Log.Info("starting gnoland", "version", leg.Version, "next_block", height+1,
